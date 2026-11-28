@@ -1,0 +1,11 @@
+id = "bbs-browser"
+name = "Lexaloffle BBS 浏览器"
+version = "0.2.0"
+api_version = 1
+entry = "main.rhai"
+author = "anyemu"
+description = "在线浏览 lexaloffle.com BBS 的 PICO-8 / Picotron cart，一键下载并运行（纯 rhai：rhai-httpx + rhai-scraper + 缓存原语）"
+permissions = ["tasks", "net", "storage", "page", "menu", "ui", "hooks", "library"]
+# 网络出站声明：安装/启用时宿主把这份清单展示给用户确认。
+# 列表 / cposts cart / thumbs 缩略图 / ?tid= 详情页兜底，全在此主机下。
+net_urls = ["https://www.lexaloffle.com/*"]

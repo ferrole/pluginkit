@@ -1,0 +1,45 @@
+[package]
+name = "pluginkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Plugin system for applications built on the rhai scripting language: engine wrapper, extension-point registry, capability sandbox, storage backends and signed bytecode distribution"
+readme = "README.md"
+keywords = ["plugin", "plugins", "rhai", "scripting", "sandbox"]
+
+# 通用应用插件核心：rhai 引擎封装 + 扩展点注册表 + 沙箱策略。
+# 刻意不依赖 gpui —— gpui 绑定在 pluginkit-gpui（P1）。
+# 线程模型：PluginHost 是 Send + Sync（&self + 内部可变），可经 Arc 跨线程
+# 共享；插件间并行、插件内串行（每插件一把执行锁）。rhai 是同步解释器，
+# 单次调用时长由限额/时间片兜底。
+[dependencies]
+base64 = "0.22"
+# stdlib re_* 四件套（RE2 线性时间，免疫 ReDoS）
+regex = "1"
+# 同批拆出的两个 Rhai 包，各自是独立的仓库（crates.io 上是 0.1）。这里引用
+# 仓库旁边的 checkout；发布时 cargo 只认 version。
+rhai-scraper = { path = "../../../rhai-scraper", version = "0.1" }
+# metadata: gen_fn_signatures（api_surface / 文档生成）；grain: 字节码 VM（闭源分发模式）；
+# sync: Dynamic/Scope 可跨线程，且注册的原生函数必须 Send + Sync（编译期把关）
+rhai = { version = "1", features = ["metadata", "grain", "sync"] }
+# grain 分发模式的 ed25519 验签（加载端只验签；keygen/签发在 pluginkit-build 工具）
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+toml = "1"
+zip = { version = "9.6.0", default-features = false, features = ["deflate"] }
+# HTTP 任务执行器（HttpTaskRunner）用的策略 HTTP 客户端
+rhai-httpx = { path = "../../../rhai-httpx", version = "0.1" }
+# 存储可选持久化后端（RedbStore；默认仍是 MemoryStore，见 storage.rs）
+redb = "5"
+# stdlib sha256_hex（纯内存哈希，stdlib 无 IO 不做文件版）
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3"

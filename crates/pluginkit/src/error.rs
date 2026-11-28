@@ -1,0 +1,130 @@
+//! 插件错误模型：把 rhai 的 `EvalAltResult` 归类成语义化错误。
+
+use std::path::PathBuf;
+use thiserror::Error;
+
+/// on_progress 超时中止时塞进 ErrorRuntime 的标记串，用于区分超时与普通运行错误。
+pub(crate) const TIMEOUT_MARKER: &str = "pluginkit:call-timeout";
+
+#[derive(Debug, Error)]
+pub enum PluginError {
+    #[error("manifest 解析失败: {0}")]
+    Manifest(String),
+    #[error("api_version 不兼容: 插件要求 {need}, 宿主最高支持 {have}")]
+    ApiVersion { need: u32, have: u32 },
+    #[error("脚本编译失败: {0}")]
+    Compile(String),
+    #[error("脚本运行错误: {0}")]
+    Runtime(String),
+    #[error("脚本执行超时（>{ms}ms），已中止")]
+    Timeout { ms: u64 },
+    #[error("超出资源限额[{kind}]: {detail}")]
+    Limit { kind: &'static str, detail: String },
+    #[error("缺少权限: {0}")]
+    Permission(String),
+    /// 签名校验被拒（加载 / 热重载 / 安装包验签）。`status` 恒为非 `Valid`
+    /// 的拒绝原因——宿主按变体分情况出文案，不要去匹配错误字符串。
+    #[error("签名校验未通过: {status}")]
+    Signature {
+        status: crate::sign::SignatureStatus,
+    },
+    #[error("插件函数缺失: {0}")]
+    FnMissing(String),
+    #[error("插件未加载: {0}")]
+    NotLoaded(String),
+    #[error("IO 错误: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("插件存储错误: {0}")]
+    Storage(String),
+    #[error("{path}: {msg}")]
+    At {
+        path: PathBuf,
+        msg: Box<PluginError>,
+    },
+}
+
+/// 把 rhai 位置信息格式化成人类可读后缀（调试定位用），格式与
+/// `EvalAltResult`/`ParseError` 的 Display 一致：` (line L, position C)`。
+/// `Position::NONE`（宿主函数报错等场景）返回空串，不添噪声。
+pub(crate) fn position_suffix(pos: rhai::Position) -> String {
+    if pos.is_none() {
+        String::new()
+    } else {
+        format!(" ({pos})")
+    }
+}
+
+impl PluginError {
+    /// 把 `EvalAltResult` 归类：限额类单独成类，超时靠标记串识别，
+    /// 其余一律 Runtime（保底不 panic、不漏）。调用方据此决定熔断计数。
+    /// 注意：被解构的变体只取 payload/fn_name 会丢掉 rhai 的行号信息
+    /// （Display 兜底路径反而自带 ` (line X, position Y)`），这里手动补齐。
+    pub fn from_eval(err: Box<rhai::EvalAltResult>, timeout_ms: Option<u64>) -> Self {
+        use rhai::EvalAltResult as E;
+        match *err {
+            E::ErrorTooManyOperations(..) => PluginError::Limit {
+                kind: "operations",
+                detail: err.to_string(),
+            },
+            E::ErrorDataTooLarge(..) => PluginError::Limit {
+                kind: "data",
+                detail: err.to_string(),
+            },
+            E::ErrorStackOverflow(..)
+            | E::ErrorTooManyVariables(..)
+            | E::ErrorTooManyModules(..) => PluginError::Limit {
+                kind: "resource",
+                detail: err.to_string(),
+            },
+            E::ErrorRuntime(value, p) => {
+                let payload = value.to_string();
+                if payload.contains(TIMEOUT_MARKER) {
+                    PluginError::Timeout {
+                        ms: timeout_ms.unwrap_or(0),
+                    }
+                } else {
+                    // 宿主函数报的错（script_err）位置恒为 NONE；脚本自己
+                    // throw 的错有真实行号——有就用，别吞。
+                    PluginError::Runtime(format!("{payload}{}", position_suffix(p)))
+                }
+            }
+            E::ErrorFunctionNotFound(fn_name, p) => {
+                PluginError::FnMissing(format!("{fn_name}{}", position_suffix(p)))
+            }
+            // on_progress 中止的形态：ErrorTerminated(标记, pos)
+            E::ErrorTerminated(value, p) => {
+                let payload = value.to_string();
+                if payload.contains(TIMEOUT_MARKER) {
+                    PluginError::Timeout {
+                        ms: timeout_ms.unwrap_or(0),
+                    }
+                } else {
+                    PluginError::Runtime(format!("Script terminated{}", position_suffix(p)))
+                }
+            }
+            _ => {
+                // 其余变体走 Display——rhai 的 Display 自带 ` (line X, position Y)` 后缀
+                PluginError::Runtime(err.to_string())
+            }
+        }
+    }
+
+    /// 熔断计数只认运行期错误；编译期错误在加载时就已经拦截。
+    pub fn is_runtime_failure(&self) -> bool {
+        matches!(
+            self,
+            PluginError::Runtime(_) | PluginError::Timeout { .. } | PluginError::Limit { .. }
+        )
+    }
+
+    /// 签名拒绝原因：自身是 [`PluginError::Signature`]，或经
+    /// `At { path, msg }` 包装（插件目录 / zip 路径在外层）——沿包装链
+    /// 下钻。非签名类错误返回 `None`。
+    pub fn signature_status(&self) -> Option<&crate::sign::SignatureStatus> {
+        match self {
+            PluginError::Signature { status } => Some(status),
+            PluginError::At { msg, .. } => msg.signature_status(),
+            _ => None,
+        }
+    }
+}

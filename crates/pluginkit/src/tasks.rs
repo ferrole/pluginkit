@@ -1,0 +1,689 @@
+//! 异步任务：插件干耗时活（网络抓取等）不走阻塞调用。
+//!
+//! 模型（architecture.md §2.5）：
+//! - 插件脚本 `task_run(kind, payload)` → 立即拿到 task_id（不阻塞）；
+//! - 宿主启动时 `add_task_runner`（按 kind 精确注册，roadmap §4.4）或
+//!   `set_task_runner`（注册兜底 runner——先查精确 kind，未命中且兜底
+//!   runner supports 时用它，兼容旧宿主与旧测试）；
+//! - 后台线程跑完把结果推回 [`TaskBoard`]（途中可覆写 `run_with_progress`
+//!   推送进度，roadmap P1-1）；
+//! - 宿主（UI 轮询/空闲钩子，任意线程）调 `PluginHost::poll_tasks()`，
+//!   先回投进度 `on_task_progress(#{task_id, tag, frac, msg})`，再回投
+//!   插件 `on_task_done(task_id, #{ ok, value | error })`；
+//! - 什么时候泵由宿主定：有帧循环的每帧调；没有的可设 [`TaskWakeFn`]，
+//!   结果 / 进度一入队就被通知。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use serde_json::Value;
+
+use crate::plugin::{lock, lock_read, lock_write};
+
+/// 宿主实现的后台执行器：按 kind 分派（如 "http-get" 真抓取、
+/// "fake-fetch" 测试模拟）。在后台线程调用，必须 Send + Sync。
+pub trait TaskRunner: Send + Sync {
+    /// Err 升为 serde_json::Value（roadmap §2.1 P0-2 结构化错误）：
+    /// 建议形态 `{"code": "...", "message": "...", "data": {...}}`，
+    /// 插件脚本侧 `res.error` 因此是 map 或 string 双形态（旧 runner
+    /// 返回的纯字符串经 [`Value::String`] 包装天然兼容）。消灭脚本侧
+    /// `msg.contains("SS_NO_CRED")` 式错误字符串嗅探。
+    fn run(&self, kind: &str, payload: &Value) -> Result<Value, Value>;
+
+    /// 带进度推送的执行（roadmap P1-1）。default 直接转 [`Self::run`]：
+    /// 旧 runner 零改动即兼容；要报进度的 runner 覆写本方法，途中任意
+    /// 次调用 `progress(frac 0.0..=1.0, msg)` 即可（高频通道，宿主只在
+    /// 插件实现了 on_task_progress 时回投）。
+    fn run_with_progress(
+        &self,
+        kind: &str,
+        payload: &Value,
+        progress: &dyn Fn(f64, String),
+    ) -> Result<Value, Value> {
+        let _ = progress;
+        self.run(kind, payload)
+    }
+
+    /// 该任务要访问的网络 URL（roadmap §2.1 P1-3 出站声明统一门）。
+    /// None = 非网络任务，不受 net 权限 / manifest net_urls 白名单约束。
+    /// 提交点统一校验：定制 kind 与内置 "http" 走同一道门，绕不过
+    /// 出站声明。URL 含可变段（哈希/凭据查询串）时返回截到固定前缀
+    /// 的模板即可——校验目标是「域名是否在声明清单内」，不是逐字节
+    /// 比对（也免了把凭据泄进报错日志）。
+    fn net_decl(&self, _kind: &str, _payload: &Value) -> Option<String> {
+        None
+    }
+
+    /// 是否支持某 kind；不支持则 `task_run` 在调用线程同步报错（不发任务）。
+    fn supports(&self, kind: &str) -> bool {
+        let _ = kind;
+        true
+    }
+}
+
+/// 任务回投的唤醒回调：任务结果 / 进度事件入队之后，在入队的线程（任务
+/// 线程）上被调用，调用时不持有任务队列的锁。
+///
+/// 只做「通知宿主去泵」的事：别阻塞、别做重活（它占着刚跑完任务的那个
+/// 线程）。典型接法是往宿主自己的调度器发个信号（通道 / Notify / 事件
+/// 循环），由宿主的线程去调 `PluginHost::poll_tasks`。进度事件也会触发
+/// （否则长任务的进度要等到完成才回投），所以它可能是高频的，多个任务
+/// 线程也可能同时调它。它和 `poll_tasks` 的结果不是一一对应：别的线程
+/// 可能已经泵走了、任务可能已被取消、插件可能已卸载——醒来后空泵是
+/// 正常的。
+pub type TaskWakeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// 一条任务进度事件（TaskBoard 进度车道；poll_tasks 回投
+/// on_task_progress 后即取走，不落盘不积累）。
+#[derive(Debug, Clone)]
+pub struct ProgressEvent {
+    pub task_id: u64,
+    pub plugin_id: String,
+    /// task_run 第三参的发起方标记（与 [`TaskOutcome::tag`] 同口径）。
+    pub tag: String,
+    /// 0.0..=1.0；runner 自律，宿主不做 clamp（展示层自行兜底）。
+    pub frac: f64,
+    pub msg: String,
+}
+
+/// 单个已完成任务的结果（由 poll_tasks 交给插件后也返回给宿主展示）。
+#[derive(Debug, Clone)]
+pub struct TaskOutcome {
+    pub task_id: u64,
+    pub plugin_id: String,
+    pub kind: String,
+    /// task_run 第三参的发起方标记（arity-2 旧调用为空串）。
+    /// 脚本侧 on_task_done 的 res.tag，用来在一个回调里分派多个并发任务，
+    /// 替代两个真实插件逼出的 stage 字符串状态机。
+    pub tag: String,
+    pub ok: bool,
+    /// ok=true 时是结果值；ok=false 时是错误值（结构化 map 或字符串，
+    /// 与 [`TaskRunner::run`] 的 Err 同口径）。
+    pub value: Value,
+}
+
+/// 后台线程与泵线程（`poll_tasks`）之间的结果中转。
+#[derive(Default)]
+pub(crate) struct TaskBoard {
+    next_id: AtomicU64,
+    completed: Mutex<Vec<TaskOutcome>>,
+    /// 进度车道（roadmap P1-1）：与完成结果分开排队，poll_tasks 先
+    /// 回投进度再回投完成——同一任务的 frac 时间线不会被完成事件插队。
+    progress: Mutex<Vec<ProgressEvent>>,
+    /// 已取消的任务 id：drain 时过滤（线程无法强杀，取消 = 不回投结果）。
+    /// 被 drain 丢弃时同步移除，集合不增长。
+    cancelled: Mutex<std::collections::HashSet<u64>>,
+    /// 唤醒回调（[`TaskWakeFn`]）：结果 / 进度入队后调用。
+    wake: RwLock<Option<TaskWakeFn>>,
+}
+
+impl TaskBoard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn alloc_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn push(&self, outcome: TaskOutcome) {
+        self.completed.lock().unwrap().push(outcome);
+        self.wake();
+    }
+
+    fn push_progress(&self, ev: ProgressEvent) {
+        self.progress.lock().unwrap().push(ev);
+        self.wake();
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.progress.lock().unwrap().is_empty() || !self.completed.lock().unwrap().is_empty()
+    }
+
+    /// 先克隆出回调再调用：不在持锁时跑宿主代码。
+    fn wake(&self) {
+        let wake = self.wake.read().unwrap().clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    fn cancel(&self, task_id: u64) -> bool {
+        self.cancelled.lock().unwrap().insert(task_id)
+    }
+
+    /// 取走进度事件；已取消任务的进度同任务 id 丢弃（与完成结果同语义：
+    /// 用户都取消了，进度条更新没有意义）。不从 cancelled 集合移除——
+    /// 完成结果 drain 时统一清理（进度事件先于完成结果，集合必然还在）。
+    pub(crate) fn drain_progress(&self) -> Vec<ProgressEvent> {
+        let cancelled = self.cancelled.lock().unwrap();
+        let mut progress = self.progress.lock().unwrap();
+        progress
+            .drain(..)
+            .filter(|e| !cancelled.contains(&e.task_id))
+            .collect()
+    }
+
+    fn drain(&self) -> Vec<TaskOutcome> {
+        let mut cancelled = self.cancelled.lock().unwrap();
+        let mut completed = self.completed.lock().unwrap();
+        let mut kept = Vec::new();
+        for o in completed.drain(..) {
+            if cancelled.remove(&o.task_id) {
+                continue; // 已取消：结果静默丢弃
+            }
+            kept.push(o);
+        }
+        kept
+    }
+}
+
+/// 运行中的任务簿记（内部可变：任意线程可提交，任意线程可泵）：
+/// pending 记 task_id → 插件（task_cancel 校验归属用）；
+/// runners 是按 kind 精确注册的执行器表（roadmap §4.4）；
+/// runner 是兜底执行器（set_task_runner 的旧语义，见 resolve_runner）。
+pub(crate) struct TaskCenter {
+    pub board: Arc<TaskBoard>,
+    pub runner: RwLock<Option<Arc<dyn TaskRunner>>>,
+    pub runners: RwLock<HashMap<String, Arc<dyn TaskRunner>>>,
+    pub pending: Mutex<HashMap<u64, String>>,
+}
+
+impl TaskCenter {
+    pub fn new() -> Self {
+        Self {
+            board: Arc::new(TaskBoard::new()),
+            runner: RwLock::new(None),
+            runners: RwLock::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 设 / 撤唤醒回调（见 [`TaskWakeFn`]）。装上之前已入队的结果不会再
+    /// 有通知——有积压就补发一次，宿主不会干等。
+    pub fn set_wake(&self, wake: Option<TaskWakeFn>) {
+        *self.board.wake.write().unwrap() = wake;
+        if self.board.has_pending() {
+            self.board.wake();
+        }
+    }
+
+    /// 按 kind 精确注册执行器（同名覆盖）。多来源解耦：rhai-httpx 提供
+    /// "http"、宿主业务提供自己的 kind，互不干扰。
+    pub fn add_runner(&self, kind: &str, runner: Arc<dyn TaskRunner>) {
+        lock_write(&self.runners).insert(kind.to_string(), runner);
+    }
+
+    /// 解析某 kind 的执行器：先查精确注册表，未命中且兜底 runner
+    /// supports 时用兜底（set_task_runner 的旧宿主兼容语义）。
+    pub fn resolve_runner(&self, kind: &str) -> Option<Arc<dyn TaskRunner>> {
+        if let Some(r) = lock_read(&self.runners).get(kind) {
+            return Some(Arc::clone(r));
+        }
+        let fallback = lock_read(&self.runner).clone();
+        fallback.filter(|r| r.supports(kind))
+    }
+
+    /// 已精确注册的 kinds（排序；报错信息里列给脚本作者看）。
+    pub fn registered_kinds(&self) -> Vec<String> {
+        let mut kinds: Vec<String> = lock_read(&self.runners).keys().cloned().collect();
+        kinds.sort();
+        kinds
+    }
+
+    /// 发起任务。runner 缺失或 kind 不支持 → 同步报错给脚本，不发任务。
+    /// `tag` 是脚本侧 task_run 第三参（可选重载），原样透传到 TaskOutcome。
+    pub fn submit(
+        &self,
+        plugin_id: &str,
+        kind: &str,
+        payload: Value,
+        tag: &str,
+    ) -> Result<u64, String> {
+        let Some(runner) = self.resolve_runner(kind) else {
+            let kinds = self.registered_kinds();
+            // 完全没注册执行器 vs 注册了但不支持该 kind：两种报错分开说
+            let has_fallback = lock_read(&self.runner).is_some();
+            if !has_fallback && kinds.is_empty() {
+                return Err("宿主未注册任务执行器（set_task_runner / add_task_runner）".into());
+            }
+            // 报错列出可选项：脚本作者不用翻宿主源码就知道能用哪些 kind
+            return Err(format!(
+                "不支持的任务类型 {kind:?}（已注册: {}）",
+                kinds.join(", ")
+            ));
+        };
+        let task_id = self.board.alloc_id();
+        lock(&self.pending).insert(task_id, plugin_id.to_string());
+        let board = Arc::clone(&self.board);
+        let plugin_id = plugin_id.to_string();
+        let kind = kind.to_string();
+        let tag = tag.to_string();
+        std::thread::spawn(move || {
+            // 进度闭包：run_with_progress 途中把 (frac, msg) 推进 TaskBoard
+            // 进度车道（roadmap P1-1）。id/tag 克隆一份给闭包（每个事件
+            // 再克隆一次）——进度频率远低于字节拷贝的成本量级。
+            let (p_board, p_pid, p_tag) = (Arc::clone(&board), plugin_id.clone(), tag.clone());
+            let progress = move |frac: f64, msg: String| {
+                p_board.push_progress(ProgressEvent {
+                    task_id,
+                    plugin_id: p_pid.clone(),
+                    tag: p_tag.clone(),
+                    frac,
+                    msg,
+                });
+            };
+            // Err 已是 Value：结构化错误原样落 outcome，不再二次包装
+            let (ok, value) = match runner.run_with_progress(&kind, &payload, &progress) {
+                Ok(v) => (true, v),
+                Err(e) => (false, e),
+            };
+            board.push(TaskOutcome {
+                task_id,
+                plugin_id,
+                kind,
+                tag,
+                ok,
+                value,
+            });
+        });
+        Ok(task_id)
+    }
+
+    /// 本插件尚未回投的任务数（脚本 task_pending 的数据源）。
+    /// 配合 tag 后「busy = 有 pending 任务」成为一行守卫。
+    pub fn pending_count(&self, plugin_id: &str) -> usize {
+        lock(&self.pending)
+            .values()
+            .filter(|p| p.as_str() == plugin_id)
+            .count()
+    }
+
+    /// 取回全部已完成任务。取走后 pending 记录同步清掉。
+    pub fn drain(&self) -> Vec<TaskOutcome> {
+        let done = self.board.drain();
+        let mut pending = lock(&self.pending);
+        for o in &done {
+            pending.remove(&o.task_id);
+        }
+        done
+    }
+
+    /// 取消任务（只能是本插件发起的、尚未回投的任务）。
+    /// 后台线程照跑完，但其结果在 drain 时被丢弃，`on_task_done` 不触发。
+    /// 返回 false = 任务不存在 / 不属于该插件 / 已回投过。
+    pub fn cancel(&self, plugin_id: &str, task_id: u64) -> bool {
+        let mut pending = lock(&self.pending);
+        match pending.get(&task_id) {
+            Some(p) if p == plugin_id => {
+                pending.remove(&task_id);
+                self.board.cancel(task_id)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// 提交点注入可信调用者身份（[`crate::host_api::submit_task_checked`]
+/// 是唯一调用点，无条件覆写脚本给的任何值）。宿主 runner 据此定位
+/// per-插件沙箱目录（如 download 落 `<files_root>/<plugin_id>/`）——
+/// 脚本侧伪造他人 plugin_id 在这里被抹掉，越界写无从发生。
+pub(crate) fn inject_plugin_id(payload: &mut Value, plugin_id: &str) {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("plugin_id".into(), Value::String(plugin_id.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    struct FakeRunner;
+    impl TaskRunner for FakeRunner {
+        fn run(&self, kind: &str, payload: &Value) -> Result<Value, Value> {
+            match kind {
+                "slow-double" => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let n = payload["n"].as_i64().unwrap_or(0);
+                    Ok(json!({ "result": n * 2 }))
+                }
+                "struct-err" => Err(json!({
+                    "code": "SS_NO_CRED",
+                    "message": "未配置 Steam API key",
+                    "data": { "hint": "去设置页填 key" }
+                })),
+                "string-err" => Err(format!("未知任务类型 {kind:?}").into()),
+                _ => Err(format!("未知任务类型 {kind:?}").into()),
+            }
+        }
+
+        fn supports(&self, kind: &str) -> bool {
+            matches!(kind, "slow-double" | "struct-err" | "string-err")
+        }
+    }
+
+    #[test]
+    fn submit_and_drain() {
+        let tc = TaskCenter::new();
+        lock_write(&tc.runner).replace(Arc::new(FakeRunner));
+        let id = tc
+            .submit("p1", "slow-double", json!({ "n": 21 }), "")
+            .unwrap();
+        assert_eq!(id, 0);
+        assert_eq!(lock(&tc.pending).len(), 1);
+        assert!(tc.drain().is_empty()); // 还没跑完
+        std::thread::sleep(Duration::from_millis(120));
+        let done = tc.drain();
+        assert_eq!(done.len(), 1);
+        assert!(done[0].ok);
+        assert_eq!(done[0].value["result"], 42);
+        assert!(lock(&tc.pending).is_empty());
+        assert!(tc.drain().is_empty());
+    }
+
+    #[test]
+    fn tag_passthrough_and_arity2_empty() {
+        let tc = TaskCenter::new();
+        lock_write(&tc.runner).replace(Arc::new(FakeRunner));
+        tc.submit("p1", "slow-double", json!({ "n": 1 }), "thumb")
+            .unwrap();
+        // 旧 arity-2 调用（host_api 兜底）：tag 记空串
+        tc.submit("p1", "slow-double", json!({ "n": 2 }), "")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        let done = tc.drain();
+        assert_eq!(done.len(), 2);
+        assert_eq!(
+            done.iter().find(|o| o.tag == "thumb").unwrap().value["result"],
+            2
+        );
+        assert!(done.iter().all(|o| o.task_id != u64::MAX));
+    }
+
+    #[test]
+    fn pending_count_per_plugin_and_cancel() {
+        struct Slow;
+        impl TaskRunner for Slow {
+            fn run(&self, _k: &str, _p: &Value) -> Result<Value, Value> {
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(json!({}))
+            }
+        }
+        let tc = TaskCenter::new();
+        lock_write(&tc.runner).replace(Arc::new(Slow));
+        let a = tc.submit("p1", "slow", json!({}), "").unwrap();
+        tc.submit("p1", "slow", json!({}), "t").unwrap();
+        tc.submit("p2", "slow", json!({}), "").unwrap();
+        assert_eq!(tc.pending_count("p1"), 2);
+        assert_eq!(tc.pending_count("p2"), 1);
+        // 取消一个后计数同步下降
+        assert!(tc.cancel("p1", a));
+        assert_eq!(tc.pending_count("p1"), 1);
+        std::thread::sleep(Duration::from_millis(160));
+        let done = tc.drain();
+        // p1 剩 1 条（tag="t"），p1 的 cancel 不影响 p2
+        assert_eq!(done.iter().filter(|o| o.plugin_id == "p1").count(), 1);
+        assert_eq!(tc.pending_count("p1"), 0);
+        assert_eq!(tc.pending_count("p2"), 0);
+    }
+
+    #[test]
+    fn structured_error_map_reaches_outcome() {
+        let tc = TaskCenter::new();
+        lock_write(&tc.runner).replace(Arc::new(FakeRunner));
+        tc.submit("p1", "struct-err", json!({}), "q").unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let done = tc.drain();
+        assert_eq!(done.len(), 1);
+        assert!(!done[0].ok);
+        // 结构化错误原样落 outcome（不再包成 string），tag 一并透传
+        assert_eq!(done[0].value["code"], "SS_NO_CRED");
+        assert_eq!(done[0].value["data"]["hint"], "去设置页填 key");
+        assert_eq!(done[0].tag, "q");
+    }
+
+    #[test]
+    fn string_error_stays_string() {
+        let tc = TaskCenter::new();
+        lock_write(&tc.runner).replace(Arc::new(FakeRunner));
+        tc.submit("p1", "string-err", json!({}), "").unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let done = tc.drain();
+        // 纯字符串 Err 兼容：Value::String 形态
+        assert!(done[0].value.is_string());
+    }
+
+    #[test]
+    fn unknown_kind_fails_before_spawn() {
+        let tc = TaskCenter::new();
+        lock_write(&tc.runner).replace(Arc::new(FakeRunner));
+        let err = tc.submit("p1", "nope", json!({}), "").unwrap_err();
+        assert!(err.contains("不支持的任务类型"));
+    }
+
+    #[test]
+    fn no_runner_fails() {
+        let tc = TaskCenter::new();
+        assert!(tc.submit("p1", "x", json!({}), "").is_err());
+    }
+
+    /// 报进度的 runner：default run_with_progress 不带进度，须覆写。
+    struct ProgressRunner;
+    impl TaskRunner for ProgressRunner {
+        fn run(&self, _k: &str, _p: &Value) -> Result<Value, Value> {
+            Ok(json!({ "done": true }))
+        }
+        fn run_with_progress(
+            &self,
+            _k: &str,
+            _p: &Value,
+            progress: &dyn Fn(f64, String),
+        ) -> Result<Value, Value> {
+            progress(0.5, "一半".into());
+            progress(1.0, "完成".into());
+            Ok(json!({ "done": true }))
+        }
+        fn supports(&self, kind: &str) -> bool {
+            kind == "progressing"
+        }
+    }
+
+    /// 提交点覆写语义：脚本伪造的 plugin_id 被真实 pid 抹掉。
+    #[test]
+    fn inject_plugin_id_overwrites_spoofed_value() {
+        let mut payload = serde_json::json!({ "url": "https://x/f", "plugin_id": "victim" });
+        crate::tasks::inject_plugin_id(&mut payload, "attacker");
+        assert_eq!(payload["plugin_id"], "attacker");
+        // 非 map payload 不炸（runner 侧自己拒绝非 map）
+        let mut arr = serde_json::json!([1, 2]);
+        crate::tasks::inject_plugin_id(&mut arr, "p1");
+        assert_eq!(arr, serde_json::json!([1, 2]));
+    }
+
+    #[test]
+    fn progress_events_lane_drain_in_order() {
+        let tc = TaskCenter::new();
+        tc.add_runner("progressing", Arc::new(ProgressRunner));
+        tc.submit("p1", "progressing", json!({}), "dl").unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        // 进度先于完成：drain_progress 拿到两条，顺序保持
+        let evs = tc.board.drain_progress();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].frac, 0.5);
+        assert_eq!(evs[0].msg, "一半");
+        assert_eq!(evs[0].tag, "dl");
+        assert_eq!(evs[0].plugin_id, "p1");
+        assert_eq!(evs[1].frac, 1.0);
+        // 进度取走后完成结果照常可取
+        let done = tc.drain();
+        assert_eq!(done.len(), 1);
+        assert!(done[0].ok);
+        // 再 drain 进度为空（事件不积累）
+        assert!(tc.board.drain_progress().is_empty());
+    }
+
+    #[test]
+    fn cancelled_task_progress_dropped() {
+        struct SlowProgress;
+        impl TaskRunner for SlowProgress {
+            fn run(&self, _k: &str, _p: &Value) -> Result<Value, Value> {
+                Ok(json!({}))
+            }
+            fn run_with_progress(
+                &self,
+                _k: &str,
+                _p: &Value,
+                progress: &dyn Fn(f64, String),
+            ) -> Result<Value, Value> {
+                progress(0.1, "early".into());
+                std::thread::sleep(Duration::from_millis(60));
+                progress(0.9, "late".into());
+                Ok(json!({}))
+            }
+        }
+        let tc = TaskCenter::new();
+        tc.add_runner("prog", Arc::new(SlowProgress));
+        let id = tc.submit("p1", "prog", json!({}), "").unwrap();
+        assert!(tc.cancel("p1", id));
+        std::thread::sleep(Duration::from_millis(160));
+        // 取消任务的进度（含取消后仍会推的）全部丢弃
+        let evs = tc.board.drain_progress();
+        assert!(evs.iter().all(|e| e.task_id != id), "进度应被丢弃: {evs:?}");
+        assert!(tc.drain().is_empty());
+    }
+
+    #[test]
+    fn registry_exact_hit_preferred_over_fallback() {
+        struct Named(&'static str);
+        impl TaskRunner for Named {
+            fn run(&self, _k: &str, _p: &Value) -> Result<Value, Value> {
+                Ok(json!(self.0))
+            }
+        }
+        let tc = TaskCenter::new();
+        // 兜底 runner supports 一切；精确表里的 "exact" 必须赢
+        lock_write(&tc.runner).replace(Arc::new(Named("fallback")));
+        tc.add_runner("exact", Arc::new(Named("exact")));
+        tc.submit("p1", "exact", json!({}), "").unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(tc.drain()[0].value, json!("exact"));
+        // 未命中精确表 → 兜底
+        tc.submit("p1", "anything-else", json!({}), "").unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(tc.drain()[0].value, json!("fallback"));
+    }
+
+    #[test]
+    fn registry_same_kind_overwrites() {
+        struct Named(&'static str);
+        impl TaskRunner for Named {
+            fn run(&self, _k: &str, _p: &Value) -> Result<Value, Value> {
+                Ok(json!(self.0))
+            }
+        }
+        let tc = TaskCenter::new();
+        tc.add_runner("k", Arc::new(Named("v1")));
+        tc.add_runner("k", Arc::new(Named("v2")));
+        assert_eq!(tc.registered_kinds(), ["k"]);
+        tc.submit("p1", "k", json!({}), "").unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(tc.drain()[0].value, json!("v2"));
+    }
+
+    #[test]
+    fn unsupported_kind_error_lists_registered_kinds() {
+        struct Supported;
+        impl TaskRunner for Supported {
+            fn run(&self, _k: &str, _p: &Value) -> Result<Value, Value> {
+                Ok(json!({}))
+            }
+            fn supports(&self, kind: &str) -> bool {
+                matches!(kind, "http" | "ss-crc-query")
+            }
+        }
+        let tc = TaskCenter::new();
+        tc.add_runner("http", Arc::new(Supported));
+        tc.add_runner("ss-crc-query", Arc::new(Supported));
+        let err = tc.submit("p1", "x", json!({}), "").unwrap_err();
+        assert!(err.contains("不支持的任务类型"), "{err}");
+        assert!(err.contains("已注册: http, ss-crc-query"), "{err}");
+    }
+
+    #[test]
+    fn cancel_drops_result_before_delivery() {
+        struct Slow;
+        impl TaskRunner for Slow {
+            fn run(&self, _k: &str, _p: &Value) -> Result<Value, Value> {
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(json!({}))
+            }
+        }
+        let tc = TaskCenter::new();
+        lock_write(&tc.runner).replace(Arc::new(Slow));
+        let id = tc.submit("p1", "slow", json!({}), "").unwrap();
+        assert!(tc.cancel("p1", id));
+        // 不属于自己 / 不存在的任务取消失败
+        assert!(!tc.cancel("p2", id));
+        assert!(!tc.cancel("p1", 999));
+        // 等后台跑完再 drain：结果应被丢弃
+        std::thread::sleep(Duration::from_millis(160));
+        assert!(tc.drain().is_empty());
+        // 已回投过的任务再取消失败
+        assert!(!tc.cancel("p1", id));
+    }
+
+    /// 唤醒回调：进度事件与结果各触发一次；装回调时已有积压则补发一次；
+    /// 撤掉之后不再触发。
+    #[test]
+    fn wake_fn_fires_on_push_and_catches_up_on_install() {
+        struct Progressing;
+        impl TaskRunner for Progressing {
+            fn run(&self, _k: &str, _p: &Value) -> Result<Value, Value> {
+                Ok(json!({}))
+            }
+            fn run_with_progress(
+                &self,
+                _k: &str,
+                _p: &Value,
+                progress: &dyn Fn(f64, String),
+            ) -> Result<Value, Value> {
+                progress(0.5, "half".into());
+                Ok(json!({}))
+            }
+        }
+        let wait = Duration::from_secs(5);
+        let tc = TaskCenter::new();
+        tc.add_runner("prog", Arc::new(Progressing));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+
+        // 装回调之前就完成的任务：装上时补发一次，且只一次
+        tc.submit("p1", "prog", json!({}), "").unwrap();
+        while !tc.board.has_pending() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        tc.set_wake(Some(Arc::new(move || {
+            let _ = tx.send(());
+        })));
+        rx.recv_timeout(wait).unwrap();
+        assert!(rx.try_recv().is_err());
+
+        // 之后每个进度事件、每个结果各一次
+        tc.submit("p1", "prog", json!({}), "").unwrap();
+        rx.recv_timeout(wait).unwrap();
+        rx.recv_timeout(wait).unwrap();
+        assert_eq!(tc.drain().len(), 2);
+        tc.board.drain_progress();
+
+        // 撤掉之后不再触发
+        tc.set_wake(None);
+        tc.submit("p1", "prog", json!({}), "").unwrap();
+        while !tc.board.has_pending() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(tc.drain().len(), 1);
+    }
+}

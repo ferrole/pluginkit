@@ -1,0 +1,1327 @@
+//! UiBridge：PluginHost + gpui 动态控件状态（Input/Slider 实体、滚动句柄）
+//! + 面板渲染入口。宿主视图持有它并实现 [`UiEventTarget`] 完成事件回环。
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, RwLock};
+
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::{
+    App, AppContext, ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    KeyBinding, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, px, rgb,
+};
+use pluginkit::{PanelEntry, PluginError, PluginHost};
+
+use crate::render::{NodeCtx, NodeRenderer, Sink, UiEventTarget, render_node};
+use crate::theme::Theme;
+use crate::tree::UiEvent;
+use crate::tree::{UiEventKind, UiNode, parse_tree};
+
+/// 单面板渲染错误（进宿主 UI 的错误占位）。
+#[derive(Debug, Clone)]
+pub struct PanelError {
+    pub plugin_id: String,
+    pub panel_id: String,
+    pub error: String,
+}
+
+/// 已建过订阅的控件标记：(kind, plugin_id, control_id)。
+type SubKey = (String, String, String);
+
+/// 宿主注册的 modal 开启确认：返回 false 拒绝打开。缺省（未注册）语义 =
+/// modal 存在且未打开即允许（与历史宿主行为一致）。
+pub type ModalOpener = Box<dyn Fn(&str) -> bool>;
+
+/// 宿主注册的 modal 关闭通知（宿主侧收尾用，如停音频）。注意：桥在宿主
+/// 视图的 update 上下文内被调，闭包里不得再 `entity.update` 同一视图
+/// （gpui 会因重复可变借用 panic）——需要改视图状态请让闭包只投递消息，
+/// 由宿主的轮询循环消费。
+pub type ModalCloser = Box<dyn Fn(&str)>;
+
+/// [`UiBridge::render_scrolled_fn`] / 内部 [`UiBridge::render_scrolled_tree`]
+/// 的取树定位：插件 id、要调的函数、入参、面板 id 与滚动命名空间 kind。
+/// 收拢成 struct 是为参数表瘦身（原散参加 args 后超 clippy 的 7 参上限，
+/// 同 RenderCx 先例），modal/page 调用点也共享同一组定位字段。
+pub struct ScrolledFn<'a> {
+    pub plugin_id: &'a str,
+    /// 要调用的插件函数名（modal/page 的 open_fn、视图的 render_fn）。
+    pub fn_name: &'a str,
+    /// 该函数的入参（modal/page 无参传 `&[]`）。
+    pub args: &'a [serde_json::Value],
+    /// 面板 id（事件 sink 的 panel、滚动句柄键的一部分）。
+    pub id: &'a str,
+    /// 渲染种类前缀（"modal" / "page" / 宿主自选如 "libview"），参与
+    /// 滚动句柄与元素 id 命名空间。
+    pub kind: &'static str,
+}
+
+/// [`UiBridge::render_controlled`] 递归不变量：插件 id / 停靠区 / 主题
+/// 快照 / 事件回投句柄。收拢成 struct 是为参数表瘦身——递归每层只传一
+/// 个 Copy 值（原散参形态加 theme 后已超 clippy 的 7 参上限）。
+struct RenderCx<'a, V: UiEventTarget> {
+    plugin_id: &'a str,
+    zone: Option<&'static str>,
+    sink: &'a Sink<V>,
+    theme: &'a Theme,
+    /// 继承自祖先 Grid 的列数（最近 Grid 祖先优先）：Grid 分支对子树
+    /// 覆盖，登记 NavItem 时随条目打标（方向键 2D 步进的几何来源）。
+    nav_cols: Option<usize>,
+}
+
+// 手写 Clone/Copy：字段全是共享引用（Copy 与 V 无关），derive 会画蛇
+// 添足加 `V: Clone` 约束，把调用点的 Sink<V> 泛型卡死。
+impl<V: UiEventTarget> Clone for RenderCx<'_, V> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<V: UiEventTarget> Copy for RenderCx<'_, V> {}
+
+/// 聚焦条目绘制 bounds 的捕获槽类型（桥 ↔ 渲染注册表共享）：
+/// (panel, control, 窗口绝对坐标 bounds)——control 供宿主校验 bounds
+/// 属于哪个焦点（焦点变化帧槽里还是旧卡片的，新卡片的要等下一帧）。
+pub type FocusedBoundsSlot =
+    std::rc::Rc<std::cell::RefCell<Option<(String, String, gpui_kit::Bounds<gpui_kit::Pixels>)>>>;
+
+pub struct UiBridge {
+    pub host: PluginHost,
+    /// 运行期主题（roadmap §4.2）：共享引用 + 内部可变——宿主换主题走
+    /// [`UiBridge::set_theme`]，下帧渲染生效，不重建桥（桥被宿主视图
+    /// 持有，重建意味着丢掉控件实体/滚动位置/订阅）。渲染入口读快照
+    /// （[`UiBridge::theme`]），持有锁的时间 = 一次 clone，不跨渲染帧。
+    /// std RwLock 的中毒风险用 into_inner 兜底：gpui 单线程使用下不存
+    /// 在写线程 panic 的并发场景，中毒（理论可能）也绝不 wedge 渲染。
+    theme: Arc<RwLock<Theme>>,
+    /// 宿主私有控件（x_*）渲染器注册表（roadmap §4.1）：ty 全名 → 渲染器。
+    /// 宿主启动时注册；装卸插件不影响注册表（渲染器归宿主不归插件）。
+    node_renderers: HashMap<String, NodeRenderer>,
+    /// 已打开的插件 modal 栈（宿主视图原来各自维护——事件泵内建后收归
+    /// 桥，dispatch_standard 才能在无视图借用的情况下拦 OpenModal/__close）。
+    modal_stack: Vec<String>,
+    modal_opener: Option<ModalOpener>,
+    modal_closer: Option<ModalCloser>,
+    /// (plugin_id, control_id) → Input 实体。惰性创建；初始值以脚本树首次为准。
+    inputs: HashMap<(String, String), Entity<InputState>>,
+    /// (plugin_id, control_id) → 上一帧树里的 input value。用于区分「脚本改了
+    /// 树值」（要推进实体）和「用户打字只改了实体」（树值没动，不能推——
+    /// 否则打字会被旧树值冲掉）。slider 靠拖拽瞬时性没这个问题，input 必须
+    /// 显式记录。
+    input_tree_values: HashMap<(String, String), String>,
+    /// (plugin_id, control_id) → Slider 实体。
+    sliders: HashMap<(String, String), Entity<SliderState>>,
+    /// (plugin_id, control_id) → Textarea 实体（描述树 v1.3 多行输入）。
+    /// 生命周期/双写防冲同 inputs（见上）。
+    textareas: HashMap<(String, String), Entity<TextareaState>>,
+    /// (plugin_id, control_id) → 上一帧树里的 text_area value。同
+    /// input_tree_values：区分「脚本改树值」与「用户打字只改实体」。
+    textarea_tree_values: HashMap<(String, String), String>,
+    /// tabs 激活态（描述树 v1.3）：`tabs:{panel}:{id}` → Rc<Cell<usize>>。
+    /// Rc<Cell> 是刻意的——tab 头点击闭包是 'static，拿不到 &mut bridge，
+    /// 捕获 Rc 直改再 notify（同 dock 的 Cell 惯例）。树里的 active 只作
+    /// entry 首次初值，实体已有则以实体为准。
+    tabs_active: HashMap<String, Rc<Cell<usize>>>,
+    /// chip_row 展开态（描述树 v1.3）：`chiprow:{panel}:{id}` → Rc<Cell<bool>>。
+    /// 纯本地视图态（不回投 ui_event），+N/收起点击闭包直改 + notify。
+    /// 注：键按 panel 不带 plugin_id（跨插件同名面板的此状态会互串——
+    /// 只是一个 bool/usize 的视图态，无数据风险），装卸插件不清理（残留
+    /// 两个小 Cell 无害，同 id 重装还能续上展开态）。
+    chiprow_expanded: HashMap<String, Rc<Cell<bool>>>,
+    /// panel_id → 整面板滚动句柄（跨渲染保持滚动位置）。
+    scrolls: HashMap<String, ScrollHandle>,
+    /// Input/Slider 事件订阅，按控件键保活（drop 即退订；同时兼作
+    /// 「已订阅」去重表——entry 缺席 = 未订阅）。插件卸载时随条目一并
+    /// drop：订阅闭包持有旧控件实体的强引用，留在 Vec 里会泄漏实体。
+    subs: HashMap<SubKey, gpui_kit::Subscription>,
+    /// 最近一次渲染的面板错误（按面板覆盖；渲染成功即清除）。
+    errors: HashMap<String, PanelError>,
+    /// 插件菜单项快捷键表（roadmap §4.6）：path → keystroke 串（如
+    /// "cmd-shift-c"）。为什么放 gpui 侧而不是 pluginkit：register_menu
+    /// 归 pluginkit crate，键位是宿主（gpui）概念且必须与宿主 keymap
+    /// 查重——宿主启动后按 path 配键（opt-in），桥在绑定前统一查冲突。
+    menu_keys: HashMap<String, String>,
+    /// 已成功挂进 keymap 的 path 集（幂等：rebuild_menus 每次装卸插件
+    /// 都会跑，重复 bind 会让 keymap 里堆重复绑定）。键位变更 = 宿主先
+    /// 重新 set_menu_keybinding（同 path 覆盖会重置此标记，见方法注释）。
+    menu_keys_bound: std::collections::HashSet<String>,
+    /// 手柄/键盘导航登记表：渲染期按视觉顺序重建（render_docked 结尾
+    /// 从 nav_sink 发布）。宿主据它建光标表——confirm 走 on_ui_event /
+    /// dock apply_action，与鼠标点击同一命令路径（padnav 惯例）。
+    pub nav_items: Vec<crate::render::NavItem>,
+    /// 渲染期收集缓冲（RefCell：dock 部件与树控件交错登记，避开借用
+    /// 冲突）；render_docked 结尾 take 进 nav_items。
+    pub(crate) nav_sink: std::cell::RefCell<Vec<crate::render::NavItem>>,
+    /// 本帧聚焦条目的绘制 bounds（窗口绝对坐标）：聚焦元素渲染期用
+    /// on_children_prepainted 捕获（(panel, bounds)），宿主拿它与自己的
+    /// 滚动视口比较、越界调 offset——插件树滚动跟随（内容跟手柄光标）
+    /// 的几何来源。Rc<RefCell> 刻意（'static 闭包捕获，同 dock Cell 惯例）。
+    focused_item_bounds: FocusedBoundsSlot,
+    /// 宿主设置的聚焦控件（渲染期给它画 accent 描边环）。在 render_docked
+    /// 之前用上一帧 nav_items 算好（一帧滞后，列表稳定时无感）。
+    pub nav_focus: Option<(String, String)>,
+}
+
+impl UiBridge {
+    pub fn new(host: PluginHost, theme: Theme) -> Self {
+        Self {
+            host,
+            theme: Arc::new(RwLock::new(theme)),
+            node_renderers: HashMap::new(),
+            modal_stack: Vec::new(),
+            modal_opener: None,
+            modal_closer: None,
+            inputs: HashMap::new(),
+            input_tree_values: HashMap::new(),
+            sliders: HashMap::new(),
+            textareas: HashMap::new(),
+            textarea_tree_values: HashMap::new(),
+            tabs_active: HashMap::new(),
+            chiprow_expanded: HashMap::new(),
+            scrolls: HashMap::new(),
+            subs: HashMap::new(),
+            errors: HashMap::new(),
+            nav_items: Vec::new(),
+            nav_sink: std::cell::RefCell::new(Vec::new()),
+            focused_item_bounds: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            nav_focus: None,
+            menu_keys: HashMap::new(),
+            menu_keys_bound: std::collections::HashSet::new(),
+        }
+    }
+
+    /// 注册宿主私有控件渲染器（roadmap §4.1）。ty 为节点 type 全名
+    /// （约定 x_ 前缀命名空间，如 "x_emu_screen"）。渲染 `UiNode::Custom`
+    /// 时查此表：命中交给闭包；未命中面板内画错误占位（不 crash）。
+    pub fn set_node_renderer(&mut self, ty: &str, r: NodeRenderer) {
+        self.node_renderers.insert(ty.to_string(), r);
+    }
+
+    /// 给插件菜单项配快捷键（roadmap §4.6，宿主 opt-in）。`path` 与插件
+    /// `register_menu` 的 path 一致（如 "工具/清理"）；`key` 是 gpui
+    /// keystroke 串（如 "cmd-shift-c"）。
+    ///
+    /// 实际挂键分两步：宿主在 `set_menus` **之前**调 [`Self::bind_menu_keys`]
+    /// ——macOS 原生菜单的快捷键展示读的是 keymap，先绑键菜单才会显示
+    /// ⌘⇧C。冲突（keystroke 已被宿主/其他插件占用）在 bind 阶段检测，
+    /// log_warn 并跳过（不挂），菜单点击路径不受影响。
+    pub fn set_menu_keybinding(&mut self, path: &str, key: &str) {
+        if self.menu_keys.get(path).is_some_and(|k| k == key) {
+            return; // 同键重设：无需重置幂等标记
+        }
+        self.menu_keys.insert(path.to_string(), key.to_string());
+        // path 键位有变化（或首次配置）：允许重新走一遍冲突检测/绑定
+        self.menu_keys_bound.remove(path);
+    }
+
+    /// 把 [`Self::set_menu_keybinding`] 配好的键挂进 keymap（宿主在每次
+    /// rebuild_menus 的 `cx.set_menus` 之前调用）。返回本次实际挂上的
+    /// path 列表（宿主可用来打日志/测试断言）。
+    ///
+    /// 跳过项（均 tracing::warn，不中断其余键位）：
+    /// 1. path 未注册（插件被卸载/未声明 menu）；
+    /// 2. keystroke 解析失败（拼错）；
+    /// 3. 冲突：keystroke 已在 keymap（宿主键位或本批先挂的插件键位），
+    ///    表内同键多条 path 由 [`crate::menu::dedupe_menu_keys`] 先到先得。
+    pub fn bind_menu_keys(&mut self, cx: &mut App) -> Vec<String> {
+        if self.menu_keys.is_empty() {
+            return Vec::new();
+        }
+        // 幂等 + 表内查重（纯函数，可单测）：过滤掉已挂过/同键重复的条目
+        let wanted: Vec<(String, String)> = self
+            .menu_keys
+            .iter()
+            .filter(|(p, _)| !self.menu_keys_bound.contains(*p))
+            .map(|(p, k)| (p.clone(), k.clone()))
+            .collect();
+        let (wanted, _dups) = crate::menu::dedupe_menu_keys(wanted);
+        let mut bound = Vec::new();
+        // path → action 现查注册表（装卸即时生效）
+        let items = crate::menu::menu_items(&self.host);
+        for (path, key) in wanted {
+            let Some(action) = items
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map(|(_, a)| a.clone())
+            else {
+                tracing::warn!(path = %path, key = %key, "插件菜单键位跳过：path 未注册（插件卸载或未声明 menu）");
+                continue;
+            };
+            // 动态 keystroke 串走 parse_with_os（parse 只收 &'static str）
+            let Ok(keystroke) = gpui_kit::Keystroke::parse_with_os(&key, cx.platform_info().os)
+            else {
+                tracing::warn!(path = %path, key = %key, "插件菜单键位跳过：keystroke 解析失败");
+                continue;
+            };
+            // 与宿主/其他插件既有键位查重：keymap 里该 keystroke 已有绑定
+            // 即冲突，不覆盖（宿主键位优先，插件侧静默降级为菜单点击）。
+            let clash = cx.all_bindings_for_input(std::slice::from_ref(&keystroke));
+            if let Some(owner) = clash.first().map(|b| b.action().name()) {
+                tracing::warn!(
+                    path = %path,
+                    key = %key,
+                    owner = owner,
+                    "插件菜单键位跳过：与既有键位冲突"
+                );
+                continue;
+            }
+            // KeyBinding::new 只收 &'static str，动态串必须走 load；
+            // use_key_equivalents 与宿主 KeyBinding::new 一致取 false。
+            match KeyBinding::load(&key, Box::new(action), None, false, None, cx) {
+                Ok(binding) => {
+                    cx.bind_keys([binding]);
+                    self.menu_keys_bound.insert(path.clone());
+                    bound.push(path);
+                }
+                Err(e) => {
+                    tracing::warn!(path = %path, key = %key, error = %e, "插件菜单键位跳过：绑定失败");
+                }
+            }
+        }
+        bound
+    }
+
+    /// 换主题（roadmap §4.2）：写入共享引用，下一帧渲染生效。`&self`
+    /// 是刻意的——宿主在只有共享借用的上下文（如别的持有者经 Arc）也
+    /// 能切主题，无需等桥的可变借用。
+    pub fn set_theme(&self, theme: Theme) {
+        *self.theme.write().unwrap_or_else(|e| e.into_inner()) = theme;
+    }
+
+    /// 读主题快照（clone 一份；渲染入口各取一次，渲染期间用局部引用
+    /// 传递，不再碰锁）。中毒时取内部值继续——锁中毒只说明某次写时
+    /// panic，主题数据本身仍是上个完整值。
+    pub fn theme(&self) -> Theme {
+        self.theme.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 注册 modal 开启确认闭包（缺省：modal 存在且未打开即允许）。
+    pub fn set_modal_opener(&mut self, opener: ModalOpener) {
+        self.modal_opener = Some(opener);
+    }
+
+    /// 注册 modal 关闭通知闭包（含 `__close`/esc/backdrop/宿主主动关闭）。
+    pub fn set_modal_closer(&mut self, closer: ModalCloser) {
+        self.modal_closer = Some(closer);
+    }
+
+    /// 当前打开的 modal 栈（内建事件泵持有，宿主渲染 overlay 时读它）。
+    pub fn open_modals(&self) -> &[String] {
+        &self.modal_stack
+    }
+
+    /// 打开 modal（事件泵 OpenModal 拦截入口）：存在性 + 去重 + 宿主
+    /// opener 确认；返回是否真的打开了。
+    fn open_modal(&mut self, modal_id: &str) -> bool {
+        if self.host.modal_of(modal_id).is_none() || self.modal_stack.iter().any(|m| m == modal_id)
+        {
+            return false;
+        }
+        if let Some(opener) = &self.modal_opener
+            && !opener(modal_id)
+        {
+            return false;
+        }
+        self.modal_stack.push(modal_id.to_string());
+        true
+    }
+
+    /// 关闭 modal（`__close` 拦截 / esc / backdrop / 宿主主动关闭共用）：
+    /// 出栈 + 回调宿主 closer + 自动回投 `modal_closed` 钩子（原先是宿主
+    /// 侧字符串约定样板，现在内建）。返回被关闭的 modal id。
+    pub fn close_modal(&mut self, modal_id: Option<&str>) -> Option<String> {
+        let id = modal_id
+            .map(str::to_string)
+            .or_else(|| self.modal_stack.last().cloned())?;
+        self.modal_stack.retain(|m| m != &id);
+        if let Some(closer) = &self.modal_closer {
+            closer(&id);
+        }
+        let _ = self
+            .host
+            .call_hook("modal_closed", serde_json::json!({ "modal": id }));
+        Some(id)
+    }
+
+    /// 内建事件泵（roadmap §4.3）：宿主把 `UiEventTarget::on_ui_event`
+    /// 的实现换成这一行调用，即可获得 OpenModal / `__close` / modal_closed
+    /// / ui_event 转投全套内建行为。宿主接入总共三步：
+    ///
+    /// 1. 需要门禁时 `set_modal_opener`（可省，缺省全允许）；
+    /// 2. 需要关闭收尾时 `set_modal_closer`（可省，缺省无操作）；
+    /// 3. `on_ui_event` 里调 `self.bridge.dispatch_standard(ev, cx)`。
+    ///
+    /// 转投 `ui_event` 钩子的脚本错误走 `tracing::warn`（桥不持有宿主
+    /// 日志通道）；modal 栈由桥持有（`open_modals()` 读，`close_modal`
+    /// 主动关），宿主视图不再自维护 open_modals 列表。
+    pub fn dispatch_standard<V: UiEventTarget>(&mut self, ev: UiEvent, cx: &mut Context<V>) {
+        match &ev.kind {
+            UiEventKind::OpenModal(modal_id) => {
+                self.open_modal(modal_id);
+            }
+            // `__close` 是魔法控件 id：modal 树里点它 = 关闭所在 modal
+            // （sink 的 panel 即 modal id，与历史约定一致）
+            UiEventKind::Click
+                if ev.control == "__close" && self.modal_stack.contains(&ev.panel) =>
+            {
+                self.close_modal(Some(ev.panel.as_str()));
+            }
+            _ => {
+                let payload = serde_json::to_value(&ev).unwrap_or(serde_json::Value::Null);
+                for outcome in self.host.call_hook("ui_event", payload) {
+                    if let Err(e) = outcome.result {
+                        tracing::warn!(
+                            plugin = %outcome.plugin_id,
+                            error = %e,
+                            "插件 ui_event 处理错误"
+                        );
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 库视图翻页事件拦截（ui-customization.md §3 / P2）：事件 `data` 里
+    /// 带 `__page` 魔法键（数字 = **相对** ±1，与 `__close` 魔法 id 同风格
+    /// 的宿主保留语义）→ 返回页码增量，宿主自行换页并重调 render_fn。
+    ///
+    /// 纯函数（可单测）：只认 object map 里的整数值（rhai 整数经 JSON
+    /// 序列化就是数字）；`__page` 缺失 / 非对象 / 非数字都返回 None，事件
+    /// 照走 `ui_event` hook。只有**当前激活视图面板**的事件才进宿主拦截
+    /// （调用方按 panel id 过滤），其余面板不受影响——panel/page 的
+    /// `dispatch_standard` 语义不动。
+    pub fn library_view_page_delta(ev: &UiEvent) -> Option<i64> {
+        ev.data.as_ref()?.get("__page")?.as_i64()
+    }
+
+    /// 当前全部面板声明（每次即时查注册表，装卸即时生效）。
+    pub fn panels(&self) -> Vec<PanelEntry> {
+        self.host.panels()
+    }
+
+    pub fn error_for(&self, panel_id: &str) -> Option<&PanelError> {
+        self.errors.get(panel_id)
+    }
+
+    /// 查插件声明的 modal（打开前校验 + 拿标题）。
+    pub fn modal_of(&self, modal_id: &str) -> Option<pluginkit::ModalEntry> {
+        self.host.modal_of(modal_id)
+    }
+
+    /// 查插件声明的平铺页面（打开前校验 + 拿标题）。
+    pub fn page_of(&self, page_id: &str) -> Option<pluginkit::PageEntry> {
+        self.host.page_of(page_id)
+    }
+
+    /// 渲染插件 modal 内容（调 open_fn 取描述树；sink 的 panel = modal id，
+    /// 事件照常回投 ui_event 钩子，宿主按约定拦截 `__close` 关闭）。
+    pub fn render_modal<V: UiEventTarget>(
+        &mut self,
+        modal: &pluginkit::ModalEntry,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> Result<gpui_kit::AnyElement, String> {
+        self.render_scrolled_tree(
+            ScrolledFn {
+                plugin_id: &modal.plugin_id,
+                fn_name: &modal.open_fn,
+                args: &[],
+                id: &modal.id,
+                kind: "modal",
+            },
+            window,
+            cx,
+        )
+    }
+
+    /// 渲染插件平铺页面（Page）内容：与 modal 同一描述树渲染路径，滚动
+    /// 状态独立（`page:{id}` 键）。
+    pub fn render_page<V: UiEventTarget>(
+        &mut self,
+        page: &pluginkit::PageEntry,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> Result<gpui_kit::AnyElement, String> {
+        self.render_scrolled_tree(
+            ScrolledFn {
+                plugin_id: &page.plugin_id,
+                fn_name: &page.open_fn,
+                args: &[],
+                id: &page.id,
+                kind: "page",
+            },
+            window,
+            cx,
+        )
+    }
+
+    /// 带参渲染口（ui-customization.md §3 / P2 库视图）：与 render_page
+    /// 同一渲染路径（调 fn 取树 → 渲染 → 滚动包装），但函数名与入参由
+    /// 调用方经 [`ScrolledFn`] 指定。`kind` 参与滚动句柄与元素 id 的命名
+    /// 空间（传 "libview" 等自选前缀即可与 page/modal 互不干扰）。anyemu
+    /// 的库列表视图因 ctx 缓存与失败回落的取数逻辑在宿主侧（PluginCenter
+    /// 自行 call_plugin_fn 加 parse_tree 后走 render_plain_tree），不走此
+    /// 口——此口留给无需宿主缓存的简单带参场景。
+    pub fn render_scrolled_fn<V: UiEventTarget>(
+        &mut self,
+        f: ScrolledFn<'_>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> Result<gpui_kit::AnyElement, String> {
+        self.render_scrolled_tree(f, window, cx)
+    }
+
+    /// modal/page 共用的描述树渲染：按 [`ScrolledFn`] 定位调 fn 取树 →
+    /// 渲染（Input/Slider 拦截）→ 滚动区加 Scrollbar 兄弟 overlay（anyemu
+    /// 惯例）。
+    fn render_scrolled_tree<V: UiEventTarget>(
+        &mut self,
+        f: ScrolledFn<'_>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> Result<gpui_kit::AnyElement, String> {
+        let ScrolledFn {
+            plugin_id,
+            fn_name: open_fn,
+            args,
+            id,
+            kind,
+        } = f;
+        let value = self
+            .host
+            .call_plugin_fn(plugin_id, open_fn, args)
+            .map_err(|e| {
+                let m = match e {
+                    PluginError::Runtime(m) => m,
+                    other => other.to_string(),
+                };
+                // 渲染错误双通道：页面照旧显示给用户，同时进插件日志面板
+                // ——只在页面上显示的话，作者无从定位（本插件日志一条不剩）。
+                self.host.log_plugin(
+                    plugin_id,
+                    pluginkit::LogLevel::Error,
+                    &format!("{kind} {id:?} 渲染失败（{open_fn}）: {m}"),
+                );
+                m
+            })?;
+        let tree = parse_tree(&value).map_err(|e| {
+            // 描述树形状错误同理：脚本「跑成功」但产出了宿主渲染不了的树
+            //（如 children 传了单对象而非数组），单看页面提示很难对上号。
+            self.host.log_plugin(
+                plugin_id,
+                pluginkit::LogLevel::Error,
+                &format!("{kind} {id:?} 描述树形状错误（{open_fn}）: {e}"),
+            );
+            e.to_string()
+        })?;
+        let sink = Sink::<V>::new(id.to_string(), &cx.entity());
+        let theme = self.theme();
+        let content = self.render_controlled(
+            RenderCx {
+                plugin_id,
+                zone: None,
+                sink: &sink,
+                theme: &theme,
+                nav_cols: None,
+            },
+            &tree,
+            window,
+            cx,
+        );
+        // 内容包滚动约束：插件内容高度不可控（如预览候选列表），溢出
+        // 面边界会画出容器之外。
+        let scroll = self
+            .scrolls
+            .entry(format!("{kind}:{id}"))
+            .or_default()
+            .clone();
+        // 滚动区 + Scrollbar 兄弟 overlay（anyemu 惯例）。scroller 显式
+        // flex_col + flex_1 约束高度（缺省 taffy 主轴是 row，不约束高度
+        // 的话内容撑开容器，overflow 永远不产生——实测滚动失效）。
+        Ok(div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{kind}-scroll-{id}")))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .child(content),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::new(&scroll)
+                        .axis(ScrollbarAxis::Vertical)
+                        .viewport_from_layout(),
+                ),
+            )
+            .into_any_element())
+    }
+
+    /// 渲染一棵宿主自管的描述树（宿主已 parse_tree、可能还做了缓存——
+    /// anyemu 游戏 chrome 层是首个用例）：事件 sink 的 panel = `panel_id`
+    /// （照常回投 ui_event 钩子），Input/Slider/Tabs 等动态控件实体键与
+    /// modal/page 同一命名空间，`x_*` 节点查宿主渲染器注册表。
+    ///
+    /// 与 [`Self::render_page`] / [`Self::render_modal`] 的差别：无滚动
+    /// 包装——chrome 是画布的布局替换层，滚动语义归插件自己用 scroll
+    /// 节点声明，宿主不再代包一层。`publish` 控制渲染结尾是否发布导航
+    /// 登记表（谁渲染谁发布）：游戏 chrome 帧传 true（游戏分支没有别的
+    /// 发布点）；**与停靠面板同帧渲染的场景传 false**（如 anyemu 库页
+    /// 插件视图——树先渲染进 nav_sink，render_docked 结尾统一发布，提前
+    /// take 会把视图的登记项冲掉）。
+    pub fn render_plain_tree<V: UiEventTarget>(
+        &mut self,
+        plugin_id: &str,
+        panel_id: &str,
+        tree: &UiNode,
+        publish: bool,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> gpui_kit::AnyElement {
+        let sink = Sink::<V>::new(panel_id.to_string(), &cx.entity());
+        // 主题快照取一次，整棵树共用（渲染期间不再碰锁，同 render_panel）
+        let theme = self.theme();
+        let content = self.render_controlled(
+            RenderCx {
+                plugin_id,
+                zone: None,
+                sink: &sink,
+                theme: &theme,
+                nav_cols: None,
+            },
+            tree,
+            window,
+            cx,
+        );
+        if publish {
+            self.publish_nav_items();
+        }
+        content
+    }
+
+    /// 渲染一个插件面板（整面板一个滚动区）。
+    pub fn render_panel<V: UiEventTarget>(
+        &mut self,
+        panel: &PanelEntry,
+        zone: &'static str,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> gpui_kit::AnyElement {
+        match self.try_render_panel(panel, zone, window, cx) {
+            Ok(el) => el,
+            Err(err) => {
+                self.errors.insert(
+                    panel.id.clone(),
+                    PanelError {
+                        plugin_id: panel.plugin_id.clone(),
+                        panel_id: panel.id.clone(),
+                        error: err.clone(),
+                    },
+                );
+                div()
+                    .text_size(px(13.0))
+                    .text_color(rgb(self.theme().danger))
+                    .child(format!("⚠ 面板 {} 出错: {err}", panel.id))
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn try_render_panel<V: UiEventTarget>(
+        &mut self,
+        panel: &PanelEntry,
+        zone: &'static str,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> Result<gpui_kit::AnyElement, String> {
+        let value = self
+            .host
+            .call_plugin_fn(&panel.plugin_id, &panel.render_fn, &[])
+            .map_err(|e| {
+                let m = match e {
+                    PluginError::Runtime(m) => m,
+                    other => other.to_string(),
+                };
+                // 与 page/modal 同款双通道：显示 + 插件日志
+                self.host.log_plugin(
+                    &panel.plugin_id,
+                    pluginkit::LogLevel::Error,
+                    &format!("panel {:?} 渲染失败（{}）: {m}", panel.id, panel.render_fn),
+                );
+                m
+            })?;
+        let tree = parse_tree(&value).map_err(|e| {
+            self.host.log_plugin(
+                &panel.plugin_id,
+                pluginkit::LogLevel::Error,
+                &format!(
+                    "panel {:?} 描述树形状错误（{}）: {e}",
+                    panel.id, panel.render_fn
+                ),
+            );
+            e.to_string()
+        })?;
+
+        let sink = Sink::<V>::new(panel.id.clone(), &cx.entity());
+        // 主题快照取一次，整棵面板树共用（渲染期间不再碰锁）
+        let theme = self.theme();
+        let content = self.render_controlled(
+            RenderCx {
+                plugin_id: &panel.plugin_id,
+                zone: Some(zone),
+                sink: &sink,
+                theme: &theme,
+                nav_cols: None,
+            },
+            &tree,
+            window,
+            cx,
+        );
+        // 滚动句柄按 plugin:panel 复合键存（防同名遗留问题）
+        let scroll = self
+            .scrolls
+            .entry(format!("{}:{}", panel.plugin_id, panel.id))
+            .or_default()
+            .clone();
+        // 滚动区 + Scrollbar 必须是兄弟 overlay（anyemu 惯例，见 library.rs 注释）
+        let area = div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "scroll-{}-{}",
+                        panel.plugin_id, panel.id
+                    )))
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .child(content),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::new(&scroll)
+                        .axis(ScrollbarAxis::Vertical)
+                        .viewport_from_layout(),
+                ),
+            );
+        self.errors.remove(&panel.id);
+        Ok(area.into_any_element())
+    }
+
+    /// 处理 input/slider 两类带宿主侧实体的控件，其余转纯渲染器。
+    /// `rcx.theme` 由渲染入口快照后传入（见 [`UiBridge::theme`]）——递归
+    /// 期不回头碰共享引用，借用关系也简单（&mut self 与 &theme 并存）。
+    fn render_controlled<V: UiEventTarget>(
+        &mut self,
+        rcx: RenderCx<'_, V>,
+        node: &UiNode,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> gpui_kit::AnyElement {
+        // 解包成局部绑定：函数体沿用散参命名，递归点直接回传 rcx（Copy）
+        let RenderCx {
+            plugin_id,
+            zone,
+            sink,
+            theme,
+            nav_cols,
+        } = rcx;
+        match node {
+            UiNode::Input {
+                id,
+                value,
+                placeholder,
+            } => {
+                // 导航登记（roadmap §4.6）：input 进表，confirm 语义 =
+                // 仅聚焦/取消聚焦（NavActivate::Input，不产生 UiEvent——
+                // 避免手柄误触发改值，见变体注释）。聚焦态画 accent 环。
+                let mut nav = crate::render::NavRegistry {
+                    items: &self.nav_sink,
+                    focus: &self.nav_focus,
+                    zone,
+                    focused_bounds: Some(self.focused_item_bounds.clone()),
+                };
+                let focused =
+                    nav.register(&sink.panel, id, crate::render::NavActivate::Input, nav_cols);
+                let key = (plugin_id.to_string(), id.clone());
+                let entity = self.inputs.entry(key.clone()).or_insert_with(|| {
+                    cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder(placeholder.clone())
+                            .default_value(value.clone())
+                    })
+                });
+                // 树是状态唯一真源：脚本改树里的 value → 推进实体
+                // （set_value 不发 InputEvent，不会绕回插件）。用户打字只改
+                // 实体、树值不变（比对 input_tree_values）→ 不推，否则每次
+                // 渲染都会把输入框冲回旧树值（slider 没有这问题：拖拽中树值
+                // 跟着手势走）。
+                let tree_changed =
+                    self.input_tree_values.get(&key).map(String::as_str) != Some(value.as_str());
+                if tree_changed && entity.read(cx).value().as_ref() != value {
+                    let e = entity.clone();
+                    let v = value.clone();
+                    e.update(cx, |st, sctx| st.set_value(v, window, sctx));
+                }
+                self.input_tree_values.insert(key.clone(), value.clone());
+                let sub_key = ("input".into(), plugin_id.into(), id.clone());
+                self.subs.entry(sub_key).or_insert_with(|| {
+                    let sink = sink.clone();
+                    let ctl = id.clone();
+                    // InputEvent::Change 是单元变体，值从实体读
+                    cx.subscribe(entity, move |_this, entity, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let text = entity.read(cx).value().to_string();
+                            sink.emit(ctl.clone(), UiEventKind::Change(text), cx);
+                        }
+                    })
+                });
+                let el = Input::new(entity).w_full().into_any_element();
+                if focused {
+                    crate::render::focus_overlay(el, theme)
+                } else {
+                    el
+                }
+            }
+            UiNode::Scroll {
+                id,
+                max_height,
+                children,
+            } => {
+                // 滚动区包装：句柄按 plugin:scroll:id 跨帧保持（滚动位置
+                // 不因重渲染丢失）。children 收进 vstack 后整体可滚，
+                // Scrollbar 兄弟 overlay（anyemu 惯例，见 library.rs 注释）。
+                let scroll = self
+                    .scrolls
+                    .entry(format!("{plugin_id}:scroll:{id}"))
+                    .or_default()
+                    .clone();
+                let mut kids = div().flex().flex_col().gap(px(theme.gap_lg)).w_full();
+                for c in children {
+                    kids = kids.child(self.render_controlled(rcx, c, window, cx));
+                }
+                // 无 max_height：flex_1 占满有界父容器（父容器高度受限时
+                // 产生溢出才能滚）；有 max_height：按声明值截断。
+                let mut scroller = div()
+                    .id(SharedString::from(format!(
+                        "plugin-scroll-{plugin_id}-{id}"
+                    )))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .child(kids);
+                if let Some(h) = max_height {
+                    scroller = scroller.max_h(px(*h));
+                } else {
+                    scroller = scroller.flex_1().min_h_0();
+                }
+                div()
+                    .relative()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(scroller)
+                    .child(
+                        div().absolute().inset_0().child(
+                            Scrollbar::new(&scroll)
+                                .id(SharedString::from(format!(
+                                    "plugin-scroll-{plugin_id}-{id}-bar"
+                                )))
+                                .axis(ScrollbarAxis::Vertical)
+                                .viewport_from_layout(),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            UiNode::Slider {
+                id,
+                value,
+                min,
+                max,
+            } => {
+                // 注册为一个导航项：聚焦后 ←→ 调值（宿主发 Slide）。
+                // 走 NavRegistry::register（与纯渲染器同一份登记/焦点逻辑，
+                // 此前是手写复刻，已出现过两份走样）。
+                let mut nav = crate::render::NavRegistry {
+                    items: &self.nav_sink,
+                    focus: &self.nav_focus,
+                    zone,
+                    focused_bounds: Some(self.focused_item_bounds.clone()),
+                };
+                let focused = nav.register(
+                    &sink.panel,
+                    id,
+                    crate::render::NavActivate::Slider {
+                        value: *value,
+                        min: *min,
+                        max: *max,
+                    },
+                    nav_cols,
+                );
+                let key = (plugin_id.to_string(), id.clone());
+                let (min32, max32, val32) = (*min as f32, *max as f32, *value as f32);
+                let entity = self.sliders.entry(key).or_insert_with(|| {
+                    cx.new(|_| {
+                        SliderState::new()
+                            .min(min32)
+                            .max(max32)
+                            .default_value(val32)
+                    })
+                });
+                // 树是状态唯一真源：导航 ←→ 调值 / 脚本改值后树里的 value
+                // 变了，但滑杆视觉读的是实体（只在创建时播种）——不同步的
+                // 话手柄/键盘调值时树文字变了、滑杆钮纹丝不动（实测踩坑）。
+                // set_value 只 notify 不发 SliderEvent，不会绕回插件。
+                if (entity.read(cx).value().end() - val32).abs() > 0.01 {
+                    let e = entity.clone();
+                    e.update(cx, |st, sctx| st.set_value(val32, window, sctx));
+                }
+                let sub_key = ("slider".into(), plugin_id.into(), id.clone());
+                self.subs.entry(sub_key).or_insert_with(|| {
+                    let sink = sink.clone();
+                    let ctl = id.clone();
+                    cx.subscribe(entity, move |_this, _e, event: &SliderEvent, cx| {
+                        if let SliderEvent::Change(v) = event {
+                            sink.emit(ctl.clone(), UiEventKind::Slide(v.end() as f64), cx);
+                        }
+                    })
+                });
+                let el = Slider::new(entity).w_full().into_any_element();
+                if focused {
+                    crate::render::focus_overlay(el, theme)
+                } else {
+                    el
+                }
+            }
+            UiNode::Tabs { id, tabs, active } => {
+                // 激活态按 `tabs:{panel}:{id}` 键跨帧保持（同 scroll 句柄的
+                // 从紧哲学：同名控件跨帧/跨树重渲染不丢切换）。entry 语义
+                // 天然落实「树 active 只作初值」：实体已有 Cell 时 or_insert
+                // 直接返回旧值，树里每帧重发的 active 不再回写——否则脚本
+                // ui_refresh 会把用户的 tab 切换冲回初值（同 input 树值的
+                // 既有坑）。
+                let key = format!("tabs:{}:{}", sink.panel, id);
+                let cell = self
+                    .tabs_active
+                    .entry(key)
+                    .or_insert_with(|| Rc::new(Cell::new(active.unwrap_or(0))))
+                    .clone();
+                // tab 数随树变化（脚本增删 tab），越界钳回有效范围；
+                // 空 tabs 时 saturating_sub 兜住不 panic（bar 为空排）
+                let active_idx = cell.get().min(tabs.len().saturating_sub(1));
+                // tab 头一排：视觉照抄 dock.rs 多面板 tab 条（激活项 accent
+                // 下划线），颜色/圆角全走 Theme token；条高/内边距/间隙是
+                // 组件几何留字面量（同 dock 惯例）。不进 NavRegistry：tab
+                // 头的手柄导航本期不做。
+                let mut bar = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .h(px(28.0))
+                    .px(px(6.0))
+                    .border_b_1()
+                    .border_color(gpui_kit::rgba(theme.hairline_rgba()));
+                for (i, (label, _kids)) in tabs.iter().enumerate() {
+                    let is_active = i == active_idx;
+                    // 'static 点击闭包在构造期生成：捕获激活 Cell + sink。
+                    // 点击 = 本地切换（Cell）+ Change(label) 回投（脚本可
+                    // 同步状态；emit 内含 notify，脚本不处理也不影响本地
+                    // 切换生效）。
+                    let cell = cell.clone();
+                    let sink = sink.clone();
+                    let ctl = id.clone();
+                    // 闭包与 tab 标签各用一份 label（闭包是 'static，不能
+                    // 与渲染期子节点共享同一 String）
+                    let emit_label = label.clone();
+                    // hover 文字色先取值再进闭包（'static 不能借 &Theme，同 Card）
+                    let hover_text = rgb(theme.text);
+                    let ds = format!("ui-tabs-{}-{id}-{i}", sink.panel);
+                    let mut tab = div()
+                        .id(SharedString::from(format!(
+                            "plugin-tabs-{}-{id}-{i}",
+                            sink.panel
+                        )))
+                        // debug_selector：测试/宿主 devtools 按它取框（同 item）
+                        .debug_selector(move || ds.clone())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(px(26.0))
+                        .px(px(8.0))
+                        .rounded(px(theme.radius_md))
+                        .cursor_pointer()
+                        .text_color(rgb(if is_active {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        }))
+                        .hover(move |s| s.text_color(hover_text))
+                        .on_click(move |_: &ClickEvent, _window, cx| {
+                            cell.set(i);
+                            sink.emit(ctl.clone(), UiEventKind::Change(emit_label.clone()), cx);
+                        });
+                    if is_active {
+                        // accent 下划线标识激活 tab（alpha 走 Theme.accent_strong）
+                        tab = tab
+                            .border_b_2()
+                            .border_color(gpui_kit::rgba(theme.accent_rgba()));
+                    }
+                    bar = bar.child(
+                        tab.child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .font_weight(if is_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .child(label.clone()),
+                        ),
+                    );
+                }
+                // 只渲染激活 tab 的 children（非激活不进帧——隐藏控件不参与
+                // 命中测试/导航），且走 render_controlled 递归以拦 Input/TextArea
+                let mut content = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme.gap_lg))
+                    .w_full()
+                    .pt(px(6.0));
+                if let Some((_label, kids)) = tabs.get(active_idx) {
+                    for c in kids {
+                        content = content.child(self.render_controlled(rcx, c, window, cx));
+                    }
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .child(bar)
+                    .child(content)
+                    .into_any_element()
+            }
+            UiNode::TextArea {
+                id,
+                value,
+                placeholder,
+                rows,
+            } => {
+                // 多行输入（v1.3）：gpui-kit 有现成多行组件 Textarea
+                // （gpui-component input 模块，TextareaState = 多行模式
+                // InputBaseState，与 InputState 同一套编辑引擎），直接用、
+                // 无降级。事件语义与 input 完全一致（InputEvent::Change →
+                // Change(全文)）。不进导航表：input 的 confirm 语义已收敛
+                // 为「仅聚焦」（NavActivate::Input 不产生 UiEvent，防手柄
+                // 误触发改值），多行输入聚焦后还有换行/滚动交互，手柄侧
+                // 更复杂，本期不做。
+                let key = (plugin_id.to_string(), id.clone());
+                let entity = self.textareas.entry(key.clone()).or_insert_with(|| {
+                    cx.new(|cx| {
+                        TextareaState::new(window, cx)
+                            .placeholder(placeholder.clone())
+                            .default_value(value.clone())
+                    })
+                });
+                // 双写防冲机制照抄 input 路径（input_tree_values 模式）：
+                // 树值只作初值/外部写回，用户打字只改实体、树值不动（否则
+                // 每次渲染都会把输入冲回旧树值）。set_value 不发 InputEvent，
+                // 不会绕回插件。
+                let tree_changed =
+                    self.textarea_tree_values.get(&key).map(String::as_str) != Some(value.as_str());
+                if tree_changed && entity.read(cx).value().as_ref() != value {
+                    let e = entity.clone();
+                    let v = value.clone();
+                    e.update(cx, |st, sctx| st.set_value(v, window, sctx));
+                }
+                self.textarea_tree_values.insert(key.clone(), value.clone());
+                let sub_key = ("textarea".into(), plugin_id.into(), id.clone());
+                self.subs.entry(sub_key).or_insert_with(|| {
+                    let sink = sink.clone();
+                    let ctl = id.clone();
+                    // InputEvent::Change 是单元变体，值从实体读（与 input 同源）
+                    cx.subscribe(entity, move |_this, entity, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let text = entity.read(cx).value().to_string();
+                            sink.emit(ctl.clone(), UiEventKind::Change(text), cx);
+                        }
+                    })
+                });
+                // rows → 高度：行高约 20px + 上下内边距 12px（组件几何近似；
+                // rows 已在解析层钳 2..=12，高度上界可控不撑爆面板）
+                Textarea::new(entity)
+                    .h(px(*rows as f32 * 20.0 + 12.0))
+                    .w_full()
+                    .into_any_element()
+            }
+            UiNode::ChipRow {
+                id,
+                max_visible,
+                children,
+            } => {
+                // 折叠切分是纯函数（render::chip_row_split，可单测）；展开
+                // 态按 `chiprow:{panel}:{id}` 键跨帧保持（entry 语义同 tabs）。
+                // 不进导航表：+N/收起是纯本地视图态（不回投 ui_event），手柄
+                // 导航本期不覆盖。
+                let key = format!("chiprow:{}:{}", sink.panel, id);
+                let cell = self
+                    .chiprow_expanded
+                    .entry(key)
+                    .or_insert_with(|| Rc::new(Cell::new(false)))
+                    .clone();
+                let expanded = cell.get();
+                let (visible, hidden) =
+                    crate::render::chip_row_split(children, *max_visible as usize, expanded);
+                let mut row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(theme.gap))
+                    .w_full();
+                for c in &visible {
+                    row = row.child(self.render_controlled(rcx, c, window, cx));
+                }
+                // +N chip：tone 跟随最后一个可见 chip（视觉延续）；点击本地
+                // 展开（Cell 翻转 + notify，无 ui_event——脚本无感的视图态）。
+                if hidden > 0 {
+                    let accent = matches!(visible.last(),
+                        Some(UiNode::Chip { tone, .. }) if tone == "accent");
+                    let cell = cell.clone();
+                    let sink = sink.clone();
+                    let ds = format!("ui-chiprow-{}-{id}-more", sink.panel);
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "plugin-chiprow-{}-{id}-more",
+                                sink.panel
+                            )))
+                            .debug_selector(move || ds.clone())
+                            .flex()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(theme.radius_sm))
+                            .text_size(px(10.0))
+                            .text_color(rgb(if accent {
+                                theme.accent
+                            } else {
+                                theme.text_muted
+                            }))
+                            .bg(gpui_kit::rgba(theme.chip_bg_rgba(accent)))
+                            .cursor_pointer()
+                            .on_click(move |_: &ClickEvent, _window, cx| {
+                                cell.set(true);
+                                sink.notify(cx);
+                            })
+                            .child(format!("+{hidden}")),
+                    );
+                } else if expanded && children.len() > *max_visible as usize {
+                    // 展开态的收起 chip（同 chip 皮肤、弱化 tone）：再点一次
+                    // 恢复折叠。折叠数 > 0 才可能出现（ children ≤ max_visible
+                    // 时没有折叠语义）
+                    let cell = cell.clone();
+                    let sink = sink.clone();
+                    let ds = format!("ui-chiprow-{}-{id}-less", sink.panel);
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "plugin-chiprow-{}-{id}-less",
+                                sink.panel
+                            )))
+                            .debug_selector(move || ds.clone())
+                            .flex()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(theme.radius_sm))
+                            .text_size(px(10.0))
+                            .text_color(rgb(theme.text_muted))
+                            .bg(gpui_kit::rgba(theme.chip_bg_rgba(false)))
+                            .cursor_pointer()
+                            .on_click(move |_: &ClickEvent, _window, cx| {
+                                cell.set(false);
+                                sink.notify(cx);
+                            })
+                            .child("收起"),
+                    );
+                }
+                row.into_any_element()
+            }
+            UiNode::VStack { children, .. }
+            | UiNode::HStack { children, .. }
+            | UiNode::List { children }
+            | UiNode::Grid { children, .. } => {
+                // 容器构建与纯渲染器共用（render::build_container）；
+                // 子节点递归回本函数以拦 Input/Slider。Grid 对子树覆盖
+                // nav_cols（最近 Grid 祖先优先），其余容器继承。
+                let grid_cols = match node {
+                    UiNode::Grid { columns, .. } => Some(*columns as usize),
+                    _ => None,
+                };
+                let mut child_rcx = rcx;
+                child_rcx.nav_cols = grid_cols.or(nav_cols);
+                crate::render::build_container(node, children, theme, |child, _| {
+                    self.render_controlled(child_rcx, child, window, cx)
+                })
+            }
+            UiNode::Custom { ty, attrs, id } => {
+                // 宿主私有控件（roadmap §4.1）：查注册表分流。先克隆 Arc
+                // 再动 window/cx，避免持有 &self 的同时拆借参数。
+                match self.node_renderers.get(ty).cloned() {
+                    Some(renderer) => {
+                        let panel = sink.panel.clone();
+                        let mut ctx = NodeCtx {
+                            attrs,
+                            id: id.as_deref(),
+                            panel: &panel,
+                            window,
+                            cx,
+                            emit: crate::render::NodeEmit::new(&panel, sink),
+                        };
+                        match renderer(&mut ctx) {
+                            Some(el) => el,
+                            // 注册表认识这个名字但渲染器拒渲染：与「未注册」
+                            // 区分文案，插件作者不用猜是哪边的锅
+                            None => {
+                                crate::render::custom_placeholder(ty, "宿主渲染器拒绝渲染", theme)
+                            }
+                        }
+                    }
+                    None => crate::render::custom_placeholder(ty, "未在宿主注册", theme),
+                }
+            }
+            other => {
+                let mut nav = crate::render::NavRegistry {
+                    items: &self.nav_sink,
+                    focus: &self.nav_focus,
+                    zone,
+                    focused_bounds: Some(self.focused_item_bounds.clone()),
+                };
+                render_node(other, sink, theme, &mut nav, nav_cols)
+            }
+        }
+    }
+
+    /// 发布本帧导航登记表（nav_sink → nav_items）。dock 渲染结尾与宿主
+    /// 自渲染插件树（如平铺页面）各自调用——谁渲染谁发布。
+    pub fn publish_nav_items(&mut self) {
+        self.nav_items = self.nav_sink.take();
+    }
+
+    /// 帧内摘走自 `start` 起新登记的导航条目（宿主自管树的收集通道）。
+    /// 为什么存在：render_docked 开头会 clear sink、结尾只发布 dock 自己
+    /// 的条目——插件库视图（render_plain_tree publish=false）的条目若留
+    /// 在 sink 里会被冲掉。宿主在渲染视图树前后各记一次位置，把视图条目
+    /// 摘进自己的缓冲、dock 发布后再并回 nav_items 表头（anyemu
+    /// PluginCenter::render_library_view / GameView 库分支）。
+    pub fn nav_sink_len(&self) -> usize {
+        self.nav_sink.borrow().len()
+    }
+
+    pub fn drain_nav_sink_from(&mut self, start: usize) -> Vec<crate::render::NavItem> {
+        let mut sink = self.nav_sink.borrow_mut();
+        let start = start.min(sink.len());
+        sink.split_off(start)
+    }
+
+    /// 取走本帧聚焦条目的绘制 bounds（(panel, 窗口绝对坐标 bounds)）。
+    /// 宿主滚动跟随用：与自己的滚动视口 bounds 比较，越界即调 offset。
+    pub fn take_focused_item_bounds(
+        &mut self,
+    ) -> Option<(String, String, gpui_kit::Bounds<gpui_kit::Pixels>)> {
+        self.focused_item_bounds.borrow_mut().take()
+    }
+
+    /// 插件卸载/禁用时清掉其控件实体、滚动状态与事件订阅。订阅必须
+    /// 随插件移除：闭包持有旧 Input/Slider 实体的强引用，留着会让
+    /// 反复装卸插件的会话持续泄漏实体。
+    pub fn forget_plugin(&mut self, plugin_id: &str) {
+        let keys: Vec<(String, String)> = self
+            .inputs
+            .keys()
+            .chain(self.sliders.keys())
+            .chain(self.textareas.keys())
+            .filter(|(p, _)| p == plugin_id)
+            .cloned()
+            .collect();
+        for k in keys {
+            self.inputs.remove(&k);
+            self.sliders.remove(&k);
+            self.textareas.remove(&k);
+            self.input_tree_values.remove(&k);
+            self.textarea_tree_values.remove(&k);
+            // drop Subscription 即退订并释放闭包持有的实体引用。
+            self.subs
+                .remove(&("input".into(), k.0.clone(), k.1.clone()));
+            self.subs
+                .remove(&("slider".into(), k.0.clone(), k.1.clone()));
+            self.subs
+                .remove(&("textarea".into(), k.0.clone(), k.1.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `__page` 魔法键解析（P2）：整数取相对增量；缺失/非对象/非数字/
+    /// 浮点一律 None——事件照走 ui_event hook，不做静默换页。
+    #[test]
+    fn library_view_page_delta_parses_relative_int_only() {
+        let ev = |data: Option<serde_json::Value>| UiEvent {
+            panel: "arcade".into(),
+            control: "next".into(),
+            kind: UiEventKind::Click,
+            data,
+        };
+        // 相对 ±1
+        assert_eq!(
+            UiBridge::library_view_page_delta(&ev(Some(serde_json::json!({ "__page": 1 })))),
+            Some(1)
+        );
+        assert_eq!(
+            UiBridge::library_view_page_delta(&ev(Some(serde_json::json!({ "__page": -1 })))),
+            Some(-1)
+        );
+        // data 可与其他业务键并存
+        assert_eq!(
+            UiBridge::library_view_page_delta(&ev(Some(serde_json::json!(
+                { "__page": 1, "path": "/games/a.zip" }
+            )))),
+            Some(1)
+        );
+        // 无 data / 非 __page 键 / 非数字 / 浮点 → None
+        assert_eq!(UiBridge::library_view_page_delta(&ev(None)), None);
+        assert_eq!(
+            UiBridge::library_view_page_delta(&ev(Some(serde_json::json!({ "go": 1 })))),
+            None
+        );
+        assert_eq!(
+            UiBridge::library_view_page_delta(&ev(Some(serde_json::json!(
+                { "__page": "next" }
+            )))),
+            None
+        );
+        assert_eq!(
+            UiBridge::library_view_page_delta(&ev(Some(serde_json::json!({ "__page": 1.5 })))),
+            None
+        );
+    }
+}

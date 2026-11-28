@@ -1,0 +1,212 @@
+# pluginkit
+
+**pluginkit** is the GUI-agnostic core of a plugin system for Rust applications. Plugins are [Rhai](https://crates.io/crates/rhai) scripts. The host embeds a `PluginHost`, loads plugins from a directory or from source, and calls what they register. Every host function a script can call is gated by a permission declared in the plugin manifest: a function the plugin did not ask for does not exist in its engine.
+
+- `PluginHost`: load, unload, reload and toggle plugins; call commands, plugin functions and hooks.
+- Extension-point registry: commands, menus, tray items, panels, modals, pages, hooks, plus extension kinds the host defines.
+- Sandbox policy and circuit breaker: resource limits, a timeout per call, automatic disable on repeated errors.
+- Storage backends (memory, redb, JSON files, or your own) and background task runners.
+- Distribution as source or as ed25519-signed grain bytecode, plus the `pluginkit-build` CLI.
+
+```toml
+[dependencies]
+pluginkit = "0.1"
+```
+
+The full documentation below is in Chinese.
+
+---
+
+## 概览
+
+pluginkit 不依赖任何 GUI 框架。`PluginHost` 是入口，插件的加载、卸载、热重载和启停，扩展点注册表，权限与沙箱策略，错误熔断，存储，后台任务都从它走。一个插件就是一个目录：`plugin.toml` 清单加一个 Rhai 入口脚本。宿主只做三件事：建 `PluginHost`，登记自己要开放的能力，加载插件。
+
+## 最小示例
+
+宿主建一个 `PluginHost`，加载一个申请了 `commands` 权限的插件，再调用它注册的命令。从目录加载用 `load_dir`；加载时宿主执行脚本的 `plugin_init()`，注册都写在这个函数里：
+
+```rust,ignore
+use pluginkit::{BreakerConfig, PluginHost, SandboxPolicy};
+
+let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
+host.load_source(
+    r#"id = "hello"
+       name = "Hello"
+       version = "0.1.0"
+       api_version = 1
+       permissions = ["commands"]"#,
+    r#"fn plugin_init() { register_command("hi", "say_hi"); }
+       fn say_hi() { "你好"; }"#,
+).unwrap();
+
+let v = host.call_command("hi", &[]).unwrap();
+assert_eq!(v, serde_json::json!("你好"));
+```
+
+## 插件清单 plugin.toml
+
+```toml
+id = "http-demo"                   # 唯一标识
+name = "HTTP 抓取演示"
+version = "0.1.0"
+api_version = 1
+entry = "main.rhai"
+permissions = ["tasks", "net", "storage", "ui"]
+net_urls = ["http://127.0.0.1:*/api/*"]
+author = "pluginkit"
+description = "演示后台抓取任务和结果回投"
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `id`、`name` | 唯一标识和显示名，都必填。`id` 用小写字母、数字、`-`、`_`，不超过 64 个字符 |
+| `version` | 插件自己的版本，宿主只展示；缺省 `"0.1.0"` |
+| `api_version` | 目前只接受 `1`，缺省也是 `1` |
+| `entry` | 入口脚本，相对插件目录；缺省 `main.rhai` |
+| `distribution` | `source`（缺省）或 `grain`，见下文 |
+| `permissions` | 申请的权限，见下一节 |
+| `net_urls` | 网络出站声明（glob）。非空时脚本只能访问匹配的地址，同时仍受宿主出站策略约束 |
+| `config` | `[[config]]` 配置项：`key`、`type`（`bool` / `int` / `float` / `string` / `enum`）、`default`，可选 `label`、`description`、`min`、`max`、`options`。申请了 `config` 权限就要至少声明一项 |
+| `author`、`description` | 展示用，可以省略 |
+
+## 脚本能用什么
+
+每个权限对应一组函数，清单里申请了才存在：
+
+| 权限 | 脚本函数 |
+| --- | --- |
+| `commands` | `register_command` |
+| `menu` | `register_menu`、`register_context_menu` |
+| `tray` | `register_tray_item` |
+| `panel` | `register_panel` |
+| `modal` | `register_modal`、`ui_open_modal`、`ui_close_modal` |
+| `page` | `register_page`、`ui_open_page`、`ui_close_page` |
+| `chrome` | `register_game_chrome` |
+| `hooks` | `register_hook` |
+| `storage` | `storage_set`、`storage_get`、`storage_get_or`、`storage_delete`、`storage_keys`、`storage_clear` |
+| `config` | `config_get`、`config_set`、`config_all`、`config_reset` |
+| `tasks` | `task_run`、`task_pending`、`task_cancel` |
+| `net` | 不提供函数；`task_run("http", …)` 另外需要它 |
+| `files` | `file_write_b64`、`file_read_b64`、`file_meta`、`file_delete`、`file_list`、`file_copy` |
+| `library` | `register_library_view`，同时需要 `ui` |
+| `ui` | `ui_toast`、`ui_toast_actions`、`ui_refresh` |
+
+不用申请的常驻函数：`log_info` / `log_warn` / `log_error` / `log_kv` 写日志，`json_parse` / `json_stringify` / `json_get` 处理 JSON，`re_match` / `re_find` / `re_replace` / `re_split` 是正则，另有 `now_ms`、`sha256_hex`、`crc32`、`register_extension`，以及 [rhai-scraper](https://crates.io/crates/rhai-scraper) 的 HTML CSS 选择器。`host_call` 也常驻，每个具名处理器由宿主按权限登记。
+
+下面是演示插件 `http-demo` 的脚本节选。发起任务后立即返回，结果由宿主回投给 `on_task_done`：
+
+```rhai
+fn fetch_games(base_url) {
+    let tid = task_run("http", #{
+        method: "GET",
+        url: base_url + "/api/games",
+    });
+    log_info("已发起抓取任务 #" + tid);
+    tid;
+}
+
+// 任务回投入口：#{ task_id, ok, value | error }
+fn on_task_done(result) {
+    if result.ok {
+        let data = json_parse(result.value.body);
+        let count = len(data.games);
+        ui_toast("ok", "抓取完成：拿到 " + count + " 个游戏");
+        storage_set("last_fetch_count", count);
+    } else {
+        ui_toast("error", "抓取失败：" + result.error);
+    }
+}
+```
+
+`error` 可能是字符串，也可能是带 `code` 的对象；常驻函数 `err_code(result)` 从中取出机器可读的错误码，成功时返回空串。
+
+## 宿主接入
+
+| 方法 | 作用 |
+| --- | --- |
+| `load_dir`、`load_source`、`load_manifest` | 从目录加载；从内存里的清单和脚本加载；从已解析的清单和目录加载 |
+| `unload`、`disable`、`enable`、`reload_from_dir`、`reload_script` | 卸载、停用、启用、热重载 |
+| `call_command`、`call_plugin_fn`、`call_hook` | 调用命令、调用插件函数、广播 hook 事件 |
+| `registry_snapshot`、`panels`、`pages`、`menus` 等 | 读取插件的登记内容 |
+| `drain_events`、`take_logs`、`poll_tasks` | 取走装载事件、插件日志、后台任务结果 |
+| `set_host_handler`、`add_engine_hook` | 登记宿主能力：同步的 JSON 处理器，脚本用 `host_call` 调；Rhai 引擎钩子，用来注册原生函数 |
+| `register_permission`、`register_extension_kind` | 声明宿主自己的权限和扩展点种类 |
+| `set_task_runner`、`add_task_runner`、`set_task_wake_fn` | 登记后台任务执行器；没有帧循环的宿主用唤醒回调 |
+| `set_ui_delegate`、`set_files_root` | 界面回调；插件文件沙箱的根目录，不设则文件函数不注册 |
+
+宿主能力一律在加载插件之前登记。下面的策略在默认值上收紧了限额，并把出站网络限制在本机：
+
+```rust,ignore
+use std::sync::Arc;
+use std::time::Duration;
+use pluginkit::net::HttpTaskRunner;
+use pluginkit::{BreakerConfig, PluginHost, SandboxPolicy, UiDelegate};
+
+// 宿主的界面回调：这里只把 toast 打印到终端。
+struct PrintUi;
+impl UiDelegate for PrintUi {
+    fn open_modal(&self, _: &str, _: &str) {}
+    fn close_modal(&self, _: &str, _: &str) {}
+    fn toast(&self, plugin_id: &str, level: &str, message: &str) {
+        println!("[{level}] {plugin_id}: {message}");
+    }
+}
+
+let policy = SandboxPolicy {
+    max_operations: 100_000,
+    max_string_size: 1_000,
+    max_array_size: 1_000,
+    max_call_levels: 16,
+    call_timeout: Some(Duration::from_millis(100)),
+    net_http: SandboxPolicy::default().net_http.with_allowed_hosts(["127.0.0.1"]),
+    ..SandboxPolicy::default()
+};
+let host = PluginHost::new(policy.clone(), BreakerConfig::default());
+host.set_ui_delegate(Arc::new(PrintUi));
+host.set_task_runner(Arc::new(HttpTaskRunner::new(policy.net_http.clone())));
+
+// 一个目录一个插件：plugin.toml + main.rhai
+let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect("加载插件");
+```
+
+能跑的完整版本见仓库里的 `http_demo` 示例。另外几种扩展方式：
+
+- `set_host_handler(名字, 权限, 处理器)` 登记同步查询，脚本侧写 `host_call(名字, payload)`，进出都是 JSON，不需要额外依赖。
+- `add_engine_hook` 注册原生函数。钩子签名是 `Fn(&mut rhai::Engine, &EngineCtx)`，`ctx.permissions` 是该插件申请的权限集，照它门控。这条路要求宿主直接依赖 `rhai`，pluginkit 不导出它。
+- 宿主自己的权限写在 `pluginkit-host.toml` 里，用 `HostDescriptor::install` 登记进宿主。`pluginkit-build check` 从插件目录向上找到这个文件，校验清单里的权限拼写。
+- 存储默认在内存里。要持久化就用 `PluginHost::with_redb_storage`（写入即提交）或 `with_json_storage`（按插件分文件）；`with_storage` 接任何 `StorageStore` 实现。
+
+## 安全模型
+
+- **权限**：在构建引擎时生效。清单没申请的权限，对应的宿主函数不存在；申请了宿主不认识的权限，加载时会告警。
+- **沙箱**：操作数、字符串/数组/map 的大小、表达式深度、调用层数都有上限，每次调用受 `call_timeout` 约束，不能加载模块，`eval` 禁用。默认是 100 万次操作、500 毫秒超时。
+- **熔断**：滑动窗口内运行错误达到阈值就自动禁用插件，默认 60 秒内 5 次。
+- **网络**：脚本要先有 `net` 权限；清单的 `net_urls` 非空时只能访问匹配的地址；最后还要过宿主的 `net_http` 出站策略。
+- **文件**：`files` 函数只在宿主调用 `set_files_root` 之后才注册。
+- **签名**：`plugin.sig` 是 ed25519 签名，覆盖 `plugin.toml`、入口脚本和函数表。宿主把公钥写进 `SandboxPolicy.trusted_signing_keys` 并开启 `require_signed` 之后，`load_dir` 和 `install_zip` 都拒绝被改动过的插件；`install_zip_signed` 无条件验签。
+
+## grain 分发
+
+清单写 `distribution = "grain"` 时，入口换成 Rhai grain 字节码 `<entry>.rgrn`，包里不再有源码，另外要有 `<entry>.fns.json` 函数表。grain 模式不支持热重载。这些产物由 `pluginkit-build` 生成：
+
+```sh
+pluginkit-build new my-plugin && pluginkit-build check my-plugin   # 脚手架 + 加载前体检
+pluginkit-build grain my-plugin        # 源码编译成字节码，并生成函数表
+pluginkit-build keygen                 # 生成签发密钥
+pluginkit-build sign my-plugin --key-file <seed 文件>   # 写 plugin.sig
+pluginkit-build pack my-plugin --out my-plugin.zip --key-file <seed 文件>   # grain 分发包，不含源码
+```
+
+`check` 逐项报告清单、权限拼写、入口、脚本编译、签名和 `net_urls`，有不通过的项就返回非零退出码。密钥推荐放文件里走 `--key-file`，不进命令行。不想单独安装工具，可以在仓库里用 `cargo run -p pluginkit --bin pluginkit-build -- <子命令>`；`cargo install pluginkit` 会把 `pluginkit-build` 装进 cargo 的 bin 目录。
+
+## 线程模型
+
+`PluginHost` 是 `Send + Sync`，全部方法都是 `&self`，可以放进 `Arc` 跨线程共享。插件之间并行，单个插件内部串行。Rhai 是同步解释器，一次调用最长 `call_timeout`，异步宿主请把调用放到阻塞线程池上。后台任务的结果由宿主泵送：有帧循环的宿主每帧调一次 `poll_tasks`；没有的设一个 `TaskWakeFn`，结果入队时会收到通知。
+
+## 界面
+
+pluginkit 只记录插件登记了什么，面板、modal 怎么呈现由宿主决定。脚本里的 `ui_toast`、`ui_open_modal` 这些函数走 `UiDelegate` trait，宿主实现后用 `set_ui_delegate` 注入。界面用 GPUI 的话，[pluginkit-gpui](https://crates.io/crates/pluginkit-gpui) 负责渲染插件产出的描述树，并提供停靠布局、菜单和托盘。
+
+## 许可
+
+MIT OR Apache-2.0。

@@ -1,0 +1,8 @@
+id = "demo-tools"
+name = "演示工具"
+version = "0.1.0"
+api_version = 1
+entry = "main.rhai"
+permissions = ["panel", "hooks", "storage", "commands", "menu", "modal", "page", "tasks"]
+author = "pluginkit"
+description = "P1 验收：全控件集交互面板（计数器 + 开关 + 滑杆 + 选择 + 输入）"

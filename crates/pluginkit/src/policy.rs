@@ -1,0 +1,106 @@
+//! 沙箱策略：宿主给插件脚本的全部资源限额与封锁项。
+//!
+//! 原则（对应 Rhai Book "Safety and Protection"）：
+//! - 引擎默认零能力，文件/网络只有宿主显式 `register_fn` 才存在；
+//! - 绝不开启 `unchecked` / `internals` feature（编译期锁死，见 Cargo.toml）；
+//! - 所有资源限额可配，默认值按"UI 回调必须毫秒级"设定。
+
+use std::time::Duration;
+
+/// 模块解析封锁 + eval 禁用 + 资源限额。
+#[derive(Debug, Clone)]
+pub struct SandboxPolicy {
+    /// 单次脚本调用的最大操作数（防死循环烧 CPU）。
+    pub max_operations: u64,
+    /// 最大递归/调用深度。
+    pub max_call_levels: usize,
+    /// 单个字符串最大字节数（防内存膨胀）。
+    pub max_string_size: usize,
+    /// 数组最大长度。
+    pub max_array_size: usize,
+    /// object map 最大条目数。
+    pub max_map_size: usize,
+    /// 表达式嵌套深度（解析器爆栈防护）。UI 描述树字面量天然较深
+    /// （vstack>children>hstack>…），rhai 出厂默认的函数体深度（16/32）
+    /// 不够用，给到 64（这只限制解析深度，不是运行时资源）。
+    pub max_expr_depth: usize,
+    /// 单次调用墙钟时间片；超时由 on_progress 中止。None = 不限时（不推荐）。
+    pub call_timeout: Option<Duration>,
+    /// 禁用的关键字/符号（默认禁 eval）。
+    pub disabled_symbols: Vec<String>,
+    /// 模块 import 一律封锁（DummyModuleResolver）。
+    pub block_modules: bool,
+    /// 单插件 storage 键数上限。storage 落在宿主侧 HashMap，引擎限额
+    /// 管不到，这里单独设防（防失控插件塞爆内存/持久化文件）。
+    pub max_storage_keys: usize,
+    /// 单个 storage 值序列化后的字节上限。
+    pub max_storage_value_size: usize,
+    /// 单插件沙箱文件数上限（files 能力域，[`crate::files`]）。文件落盘
+    /// 不占宿主内存，但失控插件能把 inode/磁盘塞满，同 storage 配额哲学。
+    pub max_file_count: usize,
+    /// 沙箱单个文件字节上限（一次下载产物、一张封面的量级）。
+    pub max_file_bytes: usize,
+    /// 沙箱目录文件总字节上限（单文件限额的兜底防线）。
+    pub max_files_total_bytes: usize,
+    /// HTTP 任务的出站策略（[`crate::net::HttpTaskRunner`] 用）。
+    /// 申请了 `net` 权限的插件经 `task_run("http", …)` 走出这道策略；
+    /// 默认不限主机但限额完备，嵌入方可收紧白名单。
+    pub net_http: rhai_httpx::HttpxPolicy,
+    /// 强制 ed25519 验签：开启后，所有从磁盘目录装载的入口
+    /// （`load_dir` / `load_manifest` / `reload_from_dir`，以及 `install_zip`
+    /// 的 staging 验签）对无签名（缺 plugin.sig）或验签失败的插件一律
+    /// 拒绝；`reload_script`（内存源码热重载，无签名可验）直接拒绝。
+    /// 不受本开关影响：`install_zip_signed`（恒验签）与内存装载
+    /// `load_source`（宿主自供代码）。下发可信公钥前不要开启。
+    /// 运行期可经 [`crate::PluginHost::set_require_signed`] 切换（宿主的
+    /// 开发开关）；切换只影响之后的装载，已加载的插件不动。
+    pub require_signed: bool,
+    /// 可信签发公钥表（hex，32 字节，`pluginkit-build keygen` 生成）。
+    pub trusted_signing_keys: Vec<String>,
+}
+
+impl Default for SandboxPolicy {
+    fn default() -> Self {
+        Self {
+            max_operations: 1_000_000,
+            max_call_levels: 64,
+            max_string_size: 1_000_000,
+            max_array_size: 100_000,
+            max_map_size: 100_000,
+            max_expr_depth: 64,
+            call_timeout: Some(Duration::from_millis(500)),
+            disabled_symbols: vec!["eval".into()],
+            block_modules: true,
+            max_storage_keys: 1_000,
+            max_storage_value_size: 64 * 1024,
+            // 沙箱文件配额：封面/缓存类插件的合理量级（200 个文件、
+            // 单文件 20MB、总量 200MB），宿主可按场景收紧或放宽。
+            max_file_count: 200,
+            max_file_bytes: 20 * 1024 * 1024,
+            max_files_total_bytes: 200 * 1024 * 1024,
+            // 插件 HTTP 任务全局礼貌限速：批量抓取（缩略图墙、刮削器）
+            // 无间隔会触发目标站限流（实测 lexaloffle 突发后 20s+/请求）。
+            net_http: rhai_httpx::HttpxPolicy::default().with_min_interval_ms(250),
+            // 默认不强制签名：开发期源码插件目录无 plugin.sig 是常态。
+            // 分发渠道上线（尤其 grain 模式）时由嵌入方开启。
+            require_signed: false,
+            trusted_signing_keys: Vec::new(),
+        }
+    }
+}
+
+/// 运行期错误熔断：滑动窗口内连续错误达到阈值自动禁用插件。
+#[derive(Debug, Clone)]
+pub struct BreakerConfig {
+    pub max_errors: usize,
+    pub window: Duration,
+}
+
+impl Default for BreakerConfig {
+    fn default() -> Self {
+        Self {
+            max_errors: 5,
+            window: Duration::from_secs(60),
+        }
+    }
+}

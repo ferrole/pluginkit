@@ -1,0 +1,202 @@
+# pluginkit-gpui
+
+**pluginkit-gpui** binds [pluginkit](https://crates.io/crates/pluginkit) to GPUI. A plugin never touches a gpui handle: its render function returns a UI *description tree* (a plain Rhai object map), and `UiBridge` turns that tree into gpui elements and reports interactions back to the plugin's `ui_event` hook.
+
+- `UiBridge`: renders plugin panels, modals and pages, and dispatches control events.
+- Description-tree protocol: stacks, text, buttons, toggles, selects, inputs, sliders, lists, grids, tabs, images, progress, and host-private `x_*` nodes.
+- Docked layout with left, right and bottom zones, plugin menus, a log view, and an optional system-tray bridge.
+- A table of focusable controls, for gamepad and keyboard navigation.
+
+```toml
+[dependencies]
+pluginkit = "0.1"
+pluginkit-gpui = "0.1"  # add features = ["tray"] for the system-tray bridge
+```
+
+The full documentation below is in Chinese.
+
+---
+
+## 描述树协议
+
+插件脚本不碰 gpui 句柄，沙箱边界就是描述树能表达的内容。渲染函数返回一棵树，每个节点是 `#{ type: "...", ...属性 }`，布局节点用 `children` 嵌套：
+
+| 类别 | 节点 |
+| --- | --- |
+| 布局 | `vstack`、`hstack`、`list`、`grid`、`scroll`、`spacer`、`divider` |
+| 展示 | `text`、`card`、`chip`、`chip_row`、`icon`、`image`、`progress` |
+| 控件 | `button`、`toggle`、`select`、`input`、`text_area`、`slider`、`item`、`tabs` |
+| 宿主私有 | `x_` 前缀的任意类型名，由宿主登记的渲染闭包处理 |
+
+- 可交互的控件必须带 `id`，事件靠它定位。
+- 未知的 `type` 算插件错误：面板原位显示错误信息，也写进插件日志，`error_for` 可以取到。
+- 控件事件回投给插件用 `register_hook("ui_event", …)` 登记的函数。参数是 `#{ panel, control, kind: #{ kind, value }, data }`：`panel` 是所在面板、modal 或页面的 id，`control` 是控件 id，`kind.kind` 是 `"Click"`、`"Toggle"`、`"Change"` 或 `"Slide"`，后三种在 `kind.value` 里带新值；控件声明了 `data` 属性时原样带回。
+- 宿主用 `dispatch_standard` 回投事件时，带 `opens_modal` 的按钮被桥直接拦截去开 modal，不进 `ui_event`；id 为 `__close` 的控件关闭所在的 modal。
+
+## 脚本侧
+
+示例插件 `demo-tools` 的节选，清单里申请了 `panel`、`hooks`、`storage` 等权限：
+
+```rhai
+fn plugin_init() {
+    register_panel("tools", "render", "right");   // id、渲染函数、默认停靠区
+    register_hook("ui_event", "on_ui_event");     // 控件事件的回投入口
+    storage_set("count", 0);
+    storage_set("auto", false);
+}
+
+// 渲染：每次状态变化后宿主重新调用，返回描述树。
+fn render() {
+    #{
+        type: "vstack",
+        gap: 10,
+        children: [
+            #{ type: "text", text: "计数：" + storage_get("count") },
+            #{ type: "hstack", gap: 8, children: [
+                #{ type: "button", id: "inc", label: "+1", kind: "primary" },
+                #{ type: "button", id: "dec", label: "-1" },
+            ]},
+            #{ type: "toggle", id: "auto", label: "自动模式", checked: storage_get("auto") },
+        ],
+    }
+}
+
+fn on_ui_event(ev) {
+    let ctl = ev.control;
+    let k = ev.kind.kind;
+    if k == "Click" {
+        if ctl == "inc" {
+            bump(1);
+        } else if ctl == "dec" {
+            bump(-1);
+        }
+    } else if k == "Toggle" {
+        storage_set("auto", ev.kind.value);
+    }
+}
+
+fn bump(delta) {
+    let n = storage_get("count") + delta;
+    storage_set("count", n);
+    n;
+}
+```
+
+## 宿主接入
+
+接入分三步：根视图实现 `UiEventTarget`，建 `UiBridge` 并加载插件，渲染时调用桥的入口。事件回投后桥会调用 `cx.notify()`，宿主随之重绘并重新调用渲染函数，新的描述树就带上了改过的状态。
+
+```rust,ignore
+use std::sync::Arc;
+use gpui_kit::{Context, IntoElement, ParentElement, div};
+use pluginkit::{BreakerConfig, PluginHost, SandboxPolicy};
+use pluginkit_gpui::{
+    LogsView, NodeCtx, PanelDockState, Theme, UiBridge, UiEvent, UiEventTarget, render_docked,
+};
+
+// 根视图：持有桥、停靠布局的状态和日志视图。
+struct AppView {
+    bridge: UiBridge,
+    dock: PanelDockState,
+    logs: LogsView,
+}
+
+// 根视图实现 UiEventTarget：控件事件统一交给 dispatch_standard。
+impl UiEventTarget for AppView {
+    fn on_ui_event(&mut self, ev: UiEvent, cx: &mut Context<Self>) {
+        self.bridge.dispatch_standard(ev, cx);
+    }
+}
+
+// 建桥：一个目录一个插件，plugin.toml + main.rhai
+let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
+host.load_dir(std::path::Path::new("examples/plugins/demo-tools")).expect("加载插件");
+let mut bridge = UiBridge::new(host, Theme::default());
+
+// 宿主私有控件：插件树里写 x_demo_badge，由宿主闭包渲染。
+bridge.set_node_renderer(
+    "x_demo_badge",
+    Arc::new(|ctx: &mut NodeCtx<'_>| {
+        let label = ctx
+            .attrs
+            .get("label")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("badge")
+            .to_owned(); // 节点属性是借来的，带出闭包前先转成拥有的字符串
+        Some(div().child(label).into_any_element())
+    }),
+);
+```
+
+渲染在宿主视图的 `Render::render` 里进行。下面的入口都要 `&mut Window` 和 `Context<V>`，跟其他 GPUI 绘制代码一样在主线程的渲染回调里调用。有帧循环的宿主每帧泵一次后台任务，结果才会回投给脚本的 `on_task_done`：
+
+```rust,ignore
+self.bridge.host.poll_tasks();
+self.logs.push(self.bridge.host.take_logs());
+let panels = self.bridge.panels();
+let content = render_docked(
+    &mut self.bridge,
+    &self.dock,          // 三区的尺寸和开合，宿主持有
+    &panels,
+    Some(&self.logs),    // LogsView；传 None 则底区没有「插件日志」tab
+    center,              // 宿主自己的主内容
+    window,
+    cx,
+);
+```
+
+常用的入口：
+
+| 入口 | 作用 |
+| --- | --- |
+| `UiBridge::new(host, theme)` | 建桥；`bridge.host` 就是 `PluginHost` |
+| `dispatch_standard(ev, cx)` | 事件回投：打开 modal、关闭 modal，其余转给插件的 `ui_event` hook，最后 `cx.notify()` |
+| `render_panel(panel, zone, window, cx)` | 渲染单个面板，整面板是一个滚动区 |
+| `render_docked(bridge, state, panels, logs, center, window, cx)` | 左、右、底三区停靠壳；尺寸和开合记在 `PanelDockState`，可以用 `to_json` / `from_json` 持久化 |
+| `render_modal`、`render_page` | 渲染插件声明的 modal 和整页视图，返回 `Result` |
+| `set_node_renderer(ty, renderer)` | 登记 `x_*` 私有控件的渲染闭包 |
+| `set_modal_opener`、`set_modal_closer` | 打开 modal 前的确认、关闭后的收尾，都可以不设 |
+| `open_modals`、`close_modal` | 读当前打开的 modal 栈、主动关闭 |
+| `menu_items`、`tray_items`、`build_menu_tree` | 插件登记的菜单项变成 GPUI 菜单；动作是 `PluginMenuAction { plugin_id, fn_name }`，宿主在 `.on_action` 里调 `call_plugin_fn` |
+| `LogsView::new(cap)` | 插件日志视图，每帧把 `host.take_logs()` 推进去 |
+| `publish_nav_items`、`drain_nav_sink_from` | 渲染期登记的可聚焦控件表，宿主用它做手柄和方向键导航 |
+| `forget_plugin(plugin_id)` | 插件卸载或停用后调用，清掉它留下的控件状态 |
+| `Theme::default()`、`dark()`、`light()`，`set_theme` | 配色；不绑定主题库，换主题不用重建桥 |
+
+## 托盘：`tray` feature
+
+`tray` feature 引入 `tray-icon` 依赖，启用后多出 `TrayBridge`：
+
+```rust,ignore
+let mut tray = TrayBridge::new(&bridge.host);
+// 插件装载、卸载或重载之后重建托盘菜单
+tray.sync_tray(&bridge.host);
+// 每帧取走点击，调用条目对应的插件函数
+for a in tray.take_clicks() {
+    let _ = bridge.host.call_plugin_fn(&a.plugin_id, &a.fn_name, &[]);
+}
+```
+
+macOS 上托盘必须在主线程构建。
+
+## 示例与测试
+
+在仓库根目录运行：
+
+```sh
+cargo run -p pluginkit-gpui --example plugin_demo
+cargo run -p pluginkit-gpui --example plugin_demo --features tray
+cargo test -p pluginkit-gpui
+```
+
+示例宿主 `plugin_demo` 自带两个插件：`demo-tools` 是全控件交互面板，`bad-plugin` 故意出错，演示错误占位和熔断。测试使用 GPUI 无头测试窗口绘制并注入真实的鼠标事件，面向 macOS，其他平台没有验证过。
+
+## 依赖
+
+依赖 `pluginkit` 和 [gpui-kit](https://crates.io/crates/gpui-kit) 0.9，控件用 gpui-kit 的组件渲染，`gpui_kit::*` 就是 GPUI。`Theme` 是本 crate 自己的配色结构体，经 `UiBridge::new` 或 `set_theme` 注入。
+
+脚本里的 `ui_toast`、`ui_open_modal`、`ui_refresh` 走 pluginkit 的 `UiDelegate`，要宿主自己实现并 `set_ui_delegate`，这个 crate 不代劳。
+
+## 许可
+
+MIT OR Apache-2.0。

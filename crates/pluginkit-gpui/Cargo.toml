@@ -1,0 +1,41 @@
+[package]
+name = "pluginkit-gpui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "GPUI binding layer for pluginkit: renders plugin UI description trees and bridges events, panels, modals, menus and an optional system tray"
+readme = "README.md"
+keywords = ["plugin", "gpui", "rhai", "gui", "widgets"]
+categories = ["gui"]
+
+# pluginkit 的 gpui 绑定层：UI 描述树 → gpui 元素渲染桥、事件回环、
+# panel/modal/菜单桥。GPUI 本体经 gpui-kit 门面（gpui_kit::* 即 gpui）。
+[features]
+# tray 桥（roadmap §4.6）：TrayBridge 把插件 tray 条目拼成系统托盘菜单。
+# tray-icon 依赖较重，默认关——宿主 opt-in（--features tray）。
+tray = ["dep:tray-icon"]
+
+[dependencies]
+pluginkit = { path = "../pluginkit", version = "0.1" }
+anyhow = "1"
+# 日志面板时间列（本地时区 HH:MM:SS）
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+gpui-kit = "0.9"
+# tray 桥依赖（feature = "tray" 门控；默认不编，见 [features] 注释）
+tray-icon = { version = "0.26", optional = true }
+
+[dev-dependencies]
+# example：脚本文件热重载监听
+notify = "9"
+# 集成测试：gpui 无头测试窗口 + 真实点击注入。gpui-kit 的 test-support
+# 联动 gpui_platform 会拖进 gpui-fast 0.1.14（镜像源尚无），这里直接给
+# 门面背后的 gpui-pre 开 test-support，TestAppContext/VisualTestContext
+# 经 gpui_kit 的 glob 重导出（gpui_kit::*）使用。
+gpui-pre = { version = "0.3.12", features = ["test-support"] }

@@ -1,0 +1,414 @@
+//! 已加载插件的执行态：独立 Engine + 缓存 AST + 持久 Scope + 运行错误环，
+//! 外加宿主/引擎共享的句柄 `HostHandles`。二者都线程安全：`PluginHost`
+//! 可跨线程共享，插件间并行、插件内串行（见 `host.rs`）。
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
+
+use rhai::{Dynamic, Engine};
+
+use crate::error::{PluginError, TIMEOUT_MARKER};
+use crate::json::{dynamic_to_json, json_to_dynamic};
+use crate::manifest::PluginManifest;
+use crate::policy::SandboxPolicy;
+use crate::registry::Registry;
+
+/// 插件命名空间下的宿主侧存储（serde_json 落盘由嵌入方负责）。
+/// 类型本体与后端实现在 [`crate::storage`]；此处 re-export 维持既有
+/// 公开路径不变（嵌入方 `pluginkit::plugin::StorageMap` 照常可用）。
+pub use crate::storage::StorageMap;
+pub type LogRing = VecDeque<LogEntry>;
+
+/// 取锁助手（忽略中毒）：脚本或宿主函数 panic 不该让一把锁从此每次取用
+/// 都连锁 panic——单线程时代 `RefCell` 没有这种永久损伤，换锁后保持同等韧性。
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// [`lock`] 的读写锁版本（读侧）。
+pub(crate) fn lock_read<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// [`lock`] 的读写锁版本（写侧）。
+pub(crate) fn lock_write<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub ts_ms: i64,
+    pub plugin_id: String,
+    pub level: LogLevel,
+    pub message: String,
+    /// 结构化字段（roadmap §4.6 log_kv）：object map；None = 旧式纯文本
+    /// 日志。Option 而非空 map 是为了消费方（日志面板/落盘）零成本区分
+    /// 「没有 kv」与「空 kv」，旧条目/旧插件完全兼容。
+    pub kv: Option<serde_json::Value>,
+}
+
+/// toast 动作按钮（roadmap §4.6 ui_toast_actions）：`id` 是脚本语义的
+/// 机器标识（点击时原样回投 toast_action hook），`label` 是用户可见文案。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastAction {
+    pub label: String,
+    pub id: String,
+}
+
+/// 墙钟时间片：宿主每次调用前置 deadline（epoch 毫秒），on_progress 读取并
+/// 中止超时调用。on_progress 回调要求 SendSync，故用 Arc + 原子量，
+/// 且每 32 次操作才查一次墙钟（避免每个操作一次 syscall）。
+pub(crate) struct EngineTimer {
+    /// 0 = 未设防；否则为超时时刻的 epoch 毫秒。
+    deadline_ms: std::sync::atomic::AtomicI64,
+    tick: std::sync::atomic::AtomicU64,
+}
+
+impl EngineTimer {
+    pub fn new() -> Self {
+        Self {
+            deadline_ms: std::sync::atomic::AtomicI64::new(0),
+            tick: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn arm(&self, timeout: Option<Duration>) {
+        let deadline = timeout
+            .map(|t| now_ms() + t.as_millis() as i64)
+            .unwrap_or(0);
+        self.deadline_ms
+            .store(deadline, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 每 32 次操作检查一次墙钟，超时返回中止标记。
+    #[inline]
+    pub(crate) fn progress_check(&self) -> Option<Dynamic> {
+        use std::sync::atomic::Ordering;
+        let n = self.tick.fetch_add(1, Ordering::Relaxed);
+        if n & 0x1F != 0 {
+            return None;
+        }
+        let deadline = self.deadline_ms.load(Ordering::Relaxed);
+        if deadline != 0 && now_ms() >= deadline {
+            Some(Dynamic::from(TIMEOUT_MARKER))
+        } else {
+            None
+        }
+    }
+}
+
+/// 引擎/闭包共享的宿主句柄。
+/// 插件主动请求 UI 动作的回调桥（脚本 `ui_open_modal` → 宿主实现）。
+/// 实现必须线程安全：脚本同步调用内联执行，哪个线程调插件，回调就落在
+/// 哪个线程上。
+pub trait UiDelegate: Send + Sync {
+    /// 插件请求打开自己声明的 modal。
+    fn open_modal(&self, plugin_id: &str, modal_id: &str);
+    /// 插件请求弹 toast（level: "ok" | "warn" | "error" | "info"）。
+    fn toast(&self, plugin_id: &str, level: &str, message: &str);
+    /// 带动作按钮的 toast（roadmap §4.6）：宿主渲染按钮，用户点击后经
+    /// `toast_action` hook 回投 `{plugin_id, id, label}`。default 空实现 =
+    /// 宿主不区分普通/动作 toast（按钮静默丢弃）——与 refresh 同哲学，
+    /// 宿主无感升级。
+    fn toast_actions(
+        &self,
+        _plugin_id: &str,
+        _level: &str,
+        _message: &str,
+        _actions: &[ToastAction],
+    ) {
+    }
+    /// 插件请求关闭自己的 modal（任务完成后的自动收尾）。
+    fn close_modal(&self, plugin_id: &str, modal_id: &str);
+    /// 插件请求打开自己声明的平铺页面（Page；宿主无页面概念时可忽略）。
+    fn open_page(&self, _plugin_id: &str, _page_id: &str) {}
+    /// 插件请求关闭自己声明的平铺页面。
+    fn close_page(&self, _plugin_id: &str, _page_id: &str) {}
+    /// 插件主动请求重渲染（脚本 `ui_refresh`，roadmap §2.2 P0-3）：
+    /// 宿主重新调用该插件全部 render/open_fn。default 空实现 = 宿主无感，
+    /// 不实现时脚本调用为 no-op（与权限 gating 的「没人消费宁可不存在」
+    /// 不同——函数存在但由宿主决定语义）。
+    fn refresh(&self, _plugin_id: &str) {}
+}
+
+/// 宿主各张共享表（注册表/存储/日志/任务/处理器…）。`Arc` 共享给全部
+/// 插件引擎的宿主函数闭包；每张表自带锁，任何脚本都不在持表锁时运行。
+pub(crate) struct HostHandles {
+    pub registry: Arc<RwLock<Registry>>,
+    /// 存储后端：默认 MemoryStore（内存表 + 宿主自己落盘），可换 RedbStore
+    /// （写即提交）。Box<dyn> 让 restore_storage 能整体换掉后端实例。
+    pub storage: crate::storage::SharedStorage,
+    pub logs: Arc<Mutex<LogRing>>,
+    pub log_cap: usize,
+    pub tasks: Arc<crate::tasks::TaskCenter>,
+    pub handlers: crate::handlers::SharedHandlerTable,
+    pub ui: RwLock<Option<std::sync::Arc<dyn UiDelegate>>>,
+    /// 宿主已知 hook 事件名（register_hook 时未知事件给出警告）。
+    /// 宿主可经 `set_known_hook_events` 扩充。
+    pub known_events: RwLock<Vec<String>>,
+    /// files 能力域的沙箱根目录（roadmap §2.4）。None = 未配置，
+    /// 文件函数一律不注册（「没人消费宁可不存在」）。须在加载插件
+    /// 前设置——引擎构建期按此条件注册。
+    pub files_root: RwLock<Option<PathBuf>>,
+    /// file_copy 导出通道的宿主处理器。None = 导出函数不注册；
+    /// 目标合法性完全由宿主负责（见 crate::files::FileExportFn）。
+    pub file_export: RwLock<Option<crate::files::FileExportFn>>,
+    /// 宿主引擎钩子（按注册顺序；见 [`crate::host_api::EngineHook`]）。
+    pub engine_hooks: RwLock<Vec<crate::host_api::EngineHook>>,
+    /// 宿主登记的权限（内置表之外的补充，见 [`crate::capabilities::HostPermissions`]）。
+    pub host_permissions: RwLock<crate::capabilities::HostPermissions>,
+    /// 宿主登记的扩展点种类：kind → 登记它所需的权限
+    /// （`PluginHost::register_extension_kind`）。
+    pub extension_kinds: RwLock<HashMap<String, String>>,
+}
+
+/// 宿主默认触发的 hook 事件（嵌入方可在加载插件前经
+/// `PluginHost::set_known_hook_events` 扩充，如 anyemu 的 "rom_loaded"）。
+pub(crate) fn default_known_events() -> &'static [&'static str] {
+    // toast_action：ui_toast_actions 按钮点击的宿主回投事件（roadmap
+    // §4.6）——列进默认已知表，避免插件 register_hook 时被误报「未知事件」。
+    // 游戏生命周期/库扫描事件（game_started / game_ended /
+    // library_rescanned / rom_added）对游戏宿主是通用语义，进默认表；
+    // 触发点由嵌入方自定（anyemu 在 load_rom / close_game / 库扫描完成处）。
+    &[
+        "startup",
+        "ui_event",
+        "modal_closed",
+        "toast_action",
+        "game_started",
+        "game_ended",
+        "library_rescanned",
+        "rom_added",
+        // 配置改动（宿主设置界面写入后回投；payload 带 plugin/key/value）
+        "config_changed",
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginState {
+    Active,
+    /// 被禁用（手动禁用或熔断），`reason` 说明来源。
+    Disabled {
+        reason: String,
+    },
+}
+
+/// 插件的执行态：一次只属于一个线程（宿主持插件执行锁期间独占），
+/// 调用之间由宿主保管。manifest / 状态等元数据不在这里——它们要能在
+/// 脚本调用进行中被别的线程查询，见 `host::PluginSlot`。
+pub(crate) struct LoadedPlugin {
+    pub(crate) engine: Engine,
+    /// source 模式：入口脚本 AST。grain 模式下为空 AST。
+    pub(crate) ast: rhai::AST,
+    /// grain 模式：入口字节码程序（`Program::read` 已过验证器 + ABI/Caps
+    /// 校验）。函数分发仍走 [`Self::engine`]（权限/限额/超时全部照常）。
+    pub(crate) program: Option<rhai::grain::SharedProgram>,
+    /// grain 模式 has_fn 数据源（编译工具固化的函数表；见 [`crate::sign`]）。
+    pub(crate) fn_table: Vec<crate::sign::FnEntry>,
+    pub(crate) scope: rhai::Scope<'static>,
+    /// 本插件专属墙钟计时器：同插件的调用串行，arm/检查之间没有竞争。
+    pub(crate) timer: Arc<EngineTimer>,
+    /// 运行错误时间环（熔断用）。
+    pub(crate) errors: VecDeque<Instant>,
+    /// 最近一次运行错误全文（详情页展示；加载/重载时清空）。
+    pub(crate) last_error: Option<String>,
+}
+
+impl LoadedPlugin {
+    /// 调用插件内某个函数；返回值转 JSON。宿主唯一执行入口。
+    /// `manifest` 是该插件的清单，`handles` 供缺权限诊断查宿主登记的权限。
+    pub(crate) fn call(
+        &mut self,
+        handles: &HostHandles,
+        manifest: &PluginManifest,
+        timeout: Option<Duration>,
+        fn_name: &str,
+        args: &[serde_json::Value],
+    ) -> Result<serde_json::Value, PluginError> {
+        self.timer.arm(timeout);
+        let dargs: Vec<Dynamic> = args.iter().map(json_to_dynamic).collect();
+        let result = if let Some(program) = &self.program {
+            // grain 模式：每次调用起一个 Vm（只借 &Engine，避免自引用）。
+            // Vm::call_fn 语义镜像 Engine::call_fn：先跑主 chunk 再进函数。
+            rhai::grain::Vm::new(&self.engine).call_fn(&mut self.scope, program, fn_name, dargs)
+        } else {
+            self.engine
+                .call_fn(&mut self.scope, &self.ast, fn_name, dargs)
+        };
+        match result {
+            Ok(d) => Ok(dynamic_to_json(&d)),
+            Err(e) => {
+                let mut err = PluginError::from_eval(e, timeout.map(|t| t.as_millis() as u64));
+                // "Function not found" 的权限诊断：函数很可能因缺权限而
+                // 不存在（gating = 函数不存在），反查能力表补一条提示。
+                // 嵌套调用包裹成 ErrorInFunctionCall 时归入 Runtime，同样补查。
+                let msg_ref = match &mut err {
+                    PluginError::FnMissing(msg) | PluginError::Runtime(msg) => Some(msg),
+                    _ => None,
+                };
+                if let Some(msg) = msg_ref {
+                    if let Some(hint) = missing_fn_permission_hint(msg, manifest, handles) {
+                        msg.push_str(&hint);
+                    }
+                    // grain 产物已知的 FN_PTR 边界：闭包传给原生高阶函数
+                    // （map/filter 等）时，引擎按名字回调找不到编译函数。
+                    if self.program.is_some() && msg.contains("anon$") {
+                        msg.push_str(
+                            "；grain 字节码模式不支持把闭包传给 map/filter 等原生函数，请改用 for 循环",
+                        );
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// 入口产物是否定义了某个顶层函数。source 模式查 AST；grain 模式查
+    /// 编译期固化的函数表 sidecar（rhai `Program` 不公开枚举 API）。
+    pub(crate) fn has_fn(&self, name: &str) -> bool {
+        if let Some(_program) = &self.program {
+            return self.fn_table.iter().any(|f| f.name == name);
+        }
+        self.ast.iter_functions().any(|f| f.name == name)
+    }
+
+    pub(crate) fn reset_scope(&mut self) -> Result<(), PluginError> {
+        self.scope = rhai::Scope::new();
+        if let Some(program) = &self.program {
+            return rhai::grain::Vm::new(&self.engine)
+                .run_with_scope(&mut self.scope, program)
+                .map_err(|e| PluginError::Runtime(e.to_string()));
+        }
+        self.engine
+            .run_ast_with_scope(&mut self.scope, &self.ast)
+            .map_err(|e| PluginError::Runtime(e.to_string()))
+    }
+}
+
+/// 脚本侧运行时错误（`EvalAltResult::ErrorRuntime` 包装），宿主函数向脚本
+/// 报错的统一出口。宿主经 [`crate::EngineHook`] 注册的原生函数也用它——
+/// 运行时错误计入调用它的插件的熔断。
+pub fn script_err(msg: impl Into<String>) -> Box<rhai::EvalAltResult> {
+    Box::new(rhai::EvalAltResult::ErrorRuntime(
+        msg.into().into(),
+        rhai::Position::NONE,
+    ))
+}
+
+/// "Function not found" 的权限诊断：rhai 报错的签名形如 `foo (…)`，
+/// 取函数名反查能力表（内置 + 宿主登记）；插件确实缺该权限时给出可
+/// 直接行动的提示。
+fn missing_fn_permission_hint(
+    signature: &str,
+    manifest: &PluginManifest,
+    handles: &HostHandles,
+) -> Option<String> {
+    let name = signature.split(['(', ' ']).next()?.trim();
+    let host = lock_read(&handles.host_permissions);
+    // 权限已申请仍找不到：是真没定义，别误导
+    let permission = crate::capabilities::required_permission(&host, name)
+        .filter(|permission| !manifest.permission_set().contains(*permission))?;
+    Some(format!(
+        "；{name:?} 是宿主 API，需要 manifest permissions 申请 {permission:?} 权限"
+    ))
+}
+
+/// `ui` 权限的附加门：宿主已注册 UiDelegate 才注册 ui_* 函数（否则插件
+/// 调了也没人消费，宁可不存在——与权限 gating 同一哲学）。
+pub(crate) fn ui_ready(handles: &HostHandles) -> bool {
+    lock_read(&handles.ui).is_some()
+}
+
+/// 给引擎套上策略的资源限额与编译期封锁。正式引擎与热重载预检引擎
+/// 必须共用（否则同一脚本"初载通过、重载被拒"）。
+pub(crate) fn apply_limits(engine: &mut Engine, policy: &SandboxPolicy) {
+    engine.set_max_operations(policy.max_operations);
+    engine.set_max_call_levels(policy.max_call_levels);
+    engine.set_max_string_size(policy.max_string_size);
+    engine.set_max_array_size(policy.max_array_size);
+    engine.set_max_map_size(policy.max_map_size);
+    // 描述树字面量较深（vstack>children>hstack>…），两个深度都给到 policy 值
+    engine.set_max_expr_depths(policy.max_expr_depth, policy.max_expr_depth);
+    for sym in &policy.disabled_symbols {
+        engine.disable_symbol(sym);
+    }
+}
+
+/// 热重载预检引擎：与正式引擎同限额，但不注册宿主 API（只编译不运行）。
+/// 也是 grain 构建工具（pluginkit-build）的编译引擎，pub 供 bin 使用。
+pub fn build_probe_engine(policy: &SandboxPolicy) -> Engine {
+    let mut engine = Engine::new();
+    apply_limits(&mut engine, policy);
+    engine
+}
+
+pub(crate) fn push_log(handles: &HostHandles, plugin_id: &str, level: LogLevel, msg: &str) {
+    push_log_kv(handles, plugin_id, level, msg, None);
+}
+
+/// push_log 的结构化变体（roadmap §4.6 log_kv）：kv 已在 host_api 层校验为
+/// object map，这里原样入环。旧调用方（宿主自产日志）走 push_log = kv None。
+pub(crate) fn push_log_kv(
+    handles: &HostHandles,
+    plugin_id: &str,
+    level: LogLevel,
+    msg: &str,
+    kv: Option<serde_json::Value>,
+) {
+    let mut logs = lock(&handles.logs);
+    if logs.len() >= handles.log_cap {
+        logs.pop_front();
+    }
+    logs.push_back(LogEntry {
+        ts_ms: now_ms(),
+        plugin_id: plugin_id.to_string(),
+        level,
+        message: msg.to_string(),
+        // 先克隆再留 kv 供 tracing 桥——日志量级小，克隆可忽略
+        kv: kv.clone(),
+    });
+    drop(logs);
+    // tracing 桥（devtools P1-D）：插件日志统一进 tracing，宿主侧接任意
+    // sink（文件/console/订阅层）都能看到，不必各自手写。kv 有值时以紧凑
+    // JSON 附加——tracing 订阅方也能拿到结构化字段，不必再接 take_logs。
+    match level {
+        LogLevel::Info => {
+            if let Some(kv) = kv.as_ref() {
+                tracing::info!(target: "pluginkit", plugin = %plugin_id, kv = %kv, "{msg}");
+            } else {
+                tracing::info!(target: "pluginkit", plugin = %plugin_id, "{msg}");
+            }
+        }
+        LogLevel::Warn => {
+            if let Some(kv) = kv.as_ref() {
+                tracing::warn!(target: "pluginkit", plugin = %plugin_id, kv = %kv, "{msg}");
+            } else {
+                tracing::warn!(target: "pluginkit", plugin = %plugin_id, "{msg}");
+            }
+        }
+        LogLevel::Error => {
+            if let Some(kv) = kv.as_ref() {
+                tracing::error!(target: "pluginkit", plugin = %plugin_id, kv = %kv, "{msg}");
+            } else {
+                tracing::error!(target: "pluginkit", plugin = %plugin_id, "{msg}");
+            }
+        }
+    }
+}
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}

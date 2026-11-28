@@ -1,0 +1,685 @@
+//! PluginHost：插件宿主。加载/卸载/禁用/热重载、命令与钩子分发、熔断、日志。
+//!
+//! 线程模型：`PluginHost` 是 `Send + Sync`——全部方法 `&self` + 内部可变，
+//! 可经 `Arc` 跨线程共享。**插件间并行、插件内串行**：每个插件一把执行锁
+//! （脚本的持久 Scope 只有一份），不同插件的调用同时跑。锁序固定为
+//! 插件表 → 插件执行锁 → 各张共享表（注册表/存储/日志…）；脚本从不在
+//! 持有表锁时运行，所以没有环。
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use crate::error::PluginError;
+use crate::manifest::PluginManifest;
+use crate::plugin::UiDelegate;
+use crate::plugin::{
+    HostHandles, LoadedPlugin, LogLevel, LogRing, PluginState, lock, lock_read, lock_write,
+    push_log,
+};
+use crate::policy::{BreakerConfig, SandboxPolicy};
+use crate::registry::Registry;
+use crate::storage::{JsonFileStore, MemoryStore, RedbStore, StorageStore};
+
+mod loader;
+mod storage;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use loader::signature_error;
+
+#[derive(Debug, Clone)]
+pub enum HostEvent {
+    Loaded {
+        plugin_id: String,
+    },
+    Unloaded {
+        plugin_id: String,
+    },
+    /// 手动禁用。
+    Disabled {
+        plugin_id: String,
+        reason: String,
+    },
+    /// 熔断自动禁用。
+    AutoDisabled {
+        plugin_id: String,
+        reason: String,
+    },
+    Enabled {
+        plugin_id: String,
+    },
+    Reloaded {
+        plugin_id: String,
+    },
+}
+
+#[derive(Debug)]
+pub struct HookOutcome {
+    pub plugin_id: String,
+    pub result: Result<serde_json::Value, PluginError>,
+}
+
+/// 入口产物：source 模式是脚本文本，grain 模式是已加载的字节码程序 +
+/// 编译期函数表（见 [`crate::sign::read_fn_table`]）。
+#[derive(Debug)]
+enum PluginArtifact {
+    Source(String),
+    Grain {
+        program: rhai::grain::SharedProgram,
+        fn_table: Vec<crate::sign::FnEntry>,
+    },
+}
+
+/// 一个已加载插件在宿主侧的登记项。执行态互斥；manifest 与状态放在执行锁
+/// 外——查询它们不排在一次进行中的脚本调用后面。
+pub(crate) struct PluginSlot {
+    pub(crate) manifest: Arc<PluginManifest>,
+    pub(crate) dir: Option<PathBuf>,
+    state: RwLock<PluginState>,
+    exec: Mutex<LoadedPlugin>,
+}
+
+pub struct PluginHost {
+    pub(crate) policy: SandboxPolicy,
+    /// 签名闸门的当前值：`policy.require_signed` 只是构造初值，运行期经
+    /// [`PluginHost::set_require_signed`] 翻转。
+    require_signed: AtomicBool,
+    pub(crate) breaker: BreakerConfig,
+    pub(crate) handles: Arc<HostHandles>,
+    pub(crate) plugins: RwLock<BTreeMap<String, Arc<PluginSlot>>>,
+    events: Mutex<Vec<HostEvent>>,
+    /// `poll_tasks` 泵互斥：进度→完成的回投顺序在多线程并发泵下依然成立。
+    pump: Mutex<()>,
+}
+
+impl PluginHost {
+    pub fn new(policy: SandboxPolicy, breaker: BreakerConfig) -> Self {
+        Self::with_storage(policy, breaker, MemoryStore::new())
+    }
+
+    /// 存储持久化后端变体：redb 单文件，写操作即提交（ACID）。
+    /// 打开/创建失败直接报错给调用方（磁盘路径问题要在启动期暴露，
+    /// 不能等插件第一次 storage_set 才发现）。
+    pub fn with_redb_storage(
+        policy: SandboxPolicy,
+        breaker: BreakerConfig,
+        path: &Path,
+    ) -> Result<Self, PluginError> {
+        let store = RedbStore::open(path).map_err(|e| PluginError::Storage(e.to_string()))?;
+        Ok(Self::with_storage(policy, breaker, store))
+    }
+
+    /// 存储按插件分文件变体：`<root>/<plugin_id>.json`（JsonFileStore）。
+    /// 内存速度 + 宿主在节流点调 [`PluginHost::storage_flush_dirty`] 批量
+    /// 刷盘，单插件损坏半径（一文件坏只丢一插件）。root 不可创建时报错
+    /// 给调用方（磁盘问题要在启动期暴露）。
+    pub fn with_json_storage(
+        policy: SandboxPolicy,
+        breaker: BreakerConfig,
+        root: &Path,
+    ) -> Result<Self, PluginError> {
+        let store = JsonFileStore::open(root).map_err(|e| PluginError::Storage(e.to_string()))?;
+        Ok(Self::with_storage(policy, breaker, store))
+    }
+
+    /// 自定义存储后端：`store` 实现 [`StorageStore`] 即可接入（SQL / Redis /
+    /// 加密文件……由宿主定）。后端的方法在存储锁内被调用，所以它会挡住
+    /// 其他线程的 `storage_*`——每次调用应保持在一次表操作的量级。
+    pub fn with_storage(
+        policy: SandboxPolicy,
+        breaker: BreakerConfig,
+        store: impl StorageStore + Send + 'static,
+    ) -> Self {
+        let require_signed = policy.require_signed;
+        Self {
+            handles: Arc::new(HostHandles {
+                registry: Arc::new(RwLock::new(Registry::new())),
+                storage: Arc::new(Mutex::new(Box::new(store))),
+                logs: Arc::new(Mutex::new(LogRing::default())),
+                log_cap: 1000,
+                tasks: Arc::new(crate::tasks::TaskCenter::new()),
+                handlers: Arc::new(RwLock::new(crate::handlers::HandlerTable::default())),
+                ui: RwLock::new(None),
+                known_events: RwLock::new(
+                    crate::plugin::default_known_events()
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                ),
+                files_root: RwLock::new(None),
+                file_export: RwLock::new(None),
+                engine_hooks: RwLock::new(Vec::new()),
+                host_permissions: RwLock::new(Default::default()),
+                extension_kinds: RwLock::new(HashMap::new()),
+            }),
+            policy,
+            require_signed: AtomicBool::new(require_signed),
+            breaker,
+            plugins: RwLock::new(BTreeMap::new()),
+            events: Mutex::new(Vec::new()),
+            pump: Mutex::new(()),
+        }
+    }
+
+    /// 插件入口是否定义了某个顶层函数（内省：可选回调存在与否）。
+    pub fn plugin_has_fn(&self, plugin_id: &str, fn_name: &str) -> Option<bool> {
+        Some(lock(&self.slot(plugin_id)?.exec).has_fn(fn_name))
+    }
+
+    /// 运行期切换签名闸门（[`SandboxPolicy::require_signed`]）：之后的
+    /// `load_dir` / `load_manifest` / `reload_from_dir`（以及被它一并管住的
+    /// `reload_script`）立即按新值执行。**已加载的插件原样保留**——收紧
+    /// 之后哪些插件该卸载由调用方决定（先 [`Self::signature_status`] 再
+    /// [`Self::unload`]），库不替宿主做带副作用的猜测。可信公钥表与
+    /// 安装包的强制验签（[`Self::install_zip_signed`]）不受影响。
+    pub fn set_require_signed(&self, require: bool) {
+        self.require_signed.store(require, Ordering::Relaxed);
+    }
+
+    /// 当前签名闸门状态（[`Self::set_require_signed`]）。
+    pub fn require_signed(&self) -> bool {
+        self.require_signed.load(Ordering::Relaxed)
+    }
+
+    /// 扩充宿主已知 hook 事件列表（须在加载插件之前调用）。
+    /// 默认已知：`startup` / `ui_event` / `modal_closed`。插件注册未知
+    /// 事件时不拒绝，但会给出警告日志——既不堵死宿主自定义事件，
+    /// 也让拼写错误一眼可见。
+    pub fn set_known_hook_events(&self, events: Vec<String>) {
+        let mut known = lock_write(&self.handles.known_events);
+        for e in events {
+            if !known.contains(&e) {
+                known.push(e);
+            }
+        }
+    }
+
+    /// 扩充宿主已知 hook 事件（便利版：&str 列表）。
+    pub fn add_known_hook_events(&self, events: &[&str]) {
+        self.set_known_hook_events(events.iter().map(|s| s.to_string()).collect());
+    }
+
+    /// 注册 UI 回调桥（宿主启动时一次；须在加载插件**之前**——
+    /// `ui_open_modal` 宿主函数在引擎构建期按条件注册）。
+    pub fn set_ui_delegate(&self, ui: std::sync::Arc<dyn UiDelegate>) {
+        *lock_write(&self.handles.ui) = Some(ui);
+    }
+
+    /// 注册/覆盖具名宿主处理器（插件脚本 `host_call(name, payload)` 调用）。
+    /// 须在加载插件**之前**调用（handler 表在引擎构建时读取）。处理器的
+    /// `permission` 若是宿主自定义的，自动视为已知（manifest 申请它不再告警）。
+    pub fn set_host_handler(
+        &self,
+        name: &str,
+        permission: &str,
+        func: crate::handlers::HostHandlerFn,
+    ) {
+        lock_write(&self.handles.handlers).set(name, permission, func);
+        lock_write(&self.handles.host_permissions).register_if_new(permission);
+    }
+
+    /// 登记宿主自定义权限（加载插件之前或之后都行，之后的加载按新表判定）。
+    /// 之后 manifest 申请它不再告警；`functions` 列出它门控的宿主函数
+    /// （引擎钩子注册的原生函数），脚本漏申请时「Function not found」的
+    /// 诊断提示会指向这个权限。同名重复登记 = 覆盖。host_call 处理器的
+    /// 权限不必在这里登记（[`Self::set_host_handler`] 自动视为已知）。
+    pub fn register_permission(&self, permission: &str, functions: &[&str], description: &str) {
+        lock_write(&self.handles.host_permissions).register(permission, functions, description);
+    }
+
+    /// 权限是否已知：内置表或宿主登记过的。
+    pub fn permission_known(&self, permission: &str) -> bool {
+        crate::capabilities::permission_known(
+            &lock_read(&self.handles.host_permissions),
+            permission,
+        )
+    }
+
+    /// 宿主登记的全部权限（含处理器 / 扩展点种类带来的自动登记），按名字
+    /// 排序。
+    pub fn host_permissions(&self) -> Vec<crate::capabilities::HostPermission> {
+        lock_read(&self.handles.host_permissions)
+            .iter()
+            .map(|(_, permission)| permission.clone())
+            .collect()
+    }
+
+    /// 登记宿主自定义扩展点种类：持有 `permission` 的插件可在脚本里
+    /// `register_extension(kind, …)` 登记，宿主经 [`Self::extensions_of`] 取回
+    /// 并自行路由（`call_plugin_fn`）。**须在加载插件之前**（脚本函数在
+    /// 引擎构建期按「是否已登记种类」注册）。`permission` 若是宿主自定义的，
+    /// 自动视为已知。登记随插件卸载 / 禁用一并摘除；带 id 的登记在种类内
+    /// 全局唯一。
+    pub fn register_extension_kind(&self, kind: &str, permission: &str) {
+        lock_write(&self.handles.extension_kinds).insert(kind.to_string(), permission.to_string());
+        lock_write(&self.handles.host_permissions).register_if_new(permission);
+    }
+
+    /// 某种类扩展点的全部登记（按注册顺序）。被禁用的插件的登记不在其中。
+    pub fn extensions_of(&self, kind: &str) -> Vec<crate::registry::ExtensionEntry> {
+        lock_read(&self.handles.registry).extensions_of(kind)
+    }
+
+    /// 任务回投的唤醒回调（见 [`crate::TaskWakeFn`]）：设了之后有任务结果 /
+    /// 进度事件入队就通知，宿主不必定时轮询 [`Self::poll_tasks`]。`None` 取消。
+    pub fn set_task_wake_fn(&self, wake: Option<crate::TaskWakeFn>) {
+        self.handles.tasks.set_wake(wake);
+    }
+
+    /// 移除具名宿主处理器。
+    pub fn remove_host_handler(&self, name: &str) {
+        lock_write(&self.handles.handlers).remove(name);
+    }
+
+    /// 注册兜底任务执行器（宿主启动时一次）。语义（roadmap §4.4）：
+    /// 提交点先查 `add_task_runner` 的精确 kind 表，未命中且本 runner
+    /// supports 该 kind 时才用它——支持多 kind 的"合集 runner"（如
+    /// anyemu 的 AppTasks）与旧测试都走这条路。
+    pub fn set_task_runner(&self, runner: std::sync::Arc<dyn crate::tasks::TaskRunner>) {
+        *lock_write(&self.handles.tasks.runner) = Some(runner);
+    }
+
+    /// 按 kind 精确注册任务执行器（同名覆盖）。多来源解耦：rhai-httpx
+    /// 提供 "http"、宿主业务提供自己的 kind，互不干扰。须在 task_run
+    /// 之前调用（提交点动态查表，加载期无需预注册）。
+    pub fn add_task_runner(
+        &self,
+        kind: &str,
+        runner: std::sync::Arc<dyn crate::tasks::TaskRunner>,
+    ) {
+        self.handles.tasks.add_runner(kind, runner);
+    }
+
+    /// 配置 files 能力域的沙箱根目录（roadmap §2.4）。None = 未配置，
+    /// 文件函数不注册。**须在加载插件之前调用**（引擎构建期按此条件
+    /// 注册文件函数）。插件文件固定在 `<root>/<plugin_id>/` 下。
+    pub fn set_files_root(&self, root: Option<PathBuf>) {
+        *lock_write(&self.handles.files_root) = root;
+    }
+
+    /// 注册 file_copy 导出通道处理器（目标合法性完全由宿主负责，见
+    /// [`crate::files::FileExportFn`]）。**须在加载插件之前调用**；
+    /// 不注册 = 插件的 file_copy 函数不存在（导出面收口）。
+    pub fn set_file_export_handler(&self, handler: crate::files::FileExportFn) {
+        *lock_write(&self.handles.file_export) = Some(handler);
+    }
+
+    /// 注册引擎钩子：宿主在每个插件的引擎构建期拿到 `&mut Engine`，注册
+    /// 自己的原生函数（见 [`crate::EngineHook`]）。按注册顺序逐个调用；
+    /// **须在加载插件之前**——已加载的插件不会补注册。
+    pub fn add_engine_hook(&self, hook: crate::host_api::EngineHook) {
+        lock_write(&self.handles.engine_hooks).push(hook);
+    }
+
+    /// 宿主轮询：先回投进度事件（on_task_progress），再取回完成的
+    /// 任务逐个回投插件 `on_task_done(task_id, 结果)`。
+    /// 返回本轮 outcomes（宿主可据此展示状态）。单插件出错不影响其他。
+    /// 什么时候调：有帧循环的宿主每帧调；没有的宿主用
+    /// [`Self::set_task_wake_fn`] 等通知，醒来再调。
+    pub fn poll_tasks(&self) -> Vec<crate::tasks::TaskOutcome> {
+        let _pump = lock(&self.pump);
+        // 进度先于完成回投：同一任务的 frac 时间线不被完成事件插队。
+        // 缺 on_task_progress / 插件未启用时**静默丢弃**——与 on_task_done
+        // 缺失即告警的策略刻意不同：进度一个任务可推几十次，告警会把
+        // 日志刷爆；且没实现该回调多半是「我不关心进度」，不是作者失误。
+        for p in self.handles.tasks.board.drain_progress() {
+            let Some(slot) = self.slot(&p.plugin_id) else {
+                continue;
+            };
+            if !self.ready(&slot, "on_task_progress") {
+                continue;
+            }
+            // payload: #{ task_id, tag, frac, msg }
+            let payload = serde_json::json!({
+                "task_id": p.task_id,
+                "tag": p.tag,
+                "frac": p.frac,
+                "msg": p.msg,
+            });
+            let _ = self.call_in_slot(
+                &slot,
+                &p.plugin_id,
+                "on_task_progress",
+                std::slice::from_ref(&payload),
+            );
+        }
+        let outcomes = self.handles.tasks.drain();
+        for o in &outcomes {
+            let plugin_id = o.plugin_id.clone();
+            let Some(slot) = self.slot(&plugin_id) else {
+                push_log(
+                    &self.handles,
+                    &plugin_id,
+                    LogLevel::Warn,
+                    &format!("任务 {} 结果已丢弃（插件已卸载）", o.task_id),
+                );
+                continue;
+            };
+            // payload: #{ task_id, tag, ok, value | error }
+            let mut payload = serde_json::Map::new();
+            payload.insert("task_id".into(), serde_json::json!(o.task_id));
+            payload.insert("tag".into(), serde_json::json!(o.tag));
+            payload.insert("ok".into(), serde_json::json!(o.ok));
+            payload.insert(if o.ok { "value" } else { "error" }.into(), o.value.clone());
+            let args = [serde_json::Value::Object(payload)];
+            if self.ready(&slot, "on_task_done") {
+                let _ = self.call_in_slot(&slot, &plugin_id, "on_task_done", &args);
+            } else {
+                // 静默丢弃会让脚本作者以为 task_run 没生效——留下可查的线索。
+                push_log(
+                    &self.handles,
+                    &plugin_id,
+                    LogLevel::Warn,
+                    &format!(
+                        "任务 {} 结果已丢弃（插件未启用或缺少 on_task_done）",
+                        o.task_id
+                    ),
+                );
+            }
+        }
+        outcomes
+    }
+
+    // ------------------------------------------------------------------
+    // 调用路由
+    // ------------------------------------------------------------------
+
+    /// 按命令名路由调用（命令名全局唯一）。
+    pub fn call_command(
+        &self,
+        name: &str,
+        args: &[serde_json::Value],
+    ) -> Result<serde_json::Value, PluginError> {
+        let entry = lock_read(&self.handles.registry)
+            .command(name)
+            .cloned()
+            .ok_or_else(|| PluginError::FnMissing(format!("命令 {name:?} 不存在")))?;
+        let slot = self
+            .slot(&entry.plugin_id)
+            .ok_or_else(|| PluginError::NotLoaded(entry.plugin_id.clone()))?;
+        self.call_in_slot(&slot, &entry.plugin_id, &entry.fn_name, args)
+    }
+
+    /// 直接调用指定插件的导出函数（渲染面板等桥接场景用；UI 层经此取
+    /// 描述树）。state 非活跃或函数缺失都走统一错误 + 计入熔断。
+    pub fn call_plugin_fn(
+        &self,
+        plugin_id: &str,
+        fn_name: &str,
+        args: &[serde_json::Value],
+    ) -> Result<serde_json::Value, PluginError> {
+        let slot = self
+            .slot(plugin_id)
+            .ok_or_else(|| PluginError::NotLoaded(plugin_id.to_string()))?;
+        if *lock_read(&slot.state) != PluginState::Active {
+            return Err(PluginError::NotLoaded(format!("{plugin_id}（未启用）")));
+        }
+        if !lock(&slot.exec).has_fn(fn_name) {
+            return Err(PluginError::FnMissing(format!(
+                "插件 {plugin_id} 缺少函数 {fn_name:?}"
+            )));
+        }
+        self.call_in_slot(&slot, plugin_id, fn_name, args)
+    }
+
+    /// 事件钩子分发：按注册顺序调所有订阅者，单插件失败不影响其他。
+    pub fn call_hook(&self, event: &str, payload: serde_json::Value) -> Vec<HookOutcome> {
+        let targets: Vec<(String, String)> = {
+            let registry = lock_read(&self.handles.registry);
+            registry
+                .hooks_for(event)
+                .into_iter()
+                .map(|h| (h.plugin_id.clone(), h.fn_name.clone()))
+                .collect()
+        };
+        let mut outcomes = Vec::new();
+        for (plugin_id, fn_name) in targets {
+            let Some(slot) = self.slot(&plugin_id) else {
+                continue;
+            };
+            if *lock_read(&slot.state) != PluginState::Active {
+                continue;
+            }
+            let result =
+                self.call_in_slot(&slot, &plugin_id, &fn_name, std::slice::from_ref(&payload));
+            outcomes.push(HookOutcome { plugin_id, result });
+        }
+        outcomes
+    }
+
+    /// 取插件登记项（Arc 克隆，返回时不持表锁）。
+    pub(crate) fn slot(&self, plugin_id: &str) -> Option<Arc<PluginSlot>> {
+        lock_read(&self.plugins).get(plugin_id).cloned()
+    }
+
+    /// 插件活跃且定义了该回调（任务回投前的门）。状态锁在取执行锁之前
+    /// 放掉——锁序是 执行锁 → 状态，反过来会与持执行锁写状态的卸载/熔断互锁。
+    fn ready(&self, slot: &PluginSlot, fn_name: &str) -> bool {
+        let active = *lock_read(&slot.state) == PluginState::Active;
+        active && lock(&slot.exec).has_fn(fn_name)
+    }
+
+    /// 在插件的执行锁内调一个函数——宿主唯一的脚本执行入口。非活跃 →
+    /// NotLoaded；出错计入熔断。锁序：执行锁 → 共享表，不反向。
+    fn call_in_slot(
+        &self,
+        slot: &PluginSlot,
+        plugin_id: &str,
+        fn_name: &str,
+        args: &[serde_json::Value],
+    ) -> Result<serde_json::Value, PluginError> {
+        let mut exec = lock(&slot.exec);
+        if *lock_read(&slot.state) != PluginState::Active {
+            return Err(PluginError::NotLoaded(format!("{plugin_id}（未启用）")));
+        }
+        let result = exec.call(
+            &self.handles,
+            &slot.manifest,
+            self.policy.call_timeout,
+            fn_name,
+            args,
+        );
+        if let Err(e) = &result {
+            self.record_error(slot, plugin_id, &mut exec, e);
+        }
+        result
+    }
+
+    /// 熔断：滑动窗口内运行错误达到阈值 → 自动禁用 + 事件。调用方持有
+    /// 该插件的执行锁（错误环在执行态里）。
+    fn record_error(
+        &self,
+        slot: &PluginSlot,
+        plugin_id: &str,
+        exec: &mut LoadedPlugin,
+        err: &PluginError,
+    ) {
+        push_log(&self.handles, plugin_id, LogLevel::Error, &format!("{err}"));
+        if !err.is_runtime_failure() {
+            return;
+        }
+        // 详情页「上次错误」：记全文（含行号），加载/重载时清零
+        exec.last_error = Some(err.to_string());
+        let now = Instant::now();
+        exec.errors.push_back(now);
+        while let Some(front) = exec.errors.front() {
+            if now.duration_since(*front) > self.breaker.window {
+                exec.errors.pop_front();
+            } else {
+                break;
+            }
+        }
+        if exec.errors.len() >= self.breaker.max_errors {
+            let reason = format!(
+                "熔断：窗口 {:?} 内 {} 次运行错误（最近: {err}）",
+                self.breaker.window,
+                exec.errors.len()
+            );
+            lock_write(&self.handles.registry).remove_plugin(plugin_id);
+            *lock_write(&slot.state) = PluginState::Disabled {
+                reason: reason.clone(),
+            };
+            exec.errors.clear();
+            push_log(
+                &self.handles,
+                plugin_id,
+                LogLevel::Warn,
+                &format!("插件已自动禁用: {reason}"),
+            );
+            self.push_event(HostEvent::AutoDisabled {
+                plugin_id: plugin_id.to_string(),
+                reason,
+            });
+        }
+    }
+
+    fn push_event(&self, event: HostEvent) {
+        lock(&self.events).push(event);
+    }
+
+    // ------------------------------------------------------------------
+    // 查询
+    // ------------------------------------------------------------------
+
+    pub fn registry_snapshot(&self) -> Registry {
+        lock_read(&self.handles.registry).clone()
+    }
+
+    // ---- 定向查询（UI 帧路径用：只拷需要的那一类，不整克隆注册表）----
+
+    /// 当前全部面板声明。
+    pub fn panels(&self) -> Vec<crate::registry::PanelEntry> {
+        lock_read(&self.handles.registry).panels().to_vec()
+    }
+
+    /// 按 id 查弹窗声明（打开前校验 + 拿标题）。
+    pub fn modal_of(&self, modal_id: &str) -> Option<crate::registry::ModalEntry> {
+        lock_read(&self.handles.registry)
+            .modals()
+            .iter()
+            .find(|m| m.id == modal_id)
+            .cloned()
+    }
+
+    /// 当前全部游戏界面 chrome 槽位声明（按注册顺序；宿主多 chrome 插件
+    /// 时取首个，见 api.md「权限 chrome」）。
+    pub fn game_chromes(&self) -> Vec<crate::registry::GameChromeEntry> {
+        lock_read(&self.handles.registry).game_chromes().to_vec()
+    }
+
+    /// 按 id 查游戏库列表视图声明（设置页切换与 `__page` 事件路由定位）。
+    pub fn library_view_of(&self, id: &str) -> Option<crate::registry::LibraryViewEntry> {
+        lock_read(&self.handles.registry)
+            .library_view_of(id)
+            .cloned()
+    }
+
+    /// 当前全部游戏库列表视图声明（按注册顺序；设置页「列表样式」栏目的
+    /// 数据源）。
+    pub fn library_views(&self) -> Vec<crate::registry::LibraryViewEntry> {
+        lock_read(&self.handles.registry).library_views().to_vec()
+    }
+
+    /// 按 id 查平铺页面声明（打开前校验 + 拿标题）。
+    pub fn page_of(&self, page_id: &str) -> Option<crate::registry::PageEntry> {
+        lock_read(&self.handles.registry)
+            .pages()
+            .iter()
+            .find(|p| p.id == page_id)
+            .cloned()
+    }
+
+    /// 当前全部平铺页面声明。
+    pub fn pages(&self) -> Vec<crate::registry::PageEntry> {
+        lock_read(&self.handles.registry).pages().to_vec()
+    }
+
+    /// 菜单/托盘条目（`tray=false` 菜单 / `tray=true` 托盘）。
+    pub fn menus(&self, tray: bool) -> Vec<crate::registry::MenuEntry> {
+        lock_read(&self.handles.registry)
+            .menus()
+            .iter()
+            .filter(|m| m.tray == tray)
+            .cloned()
+            .collect()
+    }
+
+    /// 上下文菜单条目（ROM 右键/卡片菜单）。
+    pub fn context_menus(&self) -> Vec<crate::registry::ContextMenuEntry> {
+        lock_read(&self.handles.registry).context_menus().to_vec()
+    }
+
+    /// 某事件钩子的目标列表（按注册顺序）。
+    pub fn hook_targets(&self, event: &str) -> Vec<(String, String)> {
+        lock_read(&self.handles.registry)
+            .hooks_for(event)
+            .into_iter()
+            .map(|h| (h.plugin_id.clone(), h.fn_name.clone()))
+            .collect()
+    }
+
+    pub fn plugin_ids(&self) -> Vec<String> {
+        lock_read(&self.plugins).keys().cloned().collect()
+    }
+
+    /// 插件 manifest（管理面板展示用）。
+    pub fn manifest_of(&self, plugin_id: &str) -> Option<Arc<PluginManifest>> {
+        self.slot(plugin_id).map(|s| Arc::clone(&s.manifest))
+    }
+
+    pub fn plugin_state(&self, plugin_id: &str) -> Option<PluginState> {
+        self.slot(plugin_id).map(|s| lock_read(&s.state).clone())
+    }
+
+    pub fn drain_logs(&self) -> Vec<crate::plugin::LogEntry> {
+        lock(&self.handles.logs).iter().cloned().collect()
+    }
+
+    /// 取走全部日志（宿主落盘用；取走后环清空）。
+    pub fn take_logs(&self) -> Vec<crate::plugin::LogEntry> {
+        std::mem::take(&mut *lock(&self.handles.logs))
+            .into_iter()
+            .collect()
+    }
+
+    pub fn clear_logs(&self) {
+        lock(&self.handles.logs).clear();
+    }
+
+    /// 宿主侧代记一条插件日志（插件日志面板与落盘与脚本 log_* 同通道）。
+    /// 供脚本错误没有插件侧出口的场景用——典型是渲染回调抛错：错误只
+    /// 显示在页面上，插件作者无法从日志面板定位。渲染层在把错误显示给
+    /// 用户的同时调这里，两条通道都有据可查。
+    pub fn log_plugin(&self, plugin_id: &str, level: crate::plugin::LogLevel, message: &str) {
+        crate::plugin::push_log(&self.handles, plugin_id, level, message);
+    }
+
+    pub fn drain_events(&self) -> Vec<HostEvent> {
+        std::mem::take(&mut *lock(&self.events))
+    }
+
+    // ------------------------------------------------------------------
+    // devtools：详情页错误/熔断/存储检查器（PRD plugin-devtools P2）
+    // ------------------------------------------------------------------
+
+    /// 插件最近一次运行错误全文（含 rhai 行号；加载/重载后清空）。
+    pub fn last_error_of(&self, plugin_id: &str) -> Option<String> {
+        self.slot(plugin_id)
+            .and_then(|s| lock(&s.exec).last_error.clone())
+    }
+
+    /// 熔断滑动窗口内的错误计数（与 [`BreakerConfig::max_errors`] 对照展示）。
+    pub fn error_count_of(&self, plugin_id: &str) -> usize {
+        self.slot(plugin_id)
+            .map(|s| lock(&s.exec).errors.len())
+            .unwrap_or(0)
+    }
+
+    /// 熔断阈值（UI 拼进度展示用）。
+    pub fn breaker_max_errors(&self) -> usize {
+        self.breaker.max_errors
+    }
+}
