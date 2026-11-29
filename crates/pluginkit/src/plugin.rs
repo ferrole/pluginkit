@@ -175,9 +175,9 @@ pub(crate) struct HostHandles {
     pub engine_hooks: RwLock<Vec<crate::host_api::EngineHook>>,
     /// 宿主登记的权限（内置表之外的补充，见 [`crate::capabilities::HostPermissions`]）。
     pub host_permissions: RwLock<crate::capabilities::HostPermissions>,
-    /// 宿主登记的扩展点种类：kind → 登记它所需的权限
-    /// （`PluginHost::register_extension_kind`）。
-    pub extension_kinds: RwLock<HashMap<String, String>>,
+    /// 宿主登记的扩展点种类：种类名 → 声明（权限、opts schema）
+    /// （`PluginHost::register_extension_kind_with`）。
+    pub extension_kinds: RwLock<HashMap<String, crate::registry::ExtensionKind>>,
     /// 各插件的授权集：插件 id → 用户批准的权限。没登记 = 清单申请的
     /// 全部授予；登记了就按「申请 ∩ 授权」构建引擎
     /// （`PluginHost::set_plugin_grants`）。

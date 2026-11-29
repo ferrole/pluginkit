@@ -112,7 +112,7 @@ fn extension_kinds_register_gate_and_follow_plugin_lifecycle() {
     let err = h
         .load_source(&manifest("plain", "\"web\""), WEB_PLUGIN)
         .unwrap_err();
-    assert!(err.to_string().contains("申请 \"schedule\" 权限"), "{err}");
+    assert!(err.to_string().contains("需要权限 [\"schedule\"]"), "{err}");
     // 种类声明的权限自动已知
     let warns = warn_logs(&h);
     assert!(

@@ -117,6 +117,22 @@ pub struct ExtensionEntry {
     pub opts: serde_json::Value,
 }
 
+/// 宿主自定义扩展点种类的声明：宿主经
+/// `PluginHost::register_extension_kind_with` 登记，或写在宿主描述文件的
+/// `[[extension_kinds]]` 里。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtensionKind {
+    /// 种类名：脚本 `register_extension(kind, …)` 的第一个参数。
+    pub name: String,
+    /// 登记它所需的权限，全部要有。
+    pub permissions: Vec<String>,
+    /// `opts` 的 schema：JSON Schema 的一个子集（见 [`crate::schema`]）。
+    /// None 不校验。
+    pub opts_schema: Option<serde_json::Value>,
+    /// 一句话说明：这个种类的登记宿主怎么用、什么时候回调。
+    pub description: String,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Registry {
     commands: HashMap<String, CommandEntry>, // name -> entry（命令名全局唯一）
@@ -348,6 +364,95 @@ impl Registry {
             .filter(|e| e.kind == kind)
             .cloned()
             .collect()
+    }
+
+    /// 摘掉 `items` 里满足条件的全部登记，返回是否摘到过。
+    fn drop_matching<T>(items: &mut Vec<T>, pred: impl Fn(&T) -> bool) -> bool {
+        let before = items.len();
+        items.retain(|item| !pred(item));
+        items.len() != before
+    }
+
+    /// 撤销登记（脚本 `unregister_*`）。只能摘自己名下的：别的插件的登记
+    /// 返回 false。界面和扩展点的 id 用登记时返回的最终 id。菜单、hook
+    /// 和上下文菜单按登记时给的内容匹配，同一个插件重复登记过同一条就
+    /// 一起摘掉。
+    pub fn remove_command(&mut self, plugin_id: &str, name: &str) -> bool {
+        self.commands
+            .get(name)
+            .is_some_and(|e| e.plugin_id == plugin_id)
+            && self.commands.remove(name).is_some()
+    }
+
+    pub fn remove_menu(
+        &mut self,
+        plugin_id: &str,
+        path: &str,
+        fn_name: &str,
+        tray: bool,
+    ) -> bool {
+        Self::drop_matching(&mut self.menus, |m| {
+            m.plugin_id == plugin_id && m.path == path && m.fn_name == fn_name && m.tray == tray
+        })
+    }
+
+    pub fn remove_context_menu(&mut self, plugin_id: &str, label: &str, fn_name: &str) -> bool {
+        Self::drop_matching(&mut self.context_menus, |m| {
+            m.plugin_id == plugin_id && m.label == label && m.fn_name == fn_name
+        })
+    }
+
+    pub fn remove_panel(&mut self, plugin_id: &str, id: &str) -> bool {
+        Self::drop_matching(&mut self.panels, |p| p.plugin_id == plugin_id && p.id == id)
+    }
+
+    pub fn remove_modal(&mut self, plugin_id: &str, id: &str) -> bool {
+        Self::drop_matching(&mut self.modals, |m| m.plugin_id == plugin_id && m.id == id)
+    }
+
+    pub fn remove_page(&mut self, plugin_id: &str, id: &str) -> bool {
+        Self::drop_matching(&mut self.pages, |p| p.plugin_id == plugin_id && p.id == id)
+    }
+
+    pub fn remove_game_chrome(&mut self, plugin_id: &str, id: &str) -> bool {
+        Self::drop_matching(&mut self.game_chromes, |c| {
+            c.plugin_id == plugin_id && c.id == id
+        })
+    }
+
+    pub fn remove_library_view(&mut self, plugin_id: &str, id: &str) -> bool {
+        Self::drop_matching(&mut self.library_views, |v| {
+            v.plugin_id == plugin_id && v.id == id
+        })
+    }
+
+    /// 摘掉 `plugin_id` 对 `event` 用 `fn_name` 的全部订阅，返回摘掉的条数。
+    pub fn remove_hooks(&mut self, plugin_id: &str, event: &str, fn_name: &str) -> usize {
+        let before = self.hooks.len();
+        self.hooks.retain(|h| {
+            !(h.plugin_id == plugin_id && h.event == event && h.fn_name == fn_name)
+        });
+        before - self.hooks.len()
+    }
+
+    /// 摘掉 `plugin_id` 在 `kind` 里 id 为 `id` 的登记。匿名登记（id 为空）
+    /// 没法按 id 找，用 [`Self::remove_extensions`]。
+    pub fn remove_extension(&mut self, plugin_id: &str, kind: &str, id: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        Self::drop_matching(&mut self.extensions, |e| {
+            e.plugin_id == plugin_id && e.kind == kind && e.id == id
+        })
+    }
+
+    /// 摘掉 `plugin_id` 在 `kind` 里的全部登记（带 id 的和匿名的），返回
+    /// 摘掉的条数。
+    pub fn remove_extensions(&mut self, plugin_id: &str, kind: &str) -> usize {
+        let before = self.extensions.len();
+        self.extensions
+            .retain(|e| !(e.plugin_id == plugin_id && e.kind == kind));
+        before - self.extensions.len()
     }
 
     pub fn menus(&self) -> &[MenuEntry] {

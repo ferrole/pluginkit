@@ -1060,6 +1060,40 @@ fn scan_contract_issues(
             ));
         }
     }
+    // 扩展点种类：宿主在描述文件里声明了才校验。种类写错在运行期一定
+    // 报错，但宿主也可能用代码登记、没写进描述文件，所以只是警告。
+    if !descriptor.extension_kinds.is_empty() {
+        let names: Vec<&str> = descriptor
+            .extension_kinds
+            .iter()
+            .map(|k| k.name.as_str())
+            .collect();
+        for kind in called_string_args(text, "register_extension") {
+            match descriptor.extension_kinds.iter().find(|k| k.name == kind) {
+                None => issues.push((
+                    false,
+                    format!(
+                        "register_extension 的种类 {kind:?} 不在宿主描述文件声明的种类里（声明: {names:?}）"
+                    ),
+                )),
+                Some(decl) => {
+                    let required = decl.permissions();
+                    let missing: Vec<&String> = required
+                        .iter()
+                        .filter(|p| !requested.contains(*p))
+                        .collect();
+                    if !missing.is_empty() {
+                        issues.push((
+                            true,
+                            format!(
+                                "扩展点种类 {kind:?} 需要权限 {missing:?}，清单没申请"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
     for event in called_string_args(text, "register_hook") {
         if !events.contains(&event.as_str()) {
             issues.push((
@@ -1431,6 +1465,43 @@ permission = "chrome"
 
     fn requested(names: &[&str]) -> HashSet<String> {
         names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn extension_kinds_are_checked_against_the_descriptor() {
+        let descriptor = HostDescriptor::parse(
+            r#"
+[[extension_kinds]]
+name = "route"
+permissions = ["library", "ui"]
+
+[[extension_kinds]]
+name = "tool"
+permission = "commands"
+opts_schema = { type = "object", properties = { size = { type = "integer" } } }
+"#,
+        )
+        .unwrap();
+        assert_eq!(descriptor.extension_kinds[1].permissions(), ["commands"]);
+        let script = r#"
+    fn a() { register_extension("route", "games", "f", #{}); }
+    fn b() { register_extension("tool", "t", "f", #{ size: 3 }); }
+    fn c() { register_extension("nope", "x", "f", #{}); }
+    fn d() { unregister_extension("route", "games"); }
+"#;
+        let mut issues = scan_contract_issues(script, &descriptor, &requested(&["commands"]));
+        issues.sort();
+        assert_eq!(
+            issues,
+            [
+                (false, "register_extension 的种类 \"nope\" 不在宿主描述文件声明的种类里（声明: [\"route\", \"tool\"]）".to_string()),
+                (true, "扩展点种类 \"route\" 需要权限 [\"library\", \"ui\"]，清单没申请".to_string()),
+            ]
+        );
+        // 清单都申请了就只剩写错的那一条
+        let issues = scan_contract_issues(script, &descriptor, &requested(&["commands", "library", "ui"]));
+        assert_eq!(issues.len(), 1);
+        assert!(!issues[0].0);
     }
 
     #[test]

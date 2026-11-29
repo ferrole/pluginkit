@@ -29,6 +29,17 @@
 //! [[ui_nodes]]                   # 宿主渲染的私有控件；permission 可选
 //! type = "x_game_canvas"
 //! permission = "chrome"
+//!
+//! [[extension_kinds]]            # 宿主自定义扩展点：脚本 register_extension(kind, …)
+//! name = "route"
+//! permissions = ["library", "ui"]   # 只有一个时可写 permission = "…"
+//! description = "库页的路由入口"
+//! [extension_kinds.opts_schema]  # 可选：opts 的 schema，JSON Schema 的子集
+//! type = "object"
+//! required = ["pattern"]
+//! [extension_kinds.opts_schema.properties]
+//! pattern = { type = "string" }
+//! priority = { type = "integer", enum = [0, 1, 2] }
 //! ```
 
 use std::collections::HashSet;
@@ -91,6 +102,49 @@ pub struct HostHandler {
     pub description: String,
 }
 
+/// 宿主描述文件里的一个扩展点种类（运行期登记用
+/// [`crate::ExtensionKind`]）。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionKindDecl {
+    pub name: String,
+    /// 登记它所需的权限，全部要有。
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    /// 只有一个权限时的简写，和 `permissions` 合并。
+    #[serde(default)]
+    pub permission: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    /// `opts` 的 schema：JSON Schema 的子集（见 [`crate::schema`]），写成
+    /// TOML 表。
+    #[serde(default)]
+    pub opts_schema: Option<toml::Value>,
+}
+
+impl ExtensionKindDecl {
+    /// 这个种类所需的全部权限（`permissions` 加上 `permission`）。
+    pub fn permissions(&self) -> Vec<String> {
+        let mut all = self.permissions.clone();
+        all.extend(self.permission.iter().cloned());
+        all
+    }
+
+    /// 转成运行期的登记。schema 已在 [`HostDescriptor::parse`] 校验过，
+    /// 这里的转换不会失败。
+    pub(crate) fn kind(&self) -> crate::ExtensionKind {
+        crate::ExtensionKind {
+            name: self.name.clone(),
+            permissions: self.permissions(),
+            opts_schema: self
+                .opts_schema
+                .as_ref()
+                .and_then(|v| serde_json::to_value(v).ok()),
+            description: self.description.clone(),
+        }
+    }
+}
+
 /// 宿主描述文件的内容。未知字段报错：`[[permission]]` 这类拼错的节名不会
 /// 悄悄变成「零条权限」。
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -107,6 +161,9 @@ pub struct HostDescriptor {
     /// 宿主渲染的私有控件：描述树里 `x_` 前缀的节点类型。
     #[serde(default)]
     pub ui_nodes: Vec<UiNodeDecl>,
+    /// 宿主自定义扩展点种类。
+    #[serde(default)]
+    pub extension_kinds: Vec<ExtensionKindDecl>,
 }
 
 impl HostDescriptor {
@@ -167,6 +224,26 @@ impl HostDescriptor {
                 return Err(format!("私有控件 {:?} 声明了两次", node.ty));
             }
         }
+        let mut kind_seen = HashSet::new();
+        for kind in &descriptor.extension_kinds {
+            if kind.name.trim().is_empty() {
+                return Err("[[extension_kinds]] 里的 name 不能为空".into());
+            }
+            if !kind_seen.insert(kind.name.as_str()) {
+                return Err(format!("扩展点种类 {:?} 声明了两次", kind.name));
+            }
+            if kind.permissions().is_empty() {
+                return Err(format!(
+                    "扩展点种类 {:?} 没写权限（permission 或 permissions）",
+                    kind.name
+                ));
+            }
+            if kind.opts_schema.is_some()
+                && let Err(e) = crate::schema::check_supported(&kind.kind().opts_schema.unwrap())
+            {
+                return Err(format!("扩展点种类 {:?} 的 {e}", kind.name));
+            }
+        }
         Ok(descriptor)
     }
 
@@ -200,6 +277,9 @@ impl HostDescriptor {
         );
         crate::plugin::lock_write(&host.handles.handlers)
             .declare(self.handlers.iter().map(|h| h.name.clone()));
+        for kind in &self.extension_kinds {
+            host.install_extension_kind(kind.kind());
+        }
     }
 
     /// 从插件目录向上找最近的宿主描述文件（插件目录自身不算）。这只是

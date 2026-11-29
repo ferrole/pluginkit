@@ -384,8 +384,49 @@ impl PluginHost {
     /// 自动视为已知。登记随插件卸载 / 禁用一并摘除；带 id 的登记在种类内
     /// 全局唯一。
     pub fn register_extension_kind(&self, kind: &str, permission: &str) {
-        lock_write(&self.handles.extension_kinds).insert(kind.to_string(), permission.to_string());
-        lock_write(&self.handles.host_permissions).register_if_new(permission);
+        self.install_extension_kind(crate::registry::ExtensionKind {
+            name: kind.to_string(),
+            permissions: vec![permission.to_string()],
+            opts_schema: None,
+            description: String::new(),
+        });
+    }
+
+    /// 登记宿主自定义扩展点种类，可以要求多个权限、给 `opts` 声明 schema
+    /// 和写说明。其余同 [`Self::register_extension_kind`]。名字为空、没有
+    /// 权限、或 schema 用了不支持的关键字（见 [`crate::schema`]）时报错，
+    /// 种类不登记。
+    pub fn register_extension_kind_with(
+        &self,
+        kind: crate::registry::ExtensionKind,
+    ) -> Result<(), String> {
+        if kind.name.trim().is_empty() {
+            return Err("扩展点种类的 name 不能为空".into());
+        }
+        if kind.permissions.is_empty() {
+            return Err(format!("扩展点种类 {:?} 没写权限", kind.name));
+        }
+        if let Some(schema) = &kind.opts_schema
+            && let Err(e) = crate::schema::check_supported(schema)
+        {
+            return Err(format!("扩展点种类 {:?} 的 {e}", kind.name));
+        }
+        self.install_extension_kind(kind);
+        Ok(())
+    }
+
+    pub(crate) fn install_extension_kind(&self, kind: crate::registry::ExtensionKind) {
+        for permission in &kind.permissions {
+            lock_write(&self.handles.host_permissions).register_if_new(permission);
+        }
+        lock_write(&self.handles.extension_kinds).insert(kind.name.clone(), kind);
+    }
+
+    /// 宿主登记的全部扩展点种类，按名字排序。
+    pub fn extension_kinds(&self) -> Vec<crate::registry::ExtensionKind> {
+        let mut kinds: Vec<_> = lock_read(&self.handles.extension_kinds).values().cloned().collect();
+        kinds.sort_by(|a, b| a.name.cmp(&b.name));
+        kinds
     }
 
     /// 某种类扩展点的全部登记（按注册顺序）。被禁用的插件的登记不在其中。

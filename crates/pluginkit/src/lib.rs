@@ -64,6 +64,7 @@ pub mod pack;
 pub mod plugin;
 pub mod policy;
 pub mod registry;
+pub mod schema;
 pub mod sign;
 pub mod stdlib;
 pub mod storage;
@@ -77,7 +78,8 @@ pub use host::{HookOutcome, HostEvent, HostWakeFn, PluginHost};
 pub use host_api::{EngineCtx, EngineHook, api_surface};
 pub use install::{InstallLimits, InstallOptions};
 pub use host_descriptor::{
-    HOST_DESCRIPTOR_FILE, HostDescriptor, HostHandler, HookEvent, TaskKind, UiNodeDecl,
+    ExtensionKindDecl, HOST_DESCRIPTOR_FILE, HostDescriptor, HostHandler, HookEvent, TaskKind,
+    UiNodeDecl,
 };
 pub use plugin::builtin_hook_events;
 pub use manifest::{
@@ -92,7 +94,7 @@ pub use policy::{
     BreakerConfig, BreakerPolicy, DefaultBreakerPolicy, ExponentialRecovery, SandboxPolicy,
 };
 pub use registry::{
-    CommandEntry, ContextMenuEntry, ExtensionEntry, GameChromeEntry, HookEntry, LibraryViewEntry,
+    CommandEntry, ExtensionKind, ContextMenuEntry, ExtensionEntry, GameChromeEntry, HookEntry, LibraryViewEntry,
     MenuEntry, ModalEntry, PageEntry, PanelEntry, Registry,
 };
 pub use stdlib::crc32;

@@ -216,7 +216,7 @@
 | 7 调用预算 | 第一批已做 | 见下文「调用预算：第一批」 |
 | 3 数据通道 | 第一批已做 | 见下文「数据通道：第一批」；任务 payload 的内容校验未做 |
 | 4 持久状态 | 第一批已做 | 见下文「持久状态：第一批」；单次调用内的瞬时分配未做 |
-| 9 扩展点模型 | 未开始 | |
+| 9 扩展点模型 | 第一批已做 | 见下文「扩展点模型：第一批」；内置种类成为预置实例、清单直接声明贡献未做 |
 | 10 插件依赖与互调 | 未开始 | |
 | 14 可观测性 | 第一批已做 | 见下文「可观测性：第一批」；运行错误内部不再细分，调用排队时间没有计量 |
 | 15 签名与安装 | 第一批已做 | 见下文「签名与安装：第一批」；公钥角色与吊销、安装来源抽象、索引文件未做 |
@@ -235,6 +235,7 @@
 - 脚本留在顶层变量里的内容默认上限 1MB（`max_state_bytes`），超限的调用报错并重置插件状态。
 - 命令、hook 事件、界面的渲染函数出错达到阈值后只停那个扩展点，发 `SiteTripped` 而不是 `AutoDisabled`；只有不带归属的调用出错才禁用整个插件。
 - 覆盖安装的新版本装载失败时回滚到旧版本，返回 `PluginError::UpdateFailed`；之前是保留新版本的目录（下次启动重试），而旧目录已删、旧插件已卸载。
+- 扩展点种类缺权限时的报错改了措辞：现在是「需要权限 […]（manifest 没申请，或宿主没有授予）」，之前是「需要 manifest permissions 申请 … 权限」。匹配这段文案的宿主要跟着改，按 `PluginError` 的变体判断不受影响。
 
 ### 命名空间：第一批
 
@@ -454,3 +455,26 @@ GPUI 桥渲染时查插件当前生效的权限（清单申请的减去授权集
 - `install` 不装载是有意的：命令行里没有界面、任务执行器、授权集，依赖这些的插件在这里 `plugin_init` 必然失败，升级时会被回滚，可它在真正的宿主里是好的。
 
 没做的部分：公钥 id、角色和吊销列表；安装来源抽成 trait（现在只认本地 zip）；索引文件；`run` 子命令（`cli_run` 示例已经能加载插件目录并调用函数）；安装中途崩溃留下的 `.old-*`、`.staging-*` 目录没有人清理，回滚也要进程活着才做得到。
+
+### 扩展点模型：第一批
+
+改动：
+
+- 插件可以撤销自己的登记。每个 `register_*` 对应一个 `unregister_*`，归同一个权限：`unregister_command`、`unregister_menu`、`unregister_context_menu`、`unregister_tray_item`、`unregister_panel`、`unregister_modal`、`unregister_page`、`unregister_game_chrome`、`unregister_library_view`、`unregister_hook`，宿主自定义扩展点是 `unregister_extension(kind, id)` 和 `unregister_extensions(kind)`。
+- 自定义扩展点种类从「种类名 → 一个权限」改成结构化的 `ExtensionKind`：名字、多个权限、`opts` 的 schema、说明。`register_extension_kind(kind, permission)` 保持不变，`register_extension_kind_with` 登记完整的声明，`extension_kinds()` 查登记过的种类。
+- 宿主描述文件新增 `[[extension_kinds]]`，`install_host_descriptor` 登记它。`pluginkit-build check` 据此校验脚本里的 `register_extension`：种类不在描述文件里是警告，所需的权限没申请是失败项。
+
+撤销的规则：
+
+- 只能摘本插件的登记。摘别的插件的、或本来就没登记过的，返回 `false`，不报错。
+- 界面和扩展点按登记时返回的最终 id 撤销。菜单、托盘项和上下文菜单按登记时给的参数撤销，同一个插件重复登记过同一条就一起摘掉。`unregister_hook(event, fn)` 返回摘掉的条数。
+- 撤销后空出来的短名不会自动还给别的插件：a 撤掉 `settings` 之后，b 的 `settings@b` 还叫这个名字。
+- 匿名的扩展点登记没有 id，只能用 `unregister_extensions(kind)` 连同该种类里自己的其他登记一起摘掉。
+
+schema 的取舍：
+
+- 是 JSON Schema 的一个子集：`type`、`enum`、`required`、`properties`、`additionalProperties`、`items`，外加不参与校验的 `description`。
+- 用了子集之外的关键字，登记种类时直接报错，而不是悄悄放过。否则宿主写了 `minLength` 却没有生效，还以为校验过了。
+- 报错指出是哪一项、差在哪，比如 `opts.priority 应为 integer，实际是 string`。
+
+没做的部分：内置的十种扩展点还是注册表里各自的类型和 `add_*`，没有成为通用路径的预置实例；清单直接声明菜单和命令（不加载插件就能列出，为懒激活铺路）；登记不返回可撤销的句柄，现在靠 id 或登记参数撤销；`pluginkit-build check` 不校验脚本里 `opts` 字面量是否符合 schema；`register_library_view` 的双权限门还是手写在引擎构建里，只有自定义种类能声明多个权限。

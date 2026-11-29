@@ -75,23 +75,25 @@ description = "演示后台抓取任务和结果回投"
 
 | 权限 | 脚本函数 |
 | --- | --- |
-| `commands` | `register_command` |
-| `menu` | `register_menu`、`register_context_menu` |
-| `tray` | `register_tray_item` |
-| `panel` | `register_panel` |
-| `modal` | `register_modal`、`ui_open_modal`、`ui_close_modal` |
-| `page` | `register_page`、`ui_open_page`、`ui_close_page` |
-| `chrome` | `register_game_chrome` |
-| `hooks` | `register_hook` |
+| `commands` | `register_command`、`unregister_command` |
+| `menu` | `register_menu`、`unregister_menu`、`register_context_menu`、`unregister_context_menu` |
+| `tray` | `register_tray_item`、`unregister_tray_item` |
+| `panel` | `register_panel`、`unregister_panel` |
+| `modal` | `register_modal`、`unregister_modal`、`ui_open_modal`、`ui_close_modal` |
+| `page` | `register_page`、`unregister_page`、`ui_open_page`、`ui_close_page` |
+| `chrome` | `register_game_chrome`、`unregister_game_chrome` |
+| `hooks` | `register_hook`、`unregister_hook` |
 | `storage` | `storage_set`、`storage_get`、`storage_get_or`、`storage_delete`、`storage_keys`、`storage_clear` |
 | `config` | `config_get`、`config_set`、`config_all`、`config_reset` |
 | `tasks` | `task_run`、`task_pending`、`task_cancel` |
 | `net` | 不提供函数；`task_run("http", …)` 另外需要它 |
 | `files` | `file_write_b64`、`file_read_b64`、`file_meta`、`file_delete`、`file_list`、`file_copy` |
-| `library` | `register_library_view`，同时需要 `ui` |
+| `library` | `register_library_view`、`unregister_library_view`，同时需要 `ui` |
 | `ui` | `ui_toast`、`ui_toast_actions`、`ui_refresh` |
 
-不用申请的常驻函数：`log_info` / `log_warn` / `log_error` / `log_kv` 写日志，`json_parse` / `json_stringify` / `json_get` 处理 JSON，`re_match` / `re_find` / `re_replace` / `re_split` 是正则，另有 `now_ms`、`sha256_hex`、`crc32`、`register_extension`，以及 [rhai-scraper](https://crates.io/crates/rhai-scraper) 的 HTML CSS 选择器。`host_call` 也常驻，每个具名处理器由宿主按权限登记。
+每个 `register_*` 都有对应的 `unregister_*`，归同一个权限，只能撤销本插件的登记。界面和扩展点按登记时返回的 id 撤销，菜单和 hook 按登记时给的参数撤销；没摘到东西返回 `false`，不报错。`unregister_hook(event, fn)` 返回摘掉的条数。想原地更新一个登记，先撤销再登记。
+
+不用申请的常驻函数：`log_info` / `log_warn` / `log_error` / `log_kv` 写日志，`json_parse` / `json_stringify` / `json_get` 处理 JSON，`re_match` / `re_find` / `re_replace` / `re_split` 是正则，另有 `now_ms`、`sha256_hex`、`crc32`、`register_extension`、`unregister_extension`、`unregister_extensions`，以及 [rhai-scraper](https://crates.io/crates/rhai-scraper) 的 HTML CSS 选择器。`host_call` 也常驻，每个具名处理器由宿主按权限登记。
 
 下面是演示插件 `http-demo` 的脚本节选。发起任务后立即返回，结果由宿主回投给 `on_task_done`：
 
@@ -136,7 +138,7 @@ fn on_task_done(result) {
 | `set_event_wake_fn` | 事件队列的唤醒回调：有事件入队就通知，没有帧循环的宿主不必轮询 `drain_events` |
 | `call_stats` | 插件的调用统计，按函数给出调用次数、出错次数、累计和最长耗时 |
 | `set_host_handler`、`add_engine_hook` | 登记宿主能力：同步的 JSON 处理器，脚本用 `host_call` 调；Rhai 引擎钩子，用来注册原生函数 |
-| `register_permission`、`register_extension_kind` | 声明宿主自己的权限和扩展点种类 |
+| `register_permission`、`register_extension_kind`、`register_extension_kind_with` | 声明宿主自己的权限和扩展点种类；后者可以要求多个权限、给 `opts` 声明 schema |
 | `set_task_runner`、`add_task_runner`、`set_task_wake_fn` | 登记后台任务执行器；没有帧循环的宿主用唤醒回调 |
 | `set_task_executor` | 换任务的后台执行器：默认一任务一线程，可换成线程池或 async 运行时 |
 | `set_task_timeout` | 设 / 撤某类任务的超时；也可以写在宿主描述文件的 `[[tasks]]` 里 |
@@ -211,7 +213,23 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
   [[ui_nodes]]                   # 宿主渲染的私有控件；permission 可选
   type = "x_game_canvas"
   permission = "chrome"
+
+  [[extension_kinds]]            # 宿主自定义扩展点，脚本用 register_extension 登记
+  name = "route"
+  permissions = ["library", "ui"]   # 全部都要有；只有一个时可写 permission = "…"
+  description = "库页的路由入口"
+
+  [extension_kinds.opts_schema]  # 可选：opts 的 schema
+  type = "object"
+  required = ["pattern"]
+  additionalProperties = false
+
+  [extension_kinds.opts_schema.properties]
+  pattern = { type = "string" }
+  priority = { type = "integer", enum = [0, 1, 2] }
   ```
+
+  扩展点种类也可以用 `register_extension_kind_with(ExtensionKind { … })` 在代码里登记，`host.extension_kinds()` 查到登记过的种类。schema 是 JSON Schema 的一个子集，支持 `type`、`enum`、`required`、`properties`、`additionalProperties`、`items`；用了别的关键字，登记时直接报错，不会悄悄不校验。脚本的 `opts` 不符合 schema 时 `register_extension` 报脚本错误，并指出是哪一项。`pluginkit-build check` 按描述文件校验脚本里的种类名（写错是警告）和它所需的权限（没申请是失败项）。
 - 观测：每次脚本调用在 `tracing` 里是一个 DEBUG 级的 span（`pluginkit.call`，字段 `plugin`、`function`），结束时有一条带 `code`（`ok` 或错误码）和 `elapsed_us` 的事件。`PluginError::code()` 给出同样的错误码，日志和指标按它分组，不要匹配错误文案。要数字就用 `host.call_stats(id)`，按函数名取 `CallStats`。
 
   ```rust,ignore

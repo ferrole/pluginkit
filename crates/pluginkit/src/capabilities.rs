@@ -29,42 +29,57 @@ pub struct Capability {
 pub const CAPABILITIES: &[Capability] = &[
     Capability {
         permission: "commands",
-        functions: &["register_command"],
+        functions: &["register_command", "unregister_command"],
         description: "注册全局命令（命令名全局唯一），宿主经 call_command 路由",
     },
     Capability {
         permission: "menu",
-        functions: &["register_menu", "register_context_menu"],
+        functions: &[
+            "register_menu",
+            "unregister_menu",
+            "register_context_menu",
+            "unregister_context_menu",
+        ],
         description: "注册菜单项与上下文菜单条目（path 形如 分组/子组/条目）",
     },
     Capability {
         permission: "tray",
-        functions: &["register_tray_item"],
+        functions: &["register_tray_item", "unregister_tray_item"],
         description: "注册托盘菜单条目",
     },
     Capability {
         permission: "panel",
-        functions: &["register_panel"],
+        functions: &["register_panel", "unregister_panel"],
         description: "注册停靠面板（渲染函数返回 UI 描述树）",
     },
     Capability {
         permission: "modal",
-        functions: &["register_modal", "ui_open_modal", "ui_close_modal"],
+        functions: &[
+            "register_modal",
+            "unregister_modal",
+            "ui_open_modal",
+            "ui_close_modal",
+        ],
         description: "声明弹窗并可在脚本里主动打开/关闭",
     },
     Capability {
         permission: "page",
-        functions: &["register_page", "ui_open_page", "ui_close_page"],
+        functions: &[
+            "register_page",
+            "unregister_page",
+            "ui_open_page",
+            "ui_close_page",
+        ],
         description: "声明平铺页面（整页视图，宿主提供返回按钮，支持手柄导航）并可在脚本里主动打开/关闭",
     },
     Capability {
         permission: "chrome",
-        functions: &["register_game_chrome"],
+        functions: &["register_game_chrome", "unregister_game_chrome"],
         description: "注册游戏界面 chrome 槽位（宿主在游戏运行页渲染插件返回的描述树，画布占位 x_game_canvas 由宿主替换渲染）",
     },
     Capability {
         permission: "hooks",
-        functions: &["register_hook"],
+        functions: &["register_hook", "unregister_hook"],
         description: "订阅宿主生命周期/事件钩子",
     },
     Capability {
@@ -108,7 +123,7 @@ pub const CAPABILITIES: &[Capability] = &[
     },
     Capability {
         permission: "library",
-        functions: &["register_library_view"],
+        functions: &["register_library_view", "unregister_library_view"],
         description: "游戏库联动（宿主自定义，host_call 处理器按此权限 gating）：library_selected（库页当前选中）、open_rom（启动缓存目录内的 cart，或 library_path 精确命中游戏库索引的条目）、close_game（结束当前游戏）、save_to_library（导出到游戏库目录）。register_library_view（注册游戏库列表视图提供者）另需同时申请 ui 权限（双门）",
     },
     Capability {
@@ -226,6 +241,8 @@ pub const ALWAYS_FUNCTIONS: &[&str] = &[
     // 宿主自定义扩展点登记：函数本身常驻，按种类在调用点查它声明的权限
     // （宿主须先登记种类，见 PluginHost::register_extension_kind）
     "register_extension",
+    "unregister_extension",
+    "unregister_extensions",
     // null 语义与 JSON 嵌套取值
     "is_nil",
     "json_get",
@@ -281,6 +298,7 @@ mod tests {
             "ui_toast",
             "ui_toast_actions",
             "ui_refresh",
+            "unregister_hook",
         ];
         for f in gated {
             assert!(permission_for_fn(f).is_some(), "函数 {f} 未登记进能力表");

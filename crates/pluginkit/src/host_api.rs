@@ -224,6 +224,31 @@ fn register_core(
                 submit_extension(&h4, &pid4, &perms4, kind, id, fn_name, opts)
             },
         );
+        // 撤销登记：按 id 摘一条，或把这个种类里自己的登记全摘掉（返回条数）
+        let h5 = Arc::clone(handles);
+        let pid5 = plugin_id.to_string();
+        engine.register_fn(
+            "unregister_extension",
+            move |kind: &str, id: &str| -> Result<i64, Box<rhai::EvalAltResult>> {
+                if !lock_read(&h5.extension_kinds).contains_key(kind) {
+                    return Err(script_err(format!("未知的扩展点种类 {kind:?}")));
+                }
+                Ok(i64::from(
+                    lock_write(&h5.registry).remove_extension(&pid5, kind, id),
+                ))
+            },
+        );
+        let h6 = Arc::clone(handles);
+        let pid6 = plugin_id.to_string();
+        engine.register_fn(
+            "unregister_extensions",
+            move |kind: &str| -> Result<i64, Box<rhai::EvalAltResult>> {
+                if !lock_read(&h6.extension_kinds).contains_key(kind) {
+                    return Err(script_err(format!("未知的扩展点种类 {kind:?}")));
+                }
+                Ok(lock_write(&h6.registry).remove_extensions(&pid6, kind) as i64)
+            },
+        );
     }
 
     // JSON 解析（HTTP 响应等文本 → object map/array）。解析失败抛脚本错误。
@@ -253,18 +278,26 @@ fn submit_extension(
     fn_name: &str,
     opts: Dynamic,
 ) -> Result<String, Box<rhai::EvalAltResult>> {
-    let kinds = lock_read(&h.extension_kinds);
-    let Some(permission) = kinds.get(kind).cloned() else {
-        let mut names: Vec<String> = kinds.keys().cloned().collect();
-        names.sort();
-        return Err(script_err(format!(
-            "未知的扩展点种类 {kind:?}（宿主已登记的种类: {names:?}）"
-        )));
+    let (missing, opts_schema) = {
+        let kinds = lock_read(&h.extension_kinds);
+        let Some(decl) = kinds.get(kind) else {
+            let mut names: Vec<String> = kinds.keys().cloned().collect();
+            names.sort();
+            return Err(script_err(format!(
+                "未知的扩展点种类 {kind:?}（宿主已登记的种类: {names:?}）"
+            )));
+        };
+        let missing: Vec<String> = decl
+            .permissions
+            .iter()
+            .filter(|p| !perms.contains(*p))
+            .cloned()
+            .collect();
+        (missing, decl.opts_schema.clone())
     };
-    drop(kinds);
-    if !perms.contains(&permission) {
+    if !missing.is_empty() {
         return Err(script_err(format!(
-            "扩展点种类 {kind:?} 需要 manifest permissions 申请 {permission:?} 权限"
+            "扩展点种类 {kind:?} 需要权限 {missing:?}（manifest 没申请，或宿主没有授予）"
         )));
     }
     let opts = crate::json::dynamic_to_json(&opts);
@@ -278,6 +311,13 @@ fn submit_extension(
     } else {
         opts
     };
+    if let Some(schema) = &opts_schema
+        && let Err(e) = crate::schema::validate(schema, &opts)
+    {
+        return Err(script_err(format!(
+            "register_extension 的 opts 不符合种类 {kind:?} 的 schema: {e}"
+        )));
+    }
     let result = lock_write(&h.registry).add_extension(crate::registry::ExtensionEntry {
         kind: kind.to_string(),
         plugin_id: pid.to_string(),
@@ -368,6 +408,10 @@ fn register_commands(
         });
         registered(&h, &pid, "命令名", name, result)
     });
+    host_fn!(gated engine, permissions, handles, plugin_id, "commands",
+    "unregister_command", [h, pid], move |name: &str| -> bool {
+        lock_write(&h.registry).remove_command(&pid, name)
+    });
 }
 
 fn register_menus(
@@ -385,6 +429,10 @@ fn register_menus(
             tray: false,
         })
     });
+    host_fn!(gated engine, permissions, handles, plugin_id, "menu",
+    "unregister_menu", [h, pid], move |path: &str, fn_name: &str| -> bool {
+        lock_write(&h.registry).remove_menu(&pid, path, fn_name, false)
+    });
     // ROM 右键/卡片菜单条目（点击时宿主传 {path, name} 上下文）
     host_fn!(gated engine, permissions, handles, plugin_id, "menu",
     "register_context_menu", [h, pid], move |label: &str, fn_name: &str| {
@@ -393,6 +441,10 @@ fn register_menus(
             label: label.to_string(),
             fn_name: fn_name.to_string(),
         })
+    });
+    host_fn!(gated engine, permissions, handles, plugin_id, "menu",
+    "unregister_context_menu", [h, pid], move |label: &str, fn_name: &str| -> bool {
+        lock_write(&h.registry).remove_context_menu(&pid, label, fn_name)
     });
 }
 
@@ -410,6 +462,10 @@ fn register_tray(
             fn_name: fn_name.to_string(),
             tray: true,
         })
+    });
+    host_fn!(gated engine, permissions, handles, plugin_id, "tray",
+    "unregister_tray_item", [h, pid], move |path: &str, fn_name: &str| -> bool {
+        lock_write(&h.registry).remove_menu(&pid, path, fn_name, true)
     });
 }
 
@@ -429,6 +485,10 @@ fn register_panels(
         });
         registered(&h, &pid, "面板 id", id, result)
     });
+    host_fn!(gated engine, permissions, handles, plugin_id, "panel",
+    "unregister_panel", [h, pid], move |id: &str| -> bool {
+        lock_write(&h.registry).remove_panel(&pid, id)
+    });
 }
 
 fn register_modals(
@@ -446,6 +506,10 @@ fn register_modals(
             open_fn: open_fn.to_string(),
         });
         registered(&h, &pid, "modal id", id, result)
+    });
+    host_fn!(gated engine, permissions, handles, plugin_id, "modal",
+    "unregister_modal", [h, pid], move |id: &str| -> bool {
+        lock_write(&h.registry).remove_modal(&pid, id)
     });
 
     // 插件主动打开/关闭自己的 modal：经 UiDelegate 转发宿主 UI。
@@ -480,6 +544,10 @@ fn register_pages(
         });
         registered(&h, &pid, "page id", id, result)
     });
+    host_fn!(gated engine, permissions, handles, plugin_id, "page",
+    "unregister_page", [h, pid], move |id: &str| -> bool {
+        lock_write(&h.registry).remove_page(&pid, id)
+    });
 
     // 插件主动打开/关闭自己的平铺页面：经 UiDelegate 转发宿主 UI。
     // （page 权限 + 宿主已注册 UiDelegate——没人消费宁可不存在）
@@ -511,6 +579,10 @@ fn register_chrome(
     handles: &Arc<HostHandles>,
     plugin_id: &str,
 ) {
+    host_fn!(gated engine, permissions, handles, plugin_id, "chrome",
+    "unregister_game_chrome", [h, pid], move |id: &str| -> bool {
+        lock_write(&h.registry).remove_game_chrome(&pid, id)
+    });
     host_fn!(gated engine, permissions, handles, plugin_id, "chrome",
     "register_game_chrome", [h, pid], move |id: &str, render_fn: &str| -> Result<String, Box<rhai::EvalAltResult>> {
         let result = lock_write(&h.registry).add_game_chrome(crate::registry::GameChromeEntry {
@@ -591,6 +663,12 @@ fn register_library_views(
         });
         registered(&h, &pid, "库视图 id", id, result)
     });
+    host_fn!(gated_when engine,
+    permissions.contains("library") && permissions.contains("ui"),
+    handles, plugin_id, "unregister_library_view",
+    [h, pid], move |id: &str| -> bool {
+        lock_write(&h.registry).remove_library_view(&pid, id)
+    });
 }
 
 fn register_hooks(
@@ -620,6 +698,11 @@ fn register_hooks(
             event: event.to_string(),
             fn_name: fn_name.to_string(),
         })
+    });
+    // 撤销订阅：同一个 (event, fn_name) 登记过几次就摘掉几条，返回条数
+    host_fn!(gated engine, permissions, handles, plugin_id, "hooks",
+    "unregister_hook", [h, pid], move |event: &str, fn_name: &str| -> i64 {
+        lock_write(&h.registry).remove_hooks(&pid, event, fn_name) as i64
     });
 }
 
@@ -1121,7 +1204,12 @@ pub fn api_surface(policy: &SandboxPolicy) -> BTreeMap<String, Vec<String>> {
         host_permissions: RwLock::new(Default::default()),
         extension_kinds: RwLock::new(HashMap::from([(
             "example".to_string(),
-            "example".to_string(),
+            crate::registry::ExtensionKind {
+                name: "example".to_string(),
+                permissions: vec!["example".to_string()],
+                opts_schema: None,
+                description: String::new(),
+            },
         )])),
         grants: RwLock::new(HashMap::new()),
         descriptor: RwLock::new(None),
