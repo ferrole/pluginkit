@@ -788,15 +788,26 @@ fn register_config(
 /// 独立成 fn（而非捕获环境的闭包）——register_fn 要求 'static，闭包会
 /// 借用局部 net_urls；独成函数也避免重载之间复制权限校验逻辑（漏一处
 /// 就是安全洞）。
+#[allow(clippy::too_many_arguments)]
 fn submit_task_checked(
     net_granted: bool,
     declared_urls: &[String],
     h: &Arc<HostHandles>,
     pid: &str,
+    perms: &HashSet<String>,
     kind: &str,
     payload: Dynamic,
     tag: &str,
 ) -> Result<u64, Box<rhai::EvalAltResult>> {
+    // 宿主描述文件给这类任务声明了权限（如启动游戏要 library）：提交点
+    // 统一校验，runner 作者不必各自设防。
+    if let Some(permission) = h.tasks.required_permission(kind)
+        && !perms.contains(&permission)
+    {
+        return Err(script_err(format!(
+            "任务类型 {kind:?} 需要 manifest permissions 申请 {permission:?} 权限"
+        )));
+    }
     let mut payload = crate::json::dynamic_to_json(&payload);
     crate::tasks::inject_plugin_id(&mut payload, pid);
     // 出站声明统一门（roadmap §2.1 P1-3，安全修复）：不再特判
@@ -838,18 +849,29 @@ fn register_tasks(
     // 都是 'static，各持一份。）
     let declared_urls: Vec<String> = net_urls.to_vec();
     let urls2: Vec<String> = net_urls.to_vec();
+    let perms1 = permissions.clone();
+    let perms2 = permissions.clone();
     // task_run 立即返回 id，不阻塞 UI；结果由宿主 poll_tasks 回投 on_task_done。
     // 两个闭包各自 move 一份白名单（'static 要求，无法共享借用）。
     host_fn!(gated engine, permissions, handles, plugin_id, "tasks",
     "task_run", [h, pid], move |kind: &str, payload: Dynamic| -> Result<u64, Box<rhai::EvalAltResult>> {
-        submit_task_checked(net_granted, &declared_urls, &h, &pid, kind, payload, "")
+        submit_task_checked(
+            net_granted,
+            &declared_urls,
+            &h,
+            &pid,
+            &perms1,
+            kind,
+            payload,
+            "",
+        )
     });
     // arity-3 重载（rhai 按参数个数分派，roadmap §2.1 P0-1）：tag 标记发起
     // 方，on_task_done 的 res.tag 分派回调——替代两个真实插件逼出的 stage
     // 字符串状态机。旧 arity-2 调用不变（tag 记空串）。
     host_fn!(gated engine, permissions, handles, plugin_id, "tasks",
     "task_run", [h, pid], move |kind: &str, payload: Dynamic, tag: &str| -> Result<u64, Box<rhai::EvalAltResult>> {
-        submit_task_checked(net_granted, &urls2, &h, &pid, kind, payload, tag)
+        submit_task_checked(net_granted, &urls2, &h, &pid, &perms2, kind, payload, tag)
     });
     // 本插件未回投任务数（roadmap §2.1 P1-2）：配合 tag 后
     // 「busy = 有 pending 任务」成为一行守卫，替换 stage 判断。
@@ -1085,6 +1107,8 @@ pub fn api_surface(policy: &SandboxPolicy) -> BTreeMap<String, Vec<String>> {
         // files 组也要撑开完整面：给占位 root + dummy 导出处理器
         // （路径只是注册条件，函数不会真正执行）。
         files_root: RwLock::new(Some(PathBuf::from("/tmp/pluginkit-api-surface-files"))),
+        image_roots: RwLock::new(Vec::new()),
+        image_cache: RwLock::new(HashMap::new()),
         file_export: RwLock::new(Some(Arc::new(
             |_pid: &str, _name: &str, _dest: &std::path::Path| Ok(()),
         ))),

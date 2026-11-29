@@ -213,7 +213,9 @@
 | 5 生命周期钩子 | 第一批已做 | 见下文「生命周期钩子：第一批」；`plugin_init` 拆分、热重载回填状态未做 |
 | 11 宿主契约 | 第一批已做 | 见下文「宿主契约：第一批」 |
 | 13 熔断 | 第一批已做 | 见下文「熔断：第一批」；按扩展点隔离未做 |
-| 7 调用预算 | 第一批已做 | 见下文「调用预算：第一批」 || 其余 | 未开始 | |
+| 7 调用预算 | 第一批已做 | 见下文「调用预算：第一批」 |
+| 3 数据通道 | 第一批已做 | 见下文「数据通道：第一批」；任务 payload 的内容校验未做 |
+| 其余 | 未开始 | |
 
 ### 命名空间：第一批
 
@@ -290,17 +292,48 @@
 
 `pluginkit-host.toml` 从只声明权限扩成宿主的完整契约，四类新内容：
 
-- `[[tasks]]`：宿主注册了执行器的 `task_run` 类型（`kind`、`description`）。
+- `[[tasks]]`：宿主注册了执行器的 `task_run` 类型（`kind`、`description`，可选 `permission`）。
 - `[[hook_events]]`：宿主触发的 hook 事件和投递范围（`scope` 缺省 `broadcast`，定向写 `addressed`）。
 - `[[handlers]]`：`host_call` 处理器（`name`、`permission`、`description`）。
-- `ui_nodes`：宿主渲染的 `x_*` 私有控件。
+- `[[ui_nodes]]`：宿主渲染的 `x_*` 私有控件（`type`，可选 `permission`、`description`）。
 
 改动的行为：
 
 - 新增 `PluginHost::install_host_descriptor`。权限和 hook 事件的投递范围登记后生效；任务类型和处理器名进运行期报错，脚本用到而宿主没接时，报错分清「宿主描述里声明了，但没注册执行器」和「不在宿主声明的类型里」。`HostDescriptor::install` 仍然可用，只是不保存描述文件。
 - `pluginkit-build check` 按描述文件校验脚本：`task_run` 的类型和 `host_call` 的处理器写错是失败项（运行期一定报错），hook 事件名和 `x_*` 节点写错是警告项。没有描述文件时跳过，并如实说明。
 
-格式上的一个坑：TOML 的顶层键必须写在所有 `[[表]]` 之前，`ui_nodes` 要放在文件开头，否则会被当成最后一个表的字段而报错。
+没做的部分：宿主 id 与版本（插件清单声明自己面向哪个宿主）；宿主用 `EngineHook` 注册的原生函数仍然进不了 `api_surface()`；宿主声明式注册宏。
+
+### 数据通道：第一批
+
+之前权限只管函数：`image.path` 可以指向磁盘上任意文件，`x_*` 节点任何插件都能发，任务类型也不看权限。这一批把三条数据通道接到权限上。
+
+图片：
+
+- 新增 `PluginHost::set_image_roots(roots)` 和 `PluginHost::resolve_image(plugin_id, path)`。插件能显示的本地图片只有两处：自己的文件沙箱（`set_files_root` 下的 `<插件 id>/`）和宿主放行的目录。相对路径按沙箱解析，绝对路径要落在上述目录内，符号链接按指向的真实位置判定。
+- GPUI 桥在面板、modal、页面和 `render_plain_tree` 渲染前改写树里的 `image.path`：放行的换成规范化后的绝对路径，其余清空（画「图片不可用」）并告警一次。宿主自己拿树去调 `render_node` 不经过这一步。
+- 放行结果在宿主里缓存。实测 200 张图逐帧解析要 8.5 毫秒（每张都要 realpath 候选路径、沙箱和放行目录），封面墙会掉帧；缓存后一轮 0.13 毫秒。改沙箱根或放行目录时缓存作废。
+
+`x_*` 节点：描述文件里从字符串数组改成表数组，可以声明所需权限：
+
+```toml
+[[ui_nodes]]
+type = "x_game_canvas"
+permission = "chrome"
+```
+
+GPUI 桥渲染时查插件当前生效的权限（清单申请的减去授权集没给的），没有就画占位并告警一次。没声明 `permission` 的控件行为不变。新增 `PluginHost::plugin_permissions` 供渲染方查生效权限。
+
+任务类型：`[[tasks]]` 可以写 `permission`，`task_run` 提交点校验，没有该权限同步报错。
+
+`pluginkit-build check` 跟着改：宿主给任务类型或 `x_*` 节点声明了权限、而清单没申请的，是失败项。
+
+宿主需要跟着改的调用点：
+
+- 插件显示的图片如果不在插件自己的文件沙箱里（如宿主代管的封面缓存），宿主要调 `set_image_roots` 放行该目录，否则这些图片变成「图片不可用」。
+- `pluginkit-host.toml` 里的 `ui_nodes = ["x_…"]` 改成 `[[ui_nodes]]` 表。
+
+没做的部分：任务 payload 的内容校验（runner 作者仍自己负责）。
 
 没做的部分：宿主 id 与版本（插件清单声明自己面向哪个宿主）；宿主用 `EngineHook` 注册的原生函数仍然进不了 `api_surface()`；宿主声明式注册宏。
 

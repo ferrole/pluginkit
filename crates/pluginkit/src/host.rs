@@ -161,6 +161,8 @@ impl PluginHost {
                 known_events: RwLock::new(crate::plugin::default_known_events()),
                 files_root: RwLock::new(None),
                 file_export: RwLock::new(None),
+                image_roots: RwLock::new(Vec::new()),
+                image_cache: RwLock::new(HashMap::new()),
                 engine_hooks: RwLock::new(Vec::new()),
                 host_permissions: RwLock::new(Default::default()),
                 extension_kinds: RwLock::new(HashMap::new()),
@@ -407,6 +409,79 @@ impl PluginHost {
     /// 注册文件函数）。插件文件固定在 `<root>/<plugin_id>/` 下。
     pub fn set_files_root(&self, root: Option<PathBuf>) {
         *lock_write(&self.handles.files_root) = root;
+        lock_write(&self.handles.image_cache).clear();
+    }
+
+    /// 宿主额外放行的图片目录：描述树的 `image` 节点除了插件自己的文件
+    /// 沙箱，只能引用这些目录（含子目录）里的文件。传空表 = 只能用插件
+    /// 自己的沙箱。封面缓存这类归宿主所有的目录由宿主在这里放行。
+    pub fn set_image_roots(&self, roots: Vec<PathBuf>) {
+        *lock_write(&self.handles.image_roots) = roots;
+        lock_write(&self.handles.image_cache).clear();
+    }
+
+    /// 插件能不能在界面里显示 `path` 指向的本地图片：能就返回规范化后的
+    /// 绝对路径，不能返回 None。
+    ///
+    /// 相对路径按插件自己的文件沙箱解析（须 `set_files_root`）；绝对路径
+    /// 必须落在插件自己的沙箱或 [`Self::set_image_roots`] 放行的目录内。
+    /// 符号链接按它指向的真实位置判定，所以链接到沙箱外也不行；文件不
+    /// 存在同样返回 None。
+    ///
+    /// 放行过的路径会缓存，同一个（插件, 路径）再问直接返回；改沙箱根或
+    /// 放行目录（上面两个方法）后缓存作废。
+    pub fn resolve_image(&self, plugin_id: &str, path: &str) -> Option<PathBuf> {
+        let cached = lock_read(&self.handles.image_cache)
+            .get(&(plugin_id.to_string(), path.to_string()))
+            .cloned();
+        if cached.is_some() {
+            return cached;
+        }
+        let resolved = self.resolve_image_uncached(plugin_id, path);
+        if let Some(resolved) = &resolved {
+            let mut cache = lock_write(&self.handles.image_cache);
+            // 上限防插件用不同写法引用同一个文件把表撑大
+            if cache.len() >= 4096 {
+                cache.clear();
+            }
+            cache.insert((plugin_id.to_string(), path.to_string()), resolved.clone());
+        }
+        resolved
+    }
+
+    fn resolve_image_uncached(&self, plugin_id: &str, path: &str) -> Option<PathBuf> {
+        let sandbox = lock_read(&self.handles.files_root)
+            .clone()
+            .map(|root| root.join(plugin_id));
+        let candidate = match &sandbox {
+            // 相对路径只是沙箱里的文件名：不允许目录分隔符和 ..
+            Some(dir) if !Path::new(path).is_absolute() => {
+                crate::files::FileStore::validate_name(path).ok()?;
+                dir.join(path)
+            }
+            _ if !Path::new(path).is_absolute() => return None,
+            _ => PathBuf::from(path),
+        };
+        let candidate = candidate.canonicalize().ok()?;
+        let inside = |dir: &Path| {
+            dir.canonicalize()
+                .is_ok_and(|real| candidate.starts_with(&real))
+        };
+        let in_sandbox = sandbox.as_deref().is_some_and(inside);
+        let in_roots = lock_read(&self.handles.image_roots)
+            .iter()
+            .any(|root| inside(root));
+        (in_sandbox || in_roots).then_some(candidate)
+    }
+
+    /// 插件当前生效的权限：清单申请的，减去授权集没给的。插件未加载返回
+    /// None。
+    pub fn plugin_permissions(&self, plugin_id: &str) -> Option<HashSet<String>> {
+        let slot = self.slot(plugin_id)?;
+        let denied = lock(&slot.exec).denied.clone();
+        let mut permissions = slot.manifest.permission_set();
+        permissions.retain(|p| !denied.contains(p));
+        Some(permissions)
     }
 
     /// 注册 file_copy 导出通道处理器（目标合法性完全由宿主负责，见

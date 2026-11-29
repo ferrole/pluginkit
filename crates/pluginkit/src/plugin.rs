@@ -165,6 +165,12 @@ pub(crate) struct HostHandles {
     /// file_copy 导出通道的宿主处理器。None = 导出函数不注册；
     /// 目标合法性完全由宿主负责（见 crate::files::FileExportFn）。
     pub file_export: RwLock<Option<crate::files::FileExportFn>>,
+    /// 宿主额外放行的图片目录（`PluginHost::set_image_roots`）：描述树的
+    /// `image` 节点除了插件自己的文件沙箱，只能引用这些目录里的文件。
+    pub image_roots: RwLock<Vec<PathBuf>>,
+    /// 已放行的图片（插件 id, 脚本给的路径）→ 规范化路径。解析要 realpath，
+    /// 封面墙一帧几百张，逐帧重解析太贵；宿主改沙箱或放行目录时清空。
+    pub image_cache: RwLock<HashMap<(String, String), PathBuf>>,
     /// 宿主引擎钩子（按注册顺序；见 [`crate::host_api::EngineHook`]）。
     pub engine_hooks: RwLock<Vec<crate::host_api::EngineHook>>,
     /// 宿主登记的权限（内置表之外的补充，见 [`crate::capabilities::HostPermissions`]）。

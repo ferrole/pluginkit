@@ -10,8 +10,6 @@
 //!   内置插件放在宿主的插件树里，不需要任何参数；也可以 `--host <文件>` 指定。
 //!
 //! ```toml
-//! ui_nodes = ["x_game_canvas"]   # 宿主渲染的私有控件（顶层键要写在表前面）
-//!
 //! [[permissions]]
 //! name = "platform"
 //! description = "平台/运行态只读查询（host_call 处理器按它 gating）"
@@ -27,6 +25,10 @@
 //! [[handlers]]                   # host_call 处理器
 //! name = "library_selected"
 //! permission = "library"
+//!
+//! [[ui_nodes]]                   # 宿主渲染的私有控件；permission 可选
+//! type = "x_game_canvas"
+//! permission = "chrome"
 //! ```
 
 use std::collections::HashSet;
@@ -41,11 +43,27 @@ use crate::plugin::HookScope;
 /// 宿主描述文件的固定文件名（工具向上查找用）。
 pub const HOST_DESCRIPTOR_FILE: &str = "pluginkit-host.toml";
 
-/// 宿主注册了执行器的后台任务类型（脚本 `task_run(kind, …)`）。
+/// 宿主注册了执行器的后台任务类型（脚本 `task_run(kind, …)`）。声明了
+/// `permission` 的类型，插件持有该权限才能提交。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskKind {
     pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub permission: Option<String>,
+}
+
+/// 宿主渲染的私有控件（描述树里 `x_` 前缀的节点类型）。声明了
+/// `permission` 的控件，插件持有该权限才能用，否则画占位。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiNodeDecl {
+    #[serde(rename = "type")]
+    pub ty: String,
+    #[serde(default)]
+    pub permission: String,
     #[serde(default)]
     pub description: String,
 }
@@ -84,7 +102,7 @@ pub struct HostDescriptor {
     pub handlers: Vec<HostHandler>,
     /// 宿主渲染的私有控件：描述树里 `x_` 前缀的节点类型。
     #[serde(default)]
-    pub ui_nodes: Vec<String>,
+    pub ui_nodes: Vec<UiNodeDecl>,
 }
 
 impl HostDescriptor {
@@ -130,8 +148,20 @@ impl HostDescriptor {
                 return Err(format!("处理器 {:?} 声明了两次", handler.name));
             }
         }
-        if let Some(node) = descriptor.ui_nodes.iter().find(|n| !n.starts_with("x_")) {
-            return Err(format!("ui_nodes 里的 {node:?} 不是 x_ 前缀的私有控件"));
+        let mut node_seen = HashSet::new();
+        for node in &descriptor.ui_nodes {
+            if node.ty.trim().is_empty() {
+                return Err("[[ui_nodes]] 里的 type 不能为空".into());
+            }
+            if !node.ty.starts_with("x_") {
+                return Err(format!(
+                    "[[ui_nodes]] 里的 {:?} 不是 x_ 前缀的私有控件",
+                    node.ty
+                ));
+            }
+            if !node_seen.insert(node.ty.as_str()) {
+                return Err(format!("私有控件 {:?} 声明了两次", node.ty));
+            }
         }
         Ok(descriptor)
     }
@@ -140,8 +170,8 @@ impl HostDescriptor {
     /// - 权限：登记为已知，缺权限的报错指向它；
     /// - hook 事件：登记投递范围；
     /// - 任务类型、处理器名：只记名字，脚本用到而宿主没接时报错能说清
-    ///   是「没声明」还是「声明了没接」；
-    /// - `x_*` 节点：核心不渲染，只留给 `pluginkit-build check`。
+    ///   是「没声明」还是「声明了没接」；声明了权限的任务类型，提交点校验；
+    /// - `x_*` 节点的权限：留给渲染方校验（pluginkit-gpui 在渲染时查）。
     pub fn install(&self, host: &PluginHost) {
         for permission in &self.permissions {
             let functions: Vec<&str> = permission.functions.iter().map(String::as_str).collect();
@@ -150,8 +180,13 @@ impl HostDescriptor {
         for event in &self.hook_events {
             host.declare_hook_event(&event.name, event.scope);
         }
-        *crate::plugin::lock_write(&host.handles.tasks.declared_kinds) =
-            self.tasks.iter().map(|t| t.kind.clone()).collect();
+        host.handles.tasks.declare_kinds(
+            self.tasks.iter().map(|t| t.kind.clone()).collect(),
+            self.tasks
+                .iter()
+                .filter_map(|t| t.permission.clone().map(|p| (t.kind.clone(), p)))
+                .collect(),
+        );
         crate::plugin::lock_write(&host.handles.handlers)
             .declare(self.handlers.iter().map(|h| h.name.clone()));
     }
@@ -204,14 +239,17 @@ functions = ["host_add"]
     }
 
     const FULL: &str = r#"
-ui_nodes = ["x_game_canvas"]
-
 [[permissions]]
 name = "platform"
 
 [[tasks]]
 kind = "http"
 description = "HTTP 请求"
+
+[[tasks]]
+kind = "launch"
+description = "启动游戏"
+permission = "library"
 
 [[hook_events]]
 name = "game_started"
@@ -223,12 +261,26 @@ scope = "addressed"
 [[handlers]]
 name = "library_selected"
 permission = "library"
+
+[[ui_nodes]]
+type = "x_game_canvas"
+permission = "chrome"
 "#;
 
     #[test]
     fn parse_reads_the_full_contract() {
         let d = HostDescriptor::parse(FULL).unwrap();
-        assert_eq!(d.tasks, [TaskKind { kind: "http".into(), description: "HTTP 请求".into() }]);
+        assert_eq!(
+        d.tasks,
+        [
+            TaskKind { kind: "http".into(), description: "HTTP 请求".into(), permission: None },
+            TaskKind {
+                kind: "launch".into(),
+                description: "启动游戏".into(),
+                permission: Some("library".into()),
+            },
+        ]
+    );
         assert_eq!(
             d.hook_events,
             [
@@ -245,7 +297,14 @@ permission = "library"
                 description: String::new(),
             }]
         );
-        assert_eq!(d.ui_nodes, ["x_game_canvas"]);
+        assert_eq!(
+            d.ui_nodes,
+            [UiNodeDecl {
+                ty: "x_game_canvas".into(),
+                permission: "chrome".into(),
+                description: String::new(),
+            }]
+        );
     }
 
     #[test]
@@ -256,7 +315,9 @@ permission = "library"
         assert!(err("[[tasks]]\nkinds = \"a\"\n").contains("不是合法的宿主描述文件"));
         assert!(err("[[hook_events]]\nname = \"x\"\nscope = \"any\"\n").contains("不是合法的宿主描述文件"));
         assert!(err("[[handlers]]\nname = \"x\"\npermission = \"\"\n").contains("没写 permission"));
-        assert!(err("ui_nodes = [\"button\"]\n").contains("不是 x_ 前缀"));
+        assert!(err("[[ui_nodes]]\ntype = \"button\"\n").contains("不是 x_ 前缀"));
+        assert!(err("[[ui_nodes]]\ntype = \"\"\n").contains("不能为空"));
+        assert!(err("[[ui_nodes]]\ntype = \"x_a\"\n[[ui_nodes]]\ntype = \"x_a\"\n").contains("声明了两次"));
         assert!(HostDescriptor::parse(FULL).is_ok(), "示例布局本身要合法");
         assert_eq!(HostDescriptor::parse("").unwrap(), HostDescriptor::default());
     }
@@ -293,6 +354,7 @@ permission = "library"
             "id = \"p\"\nname = \"p\"\npermissions = [\"tasks\", \"library\"]\n",
             r#"
 fn declared_task() { task_run("http", #{}); }
+fn launch() { task_run("launch", #{}); }
 fn unknown_task() { task_run("zzz", #{}); }
 fn declared_handler() { host_call("library_selected", #{}); }
 "#,
@@ -300,6 +362,11 @@ fn declared_handler() { host_call("library_selected", #{}); }
         .unwrap();
         let err = |f: &str| host.call_plugin_fn("p", f, &[]).unwrap_err().to_string();
         assert!(err("declared_task").contains("在宿主描述里声明了，但宿主没有注册执行器"));
+        // 声明了权限的任务类型：有权限才过提交点，报的是后面的「没接执行器」
+        assert!(err("launch").contains("没有注册执行器"));
+        host.set_plugin_grants("p", Some(["tasks".to_string()].into())).unwrap();
+        let denied = host.call_plugin_fn("p", "launch", &[]).unwrap_err().to_string();
+        assert!(denied.contains(r#"需要 manifest permissions 申请 "library" 权限"#), "{denied}");
         assert!(err("unknown_task").contains("宿主声明的类型: http"));
         assert!(err("declared_handler").contains("宿主声明的处理器: library_selected"));
     }

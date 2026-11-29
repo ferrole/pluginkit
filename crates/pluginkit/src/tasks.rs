@@ -258,6 +258,9 @@ pub(crate) struct TaskCenter {
     /// 宿主描述文件声明的任务类型（`HostDescriptor::install`）：报错时
     /// 区分「宿主没声明」和「声明了没接」。
     pub declared_kinds: RwLock<Vec<String>>,
+    /// 宿主描述文件给任务类型声明的权限（`HostDescriptor::install`）：这类
+    /// 任务提交点要求插件持有它。
+    kind_permissions: RwLock<HashMap<String, String>>,
     /// 后台执行器（[`TaskExecutor`]）：任务闭包交给它跑。
     executor: RwLock<Arc<dyn TaskExecutor>>,
     /// 单插件未回投任务数上限（`SandboxPolicy::max_pending_tasks_per_plugin`）。
@@ -275,9 +278,25 @@ impl TaskCenter {
             runners: RwLock::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             declared_kinds: RwLock::new(Vec::new()),
+            kind_permissions: RwLock::new(HashMap::new()),
             executor: RwLock::new(Arc::new(ThreadExecutor)),
             max_pending_per_plugin,
         }
+    }
+
+    /// 记下宿主描述文件声明的任务类型及其所需权限（`HostDescriptor::install`）。
+    pub fn declare_kinds(
+        &self,
+        kinds: Vec<String>,
+        permissions: HashMap<String, String>,
+    ) {
+        *lock_write(&self.declared_kinds) = kinds;
+        *lock_write(&self.kind_permissions) = permissions;
+    }
+
+    /// 这类任务要求的权限；宿主没声明返回 None。
+    pub fn required_permission(&self, kind: &str) -> Option<String> {
+        lock_read(&self.kind_permissions).get(kind).cloned()
     }
 
     /// 换后台执行器（`PluginHost::set_task_executor`）。

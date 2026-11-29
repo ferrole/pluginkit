@@ -752,6 +752,80 @@ fn parse_node(v: &Value, path: &str) -> Result<UiNode, TreeError> {
     }
 }
 
+/// 容器节点的子节点。穷举匹配：以后新增带 children 的节点类型时这里
+/// 编译不过，不会漏掉。
+fn children_of(node: &UiNode) -> &[UiNode] {
+    match node {
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::List { children }
+        | UiNode::Card { children, .. }
+        | UiNode::Scroll { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Item { children, .. }
+        | UiNode::ChipRow { children, .. } => children,
+        UiNode::Text { .. }
+        | UiNode::Button { .. }
+        | UiNode::Toggle { .. }
+        | UiNode::Select { .. }
+        | UiNode::Input { .. }
+        | UiNode::Slider { .. }
+        | UiNode::Chip { .. }
+        | UiNode::Image { .. }
+        | UiNode::Progress { .. }
+        | UiNode::Icon { .. }
+        | UiNode::Tabs { .. }
+        | UiNode::TextArea { .. }
+        | UiNode::Custom { .. }
+        | UiNode::Spacer { .. }
+        | UiNode::Divider => &[],
+    }
+}
+
+/// 树里有没有 `image` 节点。
+pub(crate) fn has_images(tree: &UiNode) -> bool {
+    fn walk(node: &UiNode) -> bool {
+        match node {
+            UiNode::Image { .. } => true,
+            UiNode::Tabs { tabs, .. } => tabs.iter().any(|(_, children)| children.iter().any(walk)),
+            other => children_of(other).iter().any(walk),
+        }
+    }
+    walk(tree)
+}
+
+/// 就地把树里每个 `image` 节点的路径换成 `map` 的返回值。
+pub(crate) fn map_images(tree: &mut UiNode, map: &mut dyn FnMut(&str) -> String) {
+    fn walk(node: &mut UiNode, map: &mut dyn FnMut(&str) -> String) {
+        match node {
+            UiNode::Image { path, .. } => *path = map(path),
+            UiNode::Tabs { tabs, .. } => tabs
+                .iter_mut()
+                .for_each(|(_, children)| children.iter_mut().for_each(|c| walk(c, map))),
+            other => {
+                for child in children_of_mut(other) {
+                    walk(child, map);
+                }
+            }
+        }
+    }
+    walk(tree, map);
+}
+
+fn children_of_mut(node: &mut UiNode) -> &mut [UiNode] {
+    match node {
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::List { children }
+        | UiNode::Card { children, .. }
+        | UiNode::Scroll { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Item { children, .. }
+        | UiNode::ChipRow { children, .. } => children,
+        _ => &mut [],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

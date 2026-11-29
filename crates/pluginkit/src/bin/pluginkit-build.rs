@@ -857,8 +857,13 @@ fn called_string_args(text: &str, name: &str) -> Vec<String> {
 /// 按宿主描述文件校验脚本用到的宿主契约：`task_run` 的类型、`host_call`
 /// 的处理器、hook 事件、`x_*` 节点。返回（是否必然出错, 说明）：任务类型
 /// 和处理器写错运行期一定报错；hook 事件和 `x_*` 节点写错只是收不到事件
-/// 或画出错误占位。
-fn scan_contract_issues(text: &str, descriptor: &HostDescriptor) -> Vec<(bool, String)> {
+/// 或画出错误占位。宿主给任务类型或 `x_*` 节点声明了权限、而清单没申请
+/// 该权限时同样必然出错（提交被拒、节点画占位）。
+fn scan_contract_issues(
+    text: &str,
+    descriptor: &HostDescriptor,
+    requested: &HashSet<String>,
+) -> Vec<(bool, String)> {
     let mut issues: Vec<(bool, String)> = Vec::new();
     let tasks: Vec<&str> = descriptor.tasks.iter().map(|t| t.kind.as_str()).collect();
     let handlers: Vec<&str> = descriptor.handlers.iter().map(|h| h.name.as_str()).collect();
@@ -871,6 +876,17 @@ fn scan_contract_issues(text: &str, descriptor: &HostDescriptor) -> Vec<(bool, S
             issues.push((
                 true,
                 format!("task_run 的类型 {kind:?} 不在宿主声明的任务类型里（声明: {tasks:?}）"),
+            ));
+        } else if let Some(permission) = descriptor
+            .tasks
+            .iter()
+            .find(|t| t.kind == kind)
+            .and_then(|t| t.permission.as_deref())
+            && !requested.contains(permission)
+        {
+            issues.push((
+                true,
+                format!("task_run 的类型 {kind:?} 需要 {permission:?} 权限，清单没申请"),
             ));
         }
     }
@@ -890,16 +906,25 @@ fn scan_contract_issues(text: &str, descriptor: &HostDescriptor) -> Vec<(bool, S
             ));
         }
     }
-    let nodes: Vec<&str> = descriptor.ui_nodes.iter().map(String::as_str).collect();
     for node in extract_string_literals(text)
         .into_iter()
         .filter(|s| s.starts_with("x_"))
     {
-        if !nodes.contains(&node.as_str()) {
-            issues.push((
+        match descriptor.ui_nodes.iter().find(|n| n.ty == node) {
+            None => issues.push((
                 false,
                 format!("描述树里的 {node:?} 节点宿主没有声明（会画错误占位）"),
-            ));
+            )),
+            Some(decl) if !decl.permission.is_empty() && !requested.contains(&decl.permission) => {
+                issues.push((
+                    true,
+                    format!(
+                        "描述树里的 {node:?} 节点需要 {:?} 权限，清单没申请（会画占位）",
+                        decl.permission
+                    ),
+                ));
+            }
+            Some(_) => {}
         }
     }
     issues.sort();
@@ -1171,7 +1196,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
             //    x_* 节点。没有宿主描述文件时无从校验，如实说明--
             match &descriptor {
                 Some((_, d)) => {
-                    let contract = scan_contract_issues(&strip_src(src, true), d);
+                    let contract = scan_contract_issues(&strip_src(src, true), d, &requested);
                     let mut hard = 0;
                     for (is_error, issue) in &contract {
                         if *is_error {
@@ -1223,10 +1248,12 @@ mod tests {
     }
 
     const DESCRIPTOR: &str = r#"
-ui_nodes = ["x_game_canvas"]
-
 [[tasks]]
 kind = "http"
+
+[[tasks]]
+kind = "launch"
+permission = "library"
 
 [[hook_events]]
 name = "game_started"
@@ -1234,7 +1261,15 @@ name = "game_started"
 [[handlers]]
 name = "library_selected"
 permission = "library"
+
+[[ui_nodes]]
+type = "x_game_canvas"
+permission = "chrome"
 "#;
+
+    fn requested(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
 
     #[test]
     fn called_string_args_takes_first_literal_of_each_call() {
@@ -1264,7 +1299,12 @@ permission = "library"
             fn init() { register_hook("game_started", "on"); register_hook("ui_event", "ui"); }
             fn tree() { #{ type: "x_game_canvas", id: "c" }; }
         "#;
-        assert!(scan_contract_issues(&strip_src(ok, true), &d).is_empty());
+        assert!(scan_contract_issues(&strip_src(ok, true), &d, &requested(&["chrome"])).is_empty());
+        // 宿主给 x_* 节点声明了权限、清单没申请：必然画出占位
+        let ungranted = scan_contract_issues(&strip_src(ok, true), &d, &requested(&[]));
+        assert!(ungranted
+            .iter()
+            .any(|(e, m)| *e && m.contains(r#""x_game_canvas" 节点需要 "chrome" 权限"#)));
 
         let bad = r#"
             fn a() { task_run("cdn", #{}); task_run("cdn", #{}); }
@@ -1272,7 +1312,7 @@ permission = "library"
             fn init() { register_hook("game_startedd", "on"); }
             fn tree() { #{ type: "x_ghost", id: "g" }; }
         "#;
-        let issues = scan_contract_issues(&strip_src(bad, true), &d);
+        let issues = scan_contract_issues(&strip_src(bad, true), &d, &requested(&[]));
         let hard: Vec<&str> = issues
             .iter()
             .filter(|(e, _)| *e)
@@ -1290,6 +1330,17 @@ permission = "library"
         assert_eq!(soft.len(), 2, "{soft:?}");
         assert!(soft.iter().any(|m| m.contains("game_startedd")));
         assert!(soft.iter().any(|m| m.contains("x_ghost")));
+    }
+
+    #[test]
+    fn task_kind_permission_is_a_certain_error() {
+        let d = HostDescriptor::parse(DESCRIPTOR).unwrap();
+        let text = strip_src(r#"fn a() { task_run("launch", #{}); }"#, true);
+        let denied = scan_contract_issues(&text, &d, &requested(&["tasks"]));
+        assert!(denied
+            .iter()
+            .any(|(e, m)| *e && m.contains(r#""launch" 需要 "library" 权限"#)));
+        assert!(scan_contract_issues(&text, &d, &requested(&["library"])).is_empty());
     }
 
     #[test]

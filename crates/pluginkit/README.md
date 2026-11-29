@@ -138,6 +138,7 @@ fn on_task_done(result) {
 | `set_breaker_policy` | 换熔断策略：哪些错误计入、熔断后是否自动恢复 |
 | `set_plugin_grants`、`plugin_grants`、`denied_permissions` | 授权集：引擎按「申请 ∩ 授权」构建，对已加载的插件立即生效 |
 | `set_ui_delegate`、`set_files_root` | 界面回调；插件文件沙箱的根目录，不设则文件函数不注册 |
+| `set_image_roots`、`resolve_image`、`plugin_permissions` | 插件能显示的本地图片范围；判断某张图能不能给某插件显示；读插件当前生效的权限 |
 
 宿主能力一律在加载插件之前登记。下面的策略在默认值上收紧了限额，并把出站网络限制在本机：
 
@@ -178,16 +179,18 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 
 - `set_host_handler(名字, 权限, 处理器)` 登记同步查询，脚本侧写 `host_call(名字, payload)`，进出都是 JSON，不需要额外依赖。
 - `add_engine_hook` 注册原生函数。钩子签名是 `Fn(&mut rhai::Engine, &EngineCtx)`，`ctx.permissions` 是该插件申请的权限集，照它门控。这条路要求宿主直接依赖 `rhai`，pluginkit 不导出它。
-- 宿主的契约写在 `pluginkit-host.toml` 里，用 `install_host_descriptor` 登记进宿主。权限和 hook 事件的投递范围登记后生效；任务类型、`host_call` 处理器和 `x_*` 节点记下名字，脚本用到而宿主没接时，报错能分清是没声明还是声明了没接。`pluginkit-build check` 从插件目录向上找到这个文件，校验脚本里的 `task_run` 类型、`host_call` 处理器、hook 事件名和 `x_*` 节点。文件的顶层键要写在所有 `[[表]]` 之前：
+- 宿主的契约写在 `pluginkit-host.toml` 里，用 `install_host_descriptor` 登记进宿主。权限和 hook 事件的投递范围登记后生效；任务类型、`host_call` 处理器和 `x_*` 节点记下名字，脚本用到而宿主没接时，报错能分清是没声明还是声明了没接。`pluginkit-build check` 从插件目录向上找到这个文件，校验脚本里的 `task_run` 类型、`host_call` 处理器、hook 事件名和 `x_*` 节点：
 
   ```toml
-  ui_nodes = ["x_game_canvas"]   # 宿主渲染的私有控件
-
   [[permissions]]
   name = "platform"
 
   [[tasks]]                      # 宿主注册了执行器的 task_run 类型
   kind = "http"
+
+  [[tasks]]                      # 声明了 permission 的类型，插件要有该权限才能提交
+  kind = "launch"
+  permission = "library"
 
   [[hook_events]]                # scope 缺省 broadcast，定向事件写 addressed
   name = "ping_back"
@@ -196,6 +199,10 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
   [[handlers]]                   # host_call 处理器
   name = "library_selected"
   permission = "library"
+
+  [[ui_nodes]]                   # 宿主渲染的私有控件；permission 可选
+  type = "x_game_canvas"
+  permission = "chrome"
   ```
 - 存储默认在内存里。要持久化就用 `PluginHost::with_redb_storage`（写入即提交）或 `with_json_storage`（按插件分文件）；`with_storage` 接任何 `StorageStore` 实现。
 
@@ -218,6 +225,8 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 - **熔断**：滑动窗口内运行错误达到阈值就自动禁用插件，默认 60 秒内 5 次。哪些错误计入、熔断后要不要自动恢复由 `BreakerPolicy` 决定（`set_breaker_policy`）。内置的 `ExponentialRecovery` 在冷却后自动恢复，冷却随连续熔断次数翻倍，插件健康运行满一个窗口后清零；冷却是否到期在每次调用插件和 `poll_tasks` 时检查。手动禁用的插件不参与自动恢复。
 - **网络**：脚本要先有 `net` 权限；清单的 `net_urls` 非空时只能访问匹配的地址；最后还要过宿主的 `net_http` 出站策略。
 - **文件**：`files` 函数只在宿主调用 `set_files_root` 之后才注册。
+- **图片**：描述树的 `image` 节点只能引用插件自己的文件沙箱和宿主用 `set_image_roots` 放行的目录，`resolve_image` 做这个判断：相对路径按沙箱解析，绝对路径要落在上述目录内，符号链接按指向的真实位置判定。
+- **数据通道**：宿主可以在契约里给 `x_*` 控件（`[[ui_nodes]]` 的 `permission`）和任务类型（`[[tasks]]` 的 `permission`）声明所需权限。任务类型在 `task_run` 提交点校验，没有权限同步报错；`x_*` 控件由渲染方校验，pluginkit-gpui 没权限时画占位。
 - **钩子事件**：`ui_event`、`modal_closed`、`toast_action`、`config_changed` 是定向事件，只投给归属插件（`call_hook_to`），`call_hook` 对它们拒绝投递。宿主自己登记的事件默认是广播，用 `declare_hook_event` 可以改成定向。
 - **标识符撞名**：命令名和面板、modal、页面等的 id 全局唯一。被**其他插件**占用时登记照样成功，id 自动改成 `<id>@<插件 id>`，`register_*` 返回最终 id 并打告警日志；同一插件重复登记同一个 id 才报错。脚本引用自己的登记（如 `ui_open_modal`）要用返回值，不要写死名字。
 - **签名**：`plugin.sig` 是 ed25519 签名，覆盖 `plugin.toml`、入口脚本和函数表。宿主把公钥写进 `SandboxPolicy.trusted_signing_keys` 并开启 `require_signed` 之后，`load_dir` 和 `install_zip` 都拒绝被改动过的插件；`install_zip_signed` 无条件验签。

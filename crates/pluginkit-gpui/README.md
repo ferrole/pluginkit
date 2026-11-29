@@ -32,6 +32,8 @@ The full documentation below is in Chinese.
 - 未知的 `type` 算插件错误：面板原位显示错误信息，也写进插件日志，`error_for` 可以取到。
 - 控件事件回投给所在面板、modal 或页面**归属的插件**用 `register_hook("ui_event", …)` 登记的函数，别的插件收不到。参数是 `#{ panel, control, kind: #{ kind, value }, data }`：`panel` 是所在面板、modal 或页面的 id，`control` 是控件 id，`kind.kind` 是 `"Click"`、`"Toggle"`、`"Change"` 或 `"Slide"`，后三种在 `kind.value` 里带新值；控件声明了 `data` 属性时原样带回。
 - 宿主用 `dispatch_standard` 回投事件时，带 `opens_modal` 的按钮被桥直接拦截去开 modal，不进 `ui_event`；id 为 `__close` 的控件关闭所在的 modal。
+- `image` 的 `path` 只能是插件自己文件沙箱里的文件（相对名或沙箱内的绝对路径），或宿主用 `PluginHost::set_image_roots` 放行的目录里的文件。其余路径画「图片不可用」，插件日志里告警一次。
+- 宿主在 `pluginkit-host.toml` 的 `[[ui_nodes]]` 里给 `x_*` 控件声明了 `permission` 时，没有该权限的插件发这个节点会画占位（文案写明缺哪个权限），不进宿主的渲染闭包。
 
 ## 脚本侧
 

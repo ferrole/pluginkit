@@ -705,6 +705,8 @@ pub fn render_node<V: UiEventTarget>(
             fill,
             object_fit,
         } => {
+            // 路径是否允许该插件显示由 UiBridge 在渲染前校验（空的 path
+            // 就是被拒的）；绕过桥直接调本函数等于跳过校验。
             let p = PathBuf::from(path);
             if !p.is_file() {
                 return div()

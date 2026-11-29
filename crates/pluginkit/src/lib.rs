@@ -72,7 +72,7 @@ pub use handlers::HostHandlerFn;
 pub use host::{HookOutcome, HostEvent, PluginHost};
 pub use host_api::{EngineCtx, EngineHook, api_surface};
 pub use host_descriptor::{
-    HOST_DESCRIPTOR_FILE, HostDescriptor, HostHandler, HookEvent, TaskKind,
+    HOST_DESCRIPTOR_FILE, HostDescriptor, HostHandler, HookEvent, TaskKind, UiNodeDecl,
 };
 pub use plugin::builtin_hook_events;
 pub use manifest::{

@@ -2,7 +2,7 @@
 //! + 面板渲染入口。宿主视图持有它并实现 [`UiEventTarget`] 完成事件回环。
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 
@@ -19,7 +19,7 @@ use pluginkit::{PanelEntry, PluginError, PluginHost};
 use crate::render::{NodeCtx, NodeRenderer, Sink, UiEventTarget, render_node};
 use crate::theme::Theme;
 use crate::tree::UiEvent;
-use crate::tree::{UiEventKind, UiNode, parse_tree};
+use crate::tree::{UiEventKind, UiNode, has_images, map_images, parse_tree};
 
 /// 单面板渲染错误（进宿主 UI 的错误占位）。
 #[derive(Debug, Clone)]
@@ -111,6 +111,9 @@ pub struct UiBridge {
     /// 已渲染界面（面板/modal/页面）的归属：界面 id → 插件 id。`ui_event`
     /// 按它定向投递给归属插件的钩子，别的插件收不到。
     surface_owners: HashMap<String, String>,
+    /// 已经告警过的渲染期拒绝（图片路径、私有控件权限），每条只报一次：
+    /// 渲染每帧都跑，不去重会把插件日志刷满。
+    noticed: HashSet<String>,
     /// (plugin_id, control_id) → Input 实体。惰性创建；初始值以脚本树首次为准。
     inputs: HashMap<(String, String), Entity<InputState>>,
     /// (plugin_id, control_id) → 上一帧树里的 input value。用于区分「脚本改了
@@ -182,6 +185,7 @@ impl UiBridge {
             modal_closer: None,
             render_timeout: None,
             surface_owners: HashMap::new(),
+            noticed: HashSet::new(),
             inputs: HashMap::new(),
             input_tree_values: HashMap::new(),
             sliders: HashMap::new(),
@@ -574,6 +578,8 @@ impl UiBridge {
             );
             e.to_string()
         })?;
+        let mut tree = tree;
+        self.vet_images(plugin_id, &mut tree);
         let sink = Sink::<V>::new(id.to_string(), &cx.entity());
         let theme = self.theme();
         let content = self.render_controlled(
@@ -647,6 +653,13 @@ impl UiBridge {
         cx: &mut Context<V>,
     ) -> gpui_kit::AnyElement {
         self.track_surface(panel_id, plugin_id);
+        // 树是借来的：有图片才复制一份来改写，没有就原样渲染
+        let vetted = has_images(tree).then(|| {
+            let mut copy = tree.clone();
+            self.vet_images(plugin_id, &mut copy);
+            copy
+        });
+        let tree = vetted.as_ref().unwrap_or(tree);
         let sink = Sink::<V>::new(panel_id.to_string(), &cx.entity());
         // 主题快照取一次，整棵树共用（渲染期间不再碰锁，同 render_panel）
         let theme = self.theme();
@@ -736,6 +749,8 @@ impl UiBridge {
             );
             e.to_string()
         })?;
+        let mut tree = tree;
+        self.vet_images(&panel.plugin_id, &mut tree);
 
         let sink = Sink::<V>::new(panel.id.clone(), &cx.entity());
         // 主题快照取一次，整棵面板树共用（渲染期间不再碰锁）
@@ -786,6 +801,62 @@ impl UiBridge {
             );
         self.errors.remove(&panel.id);
         Ok(area.into_any_element())
+    }
+
+    /// 渲染前校验树里的图片路径：只放行插件自己的文件沙箱和宿主放行的
+    /// 目录（`PluginHost::resolve_image`），换成规范化后的绝对路径；其余
+    /// 清空路径（画「图片不可用」）。只经桥的入口生效：宿主自己拿树去调
+    /// `render_node` 不经过这里。
+    fn vet_images(&mut self, plugin_id: &str, tree: &mut UiNode) {
+        map_images(tree, &mut |path| {
+            // 空路径是上一帧已经拒掉的，不再解析也不再告警
+            if path.is_empty() {
+                return String::new();
+            }
+            match self.host.resolve_image(plugin_id, path) {
+                Some(resolved) => resolved.to_string_lossy().into_owned(),
+                None => {
+                    self.notice(
+                        plugin_id,
+                        &format!("图片 {path:?} 读不到，或不在该插件可显示的目录内"),
+                    );
+                    String::new()
+                }
+            }
+        });
+    }
+
+    /// 宿主描述文件给 `x_*` 控件声明了权限、而插件没有该权限（清单没申请
+    /// 或授权集没给）时，返回占位说明；没声明权限或插件有权限返回 None。
+    fn custom_node_denied(&mut self, plugin_id: &str, ty: &str) -> Option<String> {
+        let permission = self
+            .host
+            .host_descriptor()?
+            .ui_nodes
+            .iter()
+            .find(|node| node.ty == ty)
+            .map(|node| node.permission.clone())
+            .filter(|permission| !permission.is_empty())?;
+        if self
+            .host
+            .plugin_permissions(plugin_id)
+            .is_some_and(|permissions| permissions.contains(&permission))
+        {
+            return None;
+        }
+        self.notice(
+            plugin_id,
+            &format!("描述树里的 {ty:?} 节点要求 {permission:?} 权限，本插件没有"),
+        );
+        Some(format!("需要 {permission:?} 权限"))
+    }
+
+    /// 写一条插件告警，同一个插件同一条内容只写一次。
+    fn notice(&mut self, plugin_id: &str, message: &str) {
+        if self.noticed.insert(format!("{plugin_id}\0{message}")) {
+            self.host
+                .log_plugin(plugin_id, pluginkit::LogLevel::Warn, message);
+        }
     }
 
     /// 处理 input/slider 两类带宿主侧实体的控件，其余转纯渲染器。
@@ -1245,6 +1316,11 @@ impl UiBridge {
                 })
             }
             UiNode::Custom { ty, attrs, id } => {
+                // 宿主在描述文件里给这个控件声明了权限，而插件没有：画
+                // 占位，不进渲染器
+                if let Some(reason) = self.custom_node_denied(plugin_id, ty) {
+                    return crate::render::custom_placeholder(ty, &reason, theme);
+                }
                 // 宿主私有控件（roadmap §4.1）：查注册表分流。先克隆 Arc
                 // 再动 window/cx，避免持有 &self 的同时拆借参数。
                 match self.node_renderers.get(ty).cloned() {
@@ -1318,6 +1394,7 @@ impl UiBridge {
     pub fn forget_plugin(&mut self, plugin_id: &str) {
         self.surface_owners
             .retain(|_, owner| owner != plugin_id);
+        self.noticed.retain(|key| !key.starts_with(plugin_id));
         let keys: Vec<(String, String)> = self
             .inputs
             .keys()
@@ -1389,6 +1466,131 @@ mod tests {
             UiBridge::library_view_page_delta(&ev(Some(serde_json::json!({ "__page": 1.5 })))),
             None
         );
+    }
+
+    fn image_tree(paths: &[&str]) -> UiNode {
+        parse_tree(&serde_json::json!({
+            "type": "tabs", "id": "t",
+            "tabs": [{ "label": "a", "children": paths
+                .iter()
+                .map(|path| serde_json::json!({ "type": "image", "path": path }))
+                .collect::<Vec<_>>() }]
+        }))
+        .unwrap()
+    }
+
+    fn image_paths(tree: &UiNode) -> Vec<String> {
+        let mut paths = Vec::new();
+        crate::tree::map_images(&mut tree.clone(), &mut |path| {
+            paths.push(path.to_string());
+            String::new()
+        });
+        paths
+    }
+
+    /// 渲染前的图片校验：沙箱内的改成规范化绝对路径，沙箱外且没放行的
+    /// 清空路径；同一条拒绝只告警一次。
+    #[test]
+    fn images_outside_the_sandbox_and_roots_are_cleared() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pluginkit-gpui-images-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let own = tmp.join("files/p/cover.png");
+        let cover = tmp.join("covers/cover.png");
+        let secret = tmp.join("secret.png");
+        for path in [&own, &cover, &secret] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"png").unwrap();
+        }
+        let host = PluginHost::new(Default::default(), Default::default());
+        host.load_source(
+            "id = \"p\"\nname = \"p\"\npermissions = []\n",
+            "fn plugin_init() {}",
+        )
+        .unwrap();
+        host.set_files_root(Some(tmp.join("files")));
+        host.set_image_roots(vec![tmp.join("covers")]);
+        let mut bridge = UiBridge::new(host, Theme::default());
+
+        let mut tree = image_tree(&[
+            "cover.png",
+            "../q/cover.png",
+            &cover.to_string_lossy(),
+            &secret.to_string_lossy(),
+        ]);
+        for _ in 0..3 {
+            bridge.vet_images("p", &mut tree);
+        }
+        let paths = image_paths(&tree);
+        assert_eq!(paths[0], own.canonicalize().unwrap().to_string_lossy());
+        assert_eq!(paths[1], "");
+        assert_eq!(paths[2], cover.canonicalize().unwrap().to_string_lossy());
+        assert_eq!(paths[3], "");
+        let warnings = bridge
+            .host
+            .drain_logs()
+            .into_iter()
+            .filter(|entry| {
+                entry.level == pluginkit::LogLevel::Warn && entry.message.starts_with("图片")
+            })
+            .count();
+        assert_eq!(warnings, 2, "两条被拒的路径各告警一次，不随帧数增长");
+        assert!(!has_images(&image_tree(&[])), "没有图片的树不触发复制");
+
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// 宿主描述文件给 `x_*` 控件声明了权限：插件没有（清单没申请，或授权集
+    /// 没给）就画占位；没声明权限的控件照常渲染。
+    #[test]
+    fn custom_node_needs_its_declared_permission() {
+        let host = PluginHost::new(Default::default(), Default::default());
+        for (id, permissions) in [("a", "[]"), ("b", r#"["chrome"]"#)] {
+            host.load_source(
+                &format!("id = \"{id}\"\nname = \"{id}\"\npermissions = {permissions}\n"),
+                "fn plugin_init() {}",
+            )
+            .unwrap();
+        }
+        host.install_host_descriptor(
+            &pluginkit::HostDescriptor::parse(
+                "[[ui_nodes]]\ntype = \"x_game_canvas\"\npermission = \"chrome\"\n\
+                 [[ui_nodes]]\ntype = \"x_free\"\n",
+            )
+            .unwrap(),
+        );
+        let mut bridge = UiBridge::new(host, Theme::default());
+
+        for plugin in ["a", "b"] {
+            assert!(bridge.custom_node_denied(plugin, "x_free").is_none());
+            assert!(bridge.custom_node_denied(plugin, "x_undeclared").is_none());
+        }
+        assert!(bridge.custom_node_denied("b", "x_game_canvas").is_none());
+        for _ in 0..3 {
+            assert_eq!(
+                bridge.custom_node_denied("a", "x_game_canvas").as_deref(),
+                Some(r#"需要 "chrome" 权限"#)
+            );
+        }
+        let warnings = bridge
+            .host
+            .take_logs()
+            .into_iter()
+            .filter(|entry| entry.message.contains("x_game_canvas"))
+            .count();
+        assert_eq!(warnings, 1, "同一插件同一控件只告警一次");
+
+        // 清单申请了、但授权集没给：同样拒绝
+        bridge
+            .host
+            .set_plugin_grants("b", Some(Default::default()))
+            .unwrap();
+        assert!(bridge.custom_node_denied("b", "x_game_canvas").is_some());
     }
 
     /// 两个插件都订阅 `ui_event` / `modal_closed`，各自记下收到的事件。
