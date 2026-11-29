@@ -53,6 +53,10 @@ pub struct TaskKind {
     pub description: String,
     #[serde(default)]
     pub permission: Option<String>,
+    /// 这类任务的超时（毫秒）；缺省或 0 表示不限。运行期效果同
+    /// `PluginHost::set_task_timeout`。
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 /// 宿主渲染的私有控件（描述树里 `x_` 前缀的节点类型）。声明了
@@ -186,6 +190,13 @@ impl HostDescriptor {
                 .iter()
                 .filter_map(|t| t.permission.clone().map(|p| (t.kind.clone(), p)))
                 .collect(),
+            self.tasks
+                .iter()
+                .filter_map(|t| {
+                    let ms = t.timeout_ms?;
+                    (ms > 0).then(|| (t.kind.clone(), std::time::Duration::from_millis(ms)))
+                })
+                .collect(),
         );
         crate::plugin::lock_write(&host.handles.handlers)
             .declare(self.handlers.iter().map(|h| h.name.clone()));
@@ -250,6 +261,7 @@ description = "HTTP 请求"
 kind = "launch"
 description = "启动游戏"
 permission = "library"
+timeout_ms = 1500
 
 [[hook_events]]
 name = "game_started"
@@ -273,11 +285,17 @@ permission = "chrome"
         assert_eq!(
         d.tasks,
         [
-            TaskKind { kind: "http".into(), description: "HTTP 请求".into(), permission: None },
+            TaskKind {
+                kind: "http".into(),
+                description: "HTTP 请求".into(),
+                permission: None,
+                timeout_ms: None,
+            },
             TaskKind {
                 kind: "launch".into(),
                 description: "启动游戏".into(),
                 permission: Some("library".into()),
+                timeout_ms: Some(1500),
             },
         ]
     );
@@ -313,6 +331,7 @@ permission = "chrome"
         assert!(err("[[task]]\nkind = \"http\"\n").contains("不是合法的宿主描述文件"));
         assert!(err("[[tasks]]\nkind = \"a\"\n[[tasks]]\nkind = \"a\"\n").contains("声明了两次"));
         assert!(err("[[tasks]]\nkinds = \"a\"\n").contains("不是合法的宿主描述文件"));
+        assert!(err("[[tasks]]\nkind = \"a\"\ntimeout = \"1s\"\n").contains("不是合法的宿主描述文件"));
         assert!(err("[[hook_events]]\nname = \"x\"\nscope = \"any\"\n").contains("不是合法的宿主描述文件"));
         assert!(err("[[handlers]]\nname = \"x\"\npermission = \"\"\n").contains("没写 permission"));
         assert!(err("[[ui_nodes]]\ntype = \"button\"\n").contains("不是 x_ 前缀"));

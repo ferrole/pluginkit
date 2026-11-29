@@ -118,7 +118,7 @@ fn on_task_done(result) {
 }
 ```
 
-`error` 可能是字符串，也可能是带 `code` 的对象；常驻函数 `err_code(result)` 从中取出机器可读的错误码，成功时返回空串。
+`error` 可能是字符串，也可能是带 `code` 的对象；常驻函数 `err_code(result)` 从中取出机器可读的错误码，成功时返回空串。宿主给这类任务设了超时的话，到点没回结果时 `error.code` 是 `timeout`。
 
 ## 宿主接入
 
@@ -135,6 +135,7 @@ fn on_task_done(result) {
 | `register_permission`、`register_extension_kind` | 声明宿主自己的权限和扩展点种类 |
 | `set_task_runner`、`add_task_runner`、`set_task_wake_fn` | 登记后台任务执行器；没有帧循环的宿主用唤醒回调 |
 | `set_task_executor` | 换任务的后台执行器：默认一任务一线程，可换成线程池或 async 运行时 |
+| `set_task_timeout` | 设 / 撤某类任务的超时；也可以写在宿主描述文件的 `[[tasks]]` 里 |
 | `set_breaker_policy` | 换熔断策略：哪些错误计入、熔断后是否自动恢复 |
 | `set_plugin_grants`、`plugin_grants`、`denied_permissions` | 授权集：引擎按「申请 ∩ 授权」构建，对已加载的插件立即生效 |
 | `set_ui_delegate`、`set_files_root` | 界面回调；插件文件沙箱的根目录，不设则文件函数不注册 |
@@ -187,6 +188,7 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 
   [[tasks]]                      # 宿主注册了执行器的 task_run 类型
   kind = "http"
+  timeout_ms = 30000             # 可选：超时；缺省或 0 表示不限
 
   [[tasks]]                      # 声明了 permission 的类型，插件要有该权限才能提交
   kind = "launch"
@@ -224,6 +226,7 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 - **权限**：在构建引擎时生效。清单没申请的权限，对应的宿主函数不存在；申请了宿主不认识的权限，加载时会告警。宿主设了授权集（`set_plugin_grants`）时，没授予的权限同样不存在，对已加载的插件立即生效。插件升级后新增的权限默认没授予，`permission_diff` 比出新旧清单的差异，宿主据此决定要不要让用户重新确认。
 - **沙箱**：操作数、字符串/数组/map 的大小、表达式深度、调用层数都有上限，每次调用受 `call_timeout` 约束，不能加载模块，`eval` 禁用。默认是 100 万次操作、500 毫秒超时。单插件的未回投任务数默认上限 1024（`max_pending_tasks_per_plugin`），超了 `task_run` 同步报错。
 - **内存状态**：脚本留在顶层变量里的内容跨调用保留，估算字节数默认上限 1MB（`max_state_bytes`，0 表示不限）。超过后这次调用返回 `Limit` 错误（`kind` 为 `state`），插件的内存状态清空并重新初始化，`plugin_init` 会重新跑。一次调用里建了又丢的大对象不算在里面，要长期保留的数据放 storage 或文件沙箱。
+- **任务超时**：`set_task_timeout(kind, Some(时长))` 或描述文件里的 `timeout_ms`。到点还没交回结果的任务，`on_task_done` 收到 `code` 为 `timeout` 的失败，未回投名额立即释放，取消令牌置位，runner 之后才交回的结果丢弃。默认不限。设了超时的宿主会多一条看门狗线程，没有带截止时间的任务时挂起。
 - **任务取消**：`task_cancel` 置位取消令牌。runner 覆写 `TaskRunner::run_with_cancel` 并查 `cancel.is_cancelled()` 就能提前收工；没覆写的 runner 照跑完，只是结果不回投。
 - **熔断**：滑动窗口内运行错误达到阈值就自动禁用插件，默认 60 秒内 5 次。哪些错误计入、熔断后要不要自动恢复由 `BreakerPolicy` 决定（`set_breaker_policy`）。内置的 `ExponentialRecovery` 在冷却后自动恢复，冷却随连续熔断次数翻倍，插件健康运行满一个窗口后清零；冷却是否到期在每次调用插件和 `poll_tasks` 时检查。手动禁用的插件不参与自动恢复。
 - **网络**：脚本要先有 `net` 权限；清单的 `net_urls` 非空时只能访问匹配的地址；最后还要过宿主的 `net_http` 出站策略。

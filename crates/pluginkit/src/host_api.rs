@@ -890,6 +890,11 @@ fn register_tasks(
     "task_cancel", [h, pid], move |task_id: rhai::INT| -> bool {
         task_id >= 0 && h.tasks.cancel(&pid, task_id as u64)
     });
+    // `task_run` 返回的就是 u64：直接 task_cancel(task_run(…)) 不必先转类型
+    host_fn!(gated engine, permissions, handles, plugin_id, "tasks",
+    "task_cancel", [h, pid], move |task_id: u64| -> bool {
+        h.tasks.cancel(&pid, task_id)
+    });
 }
 
 /// files 能力域（roadmap §2.4）：每插件一个宿主管的沙箱目录。

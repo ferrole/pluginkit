@@ -13,9 +13,10 @@
 //! - 什么时候泵由宿主定：有帧循环的每帧调；没有的可设 [`TaskWakeFn`]，
 //!   结果 / 进度一入队就被通知。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -165,8 +166,64 @@ pub(crate) struct TaskBoard {
     /// 各任务的取消令牌：`register` 登记，`cancel` 置位，完成结果被
     /// drain 取走时同步移除，表不增长。
     cancels: Mutex<HashMap<u64, TaskCancel>>,
+    /// 带截止时间的任务（[`TaskCenter::set_task_timeout`]）：看门狗线程到点
+    /// 给它们结算超时。
+    deadlines: Mutex<HashMap<u64, Deadline>>,
+    /// 已经结算过的任务：之后 runner 才交回的结果丢弃。任务被泵走后表项
+    /// 留到 runner 交回为止，所以卡死的 runner 各留一个表项。
+    settled: Mutex<HashSet<u64>>,
+    /// 看门狗线程：有带截止时间的任务时才启动，没有时挂起。
+    watchdog: Mutex<Option<std::thread::JoinHandle<()>>>,
+    closed: AtomicBool,
+    deadline_changed: Condvar,
     /// 唤醒回调（[`TaskWakeFn`]）：结果 / 进度入队后调用。
     wake: RwLock<Option<TaskWakeFn>>,
+}
+
+/// 一个任务的截止时间和结算超时要用的身份信息。
+#[derive(Clone)]
+struct Deadline {
+    at: Instant,
+    timeout_ms: u128,
+    plugin_id: String,
+    kind: String,
+    tag: String,
+}
+
+/// 看门狗线程的主体：睡到最早的截止时间，把到期的任务结算掉。
+fn watchdog_loop(board: Arc<TaskBoard>) {
+    let mut deadlines = board.deadlines.lock().unwrap();
+    loop {
+        if board.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let now = Instant::now();
+        let Some(earliest) = deadlines.values().map(|d| d.at).min() else {
+            deadlines = board.deadline_changed.wait(deadlines).unwrap();
+            continue;
+        };
+        if earliest > now {
+            let (guard, _) = board
+                .deadline_changed
+                .wait_timeout(deadlines, earliest - now)
+                .unwrap();
+            deadlines = guard;
+            continue;
+        }
+        let expired: Vec<(u64, Deadline)> = deadlines
+            .iter()
+            .filter(|(_, d)| d.at <= now)
+            .map(|(id, d)| (*id, d.clone()))
+            .collect();
+        for (id, _) in &expired {
+            deadlines.remove(id);
+        }
+        drop(deadlines);
+        for (id, deadline) in expired {
+            board.settle_timeout(id, &deadline);
+        }
+        deadlines = board.deadlines.lock().unwrap();
+    }
 }
 
 impl TaskBoard {
@@ -179,7 +236,86 @@ impl TaskBoard {
     }
 
     fn push(&self, outcome: TaskOutcome) {
-        self.completed.lock().unwrap().push(outcome);
+        {
+            let mut deadlines = self.deadlines.lock().unwrap();
+            deadlines.remove(&outcome.task_id);
+        }
+        self.deadline_changed.notify_one();
+        let mut completed = self.completed.lock().unwrap();
+        // 超时之后才交回的结果：不进队列，表项到这里可以清了
+        if self.settled.lock().unwrap().remove(&outcome.task_id) {
+            return;
+        }
+        completed.push(outcome);
+        drop(completed);
+        self.wake();
+    }
+
+    /// 登记截止时间，看门狗线程没在跑就启动它。
+    fn add_deadline(self: &Arc<Self>, task_id: u64, deadline: Deadline) {
+        self.deadlines.lock().unwrap().insert(task_id, deadline);
+        self.deadline_changed.notify_one();
+        let mut watchdog = self.watchdog.lock().unwrap();
+        if watchdog.as_ref().is_none_or(|handle| handle.is_finished()) {
+            // 起不来线程不算任务的错：任务照跑，只是这次没有超时
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("pluginkit-task-watchdog".into())
+                .spawn({
+                    let board = Arc::clone(self);
+                    move || watchdog_loop(board)
+                })
+            {
+                *watchdog = Some(handle);
+            } else {
+                tracing::warn!("任务看门狗线程启动失败，带超时的任务这次不会被结算");
+            }
+        }
+    }
+
+    /// 停掉看门狗线程（任务中心销毁时）。
+    fn shutdown_watchdog(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.deadline_changed.notify_one();
+        if let Some(handle) = self.watchdog.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// 截止时间到了，给任务结算超时。runner 已经交回结果的（还没被泵走）
+    /// 不动；用户已经取消的只拦下之后的结果，不再回投超时。
+    fn settle_timeout(&self, task_id: u64, deadline: &Deadline) {
+        // 先摘令牌：令牌表里留着「已置位」的项，泵会把超时结果当成已取消
+        // 的任务丢掉
+        let mut cancels = self.cancels.lock().unwrap();
+        let token = cancels.remove(&task_id);
+        let user_cancelled = token.as_ref().is_some_and(TaskCancel::is_cancelled);
+        if let Some(token) = token {
+            token.cancel();
+        }
+        let mut completed = self.completed.lock().unwrap();
+        let already_done = completed.iter().any(|o| o.task_id == task_id);
+        if !already_done {
+            self.settled.lock().unwrap().insert(task_id);
+        }
+        if already_done || user_cancelled {
+            return;
+        }
+        completed.push(TaskOutcome {
+            task_id,
+            plugin_id: deadline.plugin_id.clone(),
+            kind: deadline.kind.clone(),
+            tag: deadline.tag.clone(),
+            ok: false,
+            value: serde_json::json!({
+                "code": "timeout",
+                "message": format!(
+                    "任务超时：类型 {:?} 超过 {} 毫秒",
+                    deadline.kind, deadline.timeout_ms
+                ),
+            }),
+        });
+        drop(completed);
+        drop(cancels);
         self.wake();
     }
 
@@ -222,10 +358,14 @@ impl TaskBoard {
     /// drain 时统一清理（进度事件先于完成结果，表项必然还在）。
     pub(crate) fn drain_progress(&self) -> Vec<ProgressEvent> {
         let cancels = self.cancels.lock().unwrap();
+        let settled = self.settled.lock().unwrap();
         let mut progress = self.progress.lock().unwrap();
         progress
             .drain(..)
-            .filter(|e| !cancels.get(&e.task_id).is_some_and(TaskCancel::is_cancelled))
+            .filter(|e| {
+                !settled.contains(&e.task_id)
+                    && !cancels.get(&e.task_id).is_some_and(TaskCancel::is_cancelled)
+            })
             .collect()
     }
 
@@ -261,6 +401,8 @@ pub(crate) struct TaskCenter {
     /// 宿主描述文件给任务类型声明的权限（`HostDescriptor::install`）：这类
     /// 任务提交点要求插件持有它。
     kind_permissions: RwLock<HashMap<String, String>>,
+    /// 各任务类型的超时（[`Self::set_task_timeout`]）。
+    timeouts: RwLock<HashMap<String, Duration>>,
     /// 后台执行器（[`TaskExecutor`]）：任务闭包交给它跑。
     executor: RwLock<Arc<dyn TaskExecutor>>,
     /// 单插件未回投任务数上限（`SandboxPolicy::max_pending_tasks_per_plugin`）。
@@ -279,6 +421,7 @@ impl TaskCenter {
             pending: Mutex::new(HashMap::new()),
             declared_kinds: RwLock::new(Vec::new()),
             kind_permissions: RwLock::new(HashMap::new()),
+            timeouts: RwLock::new(HashMap::new()),
             executor: RwLock::new(Arc::new(ThreadExecutor)),
             max_pending_per_plugin,
         }
@@ -289,9 +432,11 @@ impl TaskCenter {
         &self,
         kinds: Vec<String>,
         permissions: HashMap<String, String>,
+        timeouts: HashMap<String, Duration>,
     ) {
         *lock_write(&self.declared_kinds) = kinds;
         *lock_write(&self.kind_permissions) = permissions;
+        *lock_write(&self.timeouts) = timeouts;
     }
 
     /// 这类任务要求的权限；宿主没声明返回 None。
@@ -302,6 +447,19 @@ impl TaskCenter {
     /// 换后台执行器（`PluginHost::set_task_executor`）。
     pub fn set_executor(&self, executor: Arc<dyn TaskExecutor>) {
         *lock_write(&self.executor) = executor;
+    }
+
+    /// 设 / 撤某类任务的超时（`PluginHost::set_task_timeout`）。
+    pub fn set_task_timeout(&self, kind: &str, timeout: Option<Duration>) {
+        let mut timeouts = lock_write(&self.timeouts);
+        match timeout {
+            Some(timeout) => {
+                timeouts.insert(kind.to_string(), timeout);
+            }
+            None => {
+                timeouts.remove(kind);
+            }
+        }
     }
 
     /// 单插件未回投任务数上限（`PluginHost::with_storage` 按策略设）。
@@ -395,6 +553,19 @@ impl TaskCenter {
         let plugin_id = plugin_id.to_string();
         let kind = kind.to_string();
         let tag = tag.to_string();
+        let timeout = lock_read(&self.timeouts).get(&kind).copied();
+        if let Some(timeout) = timeout {
+            board.add_deadline(
+                task_id,
+                Deadline {
+                    at: Instant::now() + timeout,
+                    timeout_ms: timeout.as_millis(),
+                    plugin_id: plugin_id.clone(),
+                    kind: kind.clone(),
+                    tag: tag.clone(),
+                },
+            );
+        }
         let job: TaskJob = Box::new(move || {
             // 进度闭包：run_with_progress 途中把 (frac, msg) 推进 TaskBoard
             // 进度车道（roadmap P1-1）。id/tag 克隆一份给闭包（每个事件
@@ -459,6 +630,12 @@ impl TaskCenter {
             }
             _ => false,
         }
+    }
+}
+
+impl Drop for TaskCenter {
+    fn drop(&mut self) {
+        self.board.shutdown_watchdog();
     }
 }
 

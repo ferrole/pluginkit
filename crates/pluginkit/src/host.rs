@@ -398,6 +398,15 @@ impl PluginHost {
         self.handles.tasks.add_runner(kind, runner);
     }
 
+    /// 设 / 撤某类任务的超时（`None` 撤掉）。到点还没交回结果的任务：
+    /// 插件的 `on_task_done` 收到 `code` 为 `timeout` 的失败，未回投名额
+    /// 立即释放，取消令牌置位（runner 覆写了 `run_with_cancel` 就能提前
+    /// 收工），runner 之后交回的结果丢弃。已经提交的任务不受影响。
+    /// 宿主描述文件 `[[tasks]]` 的 `timeout_ms` 是同一件事的声明式写法。
+    pub fn set_task_timeout(&self, kind: &str, timeout: Option<std::time::Duration>) {
+        self.handles.tasks.set_task_timeout(kind, timeout);
+    }
+
     /// 换任务的后台执行器（默认每个任务一个 OS 线程）。传入线程池或
     /// async 运行时的封装后，任务有并发上限；已在跑的任务不受影响。
     pub fn set_task_executor(&self, executor: std::sync::Arc<dyn crate::tasks::TaskExecutor>) {
