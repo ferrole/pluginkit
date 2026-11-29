@@ -134,13 +134,15 @@ impl PluginHost {
         store: impl StorageStore + Send + 'static,
     ) -> Self {
         let require_signed = policy.require_signed;
+        let mut tasks = crate::tasks::TaskCenter::new();
+        tasks.set_max_pending_per_plugin(policy.max_pending_tasks_per_plugin);
         Self {
             handles: Arc::new(HostHandles {
                 registry: Arc::new(RwLock::new(Registry::new())),
                 storage: Arc::new(Mutex::new(Box::new(store))),
                 logs: Arc::new(Mutex::new(LogRing::default())),
                 log_cap: 1000,
-                tasks: Arc::new(crate::tasks::TaskCenter::new()),
+                tasks: Arc::new(tasks),
                 handlers: Arc::new(RwLock::new(crate::handlers::HandlerTable::default())),
                 ui: RwLock::new(None),
                 known_events: RwLock::new(crate::plugin::default_known_events()),
@@ -294,6 +296,12 @@ impl PluginHost {
         runner: std::sync::Arc<dyn crate::tasks::TaskRunner>,
     ) {
         self.handles.tasks.add_runner(kind, runner);
+    }
+
+    /// 换任务的后台执行器（默认每个任务一个 OS 线程）。传入线程池或
+    /// async 运行时的封装后，任务有并发上限；已在跑的任务不受影响。
+    pub fn set_task_executor(&self, executor: std::sync::Arc<dyn crate::tasks::TaskExecutor>) {
+        self.handles.tasks.set_executor(executor);
     }
 
     /// 配置 files 能力域的沙箱根目录（roadmap §2.4）。None = 未配置，

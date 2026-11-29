@@ -133,6 +133,7 @@ fn on_task_done(result) {
 | `set_host_handler`、`add_engine_hook` | 登记宿主能力：同步的 JSON 处理器，脚本用 `host_call` 调；Rhai 引擎钩子，用来注册原生函数 |
 | `register_permission`、`register_extension_kind` | 声明宿主自己的权限和扩展点种类 |
 | `set_task_runner`、`add_task_runner`、`set_task_wake_fn` | 登记后台任务执行器；没有帧循环的宿主用唤醒回调 |
+| `set_task_executor` | 换任务的后台执行器：默认一任务一线程，可换成线程池或 async 运行时 |
 | `set_ui_delegate`、`set_files_root` | 界面回调；插件文件沙箱的根目录，不设则文件函数不注册 |
 
 宿主能力一律在加载插件之前登记。下面的策略在默认值上收紧了限额，并把出站网络限制在本机：
@@ -180,7 +181,8 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 ## 安全模型
 
 - **权限**：在构建引擎时生效。清单没申请的权限，对应的宿主函数不存在；申请了宿主不认识的权限，加载时会告警。
-- **沙箱**：操作数、字符串/数组/map 的大小、表达式深度、调用层数都有上限，每次调用受 `call_timeout` 约束，不能加载模块，`eval` 禁用。默认是 100 万次操作、500 毫秒超时。
+- **沙箱**：操作数、字符串/数组/map 的大小、表达式深度、调用层数都有上限，每次调用受 `call_timeout` 约束，不能加载模块，`eval` 禁用。默认是 100 万次操作、500 毫秒超时。单插件的未回投任务数默认上限 1024（`max_pending_tasks_per_plugin`），超了 `task_run` 同步报错。
+- **任务取消**：`task_cancel` 置位取消令牌。runner 覆写 `TaskRunner::run_with_cancel` 并查 `cancel.is_cancelled()` 就能提前收工；没覆写的 runner 照跑完，只是结果不回投。
 - **熔断**：滑动窗口内运行错误达到阈值就自动禁用插件，默认 60 秒内 5 次。
 - **网络**：脚本要先有 `net` 权限；清单的 `net_urls` 非空时只能访问匹配的地址；最后还要过宿主的 `net_http` 出站策略。
 - **文件**：`files` 函数只在宿主调用 `set_files_root` 之后才注册。

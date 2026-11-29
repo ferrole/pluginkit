@@ -42,6 +42,10 @@ pub struct SandboxPolicy {
     pub max_file_bytes: usize,
     /// 沙箱目录文件总字节上限（单文件限额的兜底防线）。
     pub max_files_total_bytes: usize,
+    /// 单插件未回投任务数上限（提交点同步报错）。默认一任务一线程，
+    /// 没有上限时循环 task_run 就是循环建线程。默认值只兜住失控插件；
+    /// 批量抓取类插件 pending 数长期偏高时由宿主调高。
+    pub max_pending_tasks_per_plugin: usize,
     /// HTTP 任务的出站策略（[`crate::net::HttpTaskRunner`] 用）。
     /// 申请了 `net` 权限的插件经 `task_run("http", …)` 走出这道策略；
     /// 默认不限主机但限额完备，嵌入方可收紧白名单。
@@ -78,6 +82,7 @@ impl Default for SandboxPolicy {
             max_file_count: 200,
             max_file_bytes: 20 * 1024 * 1024,
             max_files_total_bytes: 200 * 1024 * 1024,
+            max_pending_tasks_per_plugin: 1_024,
             // 插件 HTTP 任务全局礼貌限速：批量抓取（缩略图墙、刮削器）
             // 无间隔会触发目标站限流（实测 lexaloffle 突发后 20s+/请求）。
             net_http: rhai_httpx::HttpxPolicy::default().with_min_interval_ms(250),

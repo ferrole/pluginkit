@@ -14,7 +14,7 @@
 //!   结果 / 进度一入队就被通知。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::Value;
@@ -45,6 +45,21 @@ pub trait TaskRunner: Send + Sync {
         self.run(kind, payload)
     }
 
+    /// 带取消令牌的执行（任务中心实际调用的入口）。default 忽略令牌转
+    /// [`Self::run_with_progress`]；长任务覆写本方法，途中查
+    /// `cancel.is_cancelled()` 提前收工——用户取消后后台不再白跑，宿主
+    /// 注入的线程池也不会被已取消的任务占着。
+    fn run_with_cancel(
+        &self,
+        kind: &str,
+        payload: &Value,
+        progress: &dyn Fn(f64, String),
+        cancel: &TaskCancel,
+    ) -> Result<Value, Value> {
+        let _ = cancel;
+        self.run_with_progress(kind, payload, progress)
+    }
+
     /// 该任务要访问的网络 URL（roadmap §2.1 P1-3 出站声明统一门）。
     /// None = 非网络任务，不受 net 权限 / manifest net_urls 白名单约束。
     /// 提交点统一校验：定制 kind 与内置 "http" 走同一道门，绕不过
@@ -73,6 +88,42 @@ pub trait TaskRunner: Send + Sync {
 /// 可能已经泵走了、任务可能已被取消、插件可能已卸载——醒来后空泵是
 /// 正常的。
 pub type TaskWakeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// 任务在后台跑的一段闭包。
+pub type TaskJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// 后台执行器：任务中心把每个任务的闭包交给它去跑。默认每个任务一个
+/// OS 线程（[`ThreadExecutor`]）；宿主可换成线程池或 async 运行时
+/// （`PluginHost::set_task_executor`），任务于是有并发上限。
+pub trait TaskExecutor: Send + Sync {
+    fn spawn(&self, job: TaskJob);
+}
+
+/// 默认执行器：每个任务一个 OS 线程。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ThreadExecutor;
+
+impl TaskExecutor for ThreadExecutor {
+    fn spawn(&self, job: TaskJob) {
+        std::thread::spawn(job);
+    }
+}
+
+/// 取消令牌：`task_cancel` 置位，runner 在 [`TaskRunner::run_with_cancel`]
+/// 里查 `is_cancelled()`。置位后结果不再回投，但后台线程无法强杀——
+/// 停下来靠 runner 自己配合。
+#[derive(Debug, Clone, Default)]
+pub struct TaskCancel(Arc<AtomicBool>);
+
+impl TaskCancel {
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+}
 
 /// 一条任务进度事件（TaskBoard 进度车道；poll_tasks 回投
 /// on_task_progress 后即取走，不落盘不积累）。
@@ -111,9 +162,9 @@ pub(crate) struct TaskBoard {
     /// 进度车道（roadmap P1-1）：与完成结果分开排队，poll_tasks 先
     /// 回投进度再回投完成——同一任务的 frac 时间线不会被完成事件插队。
     progress: Mutex<Vec<ProgressEvent>>,
-    /// 已取消的任务 id：drain 时过滤（线程无法强杀，取消 = 不回投结果）。
-    /// 被 drain 丢弃时同步移除，集合不增长。
-    cancelled: Mutex<std::collections::HashSet<u64>>,
+    /// 各任务的取消令牌：`register` 登记，`cancel` 置位，完成结果被
+    /// drain 取走时同步移除，表不增长。
+    cancels: Mutex<HashMap<u64, TaskCancel>>,
     /// 唤醒回调（[`TaskWakeFn`]）：结果 / 进度入队后调用。
     wake: RwLock<Option<TaskWakeFn>>,
 }
@@ -149,28 +200,44 @@ impl TaskBoard {
         }
     }
 
+    fn register(&self, task_id: u64) -> TaskCancel {
+        self.cancels
+            .lock()
+            .unwrap()
+            .entry(task_id)
+            .or_default()
+            .clone()
+    }
+
     fn cancel(&self, task_id: u64) -> bool {
-        self.cancelled.lock().unwrap().insert(task_id)
+        self.cancels
+            .lock()
+            .unwrap()
+            .get(&task_id)
+            .is_some_and(TaskCancel::cancel)
     }
 
     /// 取走进度事件；已取消任务的进度同任务 id 丢弃（与完成结果同语义：
-    /// 用户都取消了，进度条更新没有意义）。不从 cancelled 集合移除——
-    /// 完成结果 drain 时统一清理（进度事件先于完成结果，集合必然还在）。
+    /// 用户都取消了，进度条更新没有意义）。不从令牌表移除——完成结果
+    /// drain 时统一清理（进度事件先于完成结果，表项必然还在）。
     pub(crate) fn drain_progress(&self) -> Vec<ProgressEvent> {
-        let cancelled = self.cancelled.lock().unwrap();
+        let cancels = self.cancels.lock().unwrap();
         let mut progress = self.progress.lock().unwrap();
         progress
             .drain(..)
-            .filter(|e| !cancelled.contains(&e.task_id))
+            .filter(|e| !cancels.get(&e.task_id).is_some_and(TaskCancel::is_cancelled))
             .collect()
     }
 
     fn drain(&self) -> Vec<TaskOutcome> {
-        let mut cancelled = self.cancelled.lock().unwrap();
+        let mut cancels = self.cancels.lock().unwrap();
         let mut completed = self.completed.lock().unwrap();
         let mut kept = Vec::new();
         for o in completed.drain(..) {
-            if cancelled.remove(&o.task_id) {
+            if cancels
+                .remove(&o.task_id)
+                .is_some_and(|cancel| cancel.is_cancelled())
+            {
                 continue; // 已取消：结果静默丢弃
             }
             kept.push(o);
@@ -188,16 +255,35 @@ pub(crate) struct TaskCenter {
     pub runner: RwLock<Option<Arc<dyn TaskRunner>>>,
     pub runners: RwLock<HashMap<String, Arc<dyn TaskRunner>>>,
     pub pending: Mutex<HashMap<u64, String>>,
+    /// 后台执行器（[`TaskExecutor`]）：任务闭包交给它跑。
+    executor: RwLock<Arc<dyn TaskExecutor>>,
+    /// 单插件未回投任务数上限（`SandboxPolicy::max_pending_tasks_per_plugin`）。
+    /// 默认一任务一线程，没有上限时循环 task_run 就是循环建线程。
+    max_pending_per_plugin: usize,
 }
 
 impl TaskCenter {
     pub fn new() -> Self {
+        let max_pending_per_plugin =
+            crate::policy::SandboxPolicy::default().max_pending_tasks_per_plugin;
         Self {
             board: Arc::new(TaskBoard::new()),
             runner: RwLock::new(None),
             runners: RwLock::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            executor: RwLock::new(Arc::new(ThreadExecutor)),
+            max_pending_per_plugin,
         }
+    }
+
+    /// 换后台执行器（`PluginHost::set_task_executor`）。
+    pub fn set_executor(&self, executor: Arc<dyn TaskExecutor>) {
+        *lock_write(&self.executor) = executor;
+    }
+
+    /// 单插件未回投任务数上限（`PluginHost::with_storage` 按策略设）。
+    pub fn set_max_pending_per_plugin(&mut self, max: usize) {
+        self.max_pending_per_plugin = max;
     }
 
     /// 设 / 撤唤醒回调（见 [`TaskWakeFn`]）。装上之前已入队的结果不会再
@@ -234,6 +320,7 @@ impl TaskCenter {
 
     /// 发起任务。runner 缺失或 kind 不支持 → 同步报错给脚本，不发任务。
     /// `tag` 是脚本侧 task_run 第三参（可选重载），原样透传到 TaskOutcome。
+    /// 本插件的未回投任务数达到上限也同步报错。
     pub fn submit(
         &self,
         plugin_id: &str,
@@ -255,12 +342,24 @@ impl TaskCenter {
             ));
         };
         let task_id = self.board.alloc_id();
-        lock(&self.pending).insert(task_id, plugin_id.to_string());
+        {
+            // 判上限与登记在同一把锁里：并发提交不会各算各的而超限
+            let mut pending = lock(&self.pending);
+            let mine = pending.values().filter(|p| p.as_str() == plugin_id).count();
+            if mine >= self.max_pending_per_plugin {
+                return Err(format!(
+                    "本插件的未完成任务数达到上限 {}（等 on_task_done 回投，或先 task_cancel；宿主可调高 max_pending_tasks_per_plugin）",
+                    self.max_pending_per_plugin
+                ));
+            }
+            pending.insert(task_id, plugin_id.to_string());
+        }
+        let cancel = self.board.register(task_id);
         let board = Arc::clone(&self.board);
         let plugin_id = plugin_id.to_string();
         let kind = kind.to_string();
         let tag = tag.to_string();
-        std::thread::spawn(move || {
+        let job: TaskJob = Box::new(move || {
             // 进度闭包：run_with_progress 途中把 (frac, msg) 推进 TaskBoard
             // 进度车道（roadmap P1-1）。id/tag 克隆一份给闭包（每个事件
             // 再克隆一次）——进度频率远低于字节拷贝的成本量级。
@@ -275,7 +374,7 @@ impl TaskCenter {
                 });
             };
             // Err 已是 Value：结构化错误原样落 outcome，不再二次包装
-            let (ok, value) = match runner.run_with_progress(&kind, &payload, &progress) {
+            let (ok, value) = match runner.run_with_cancel(&kind, &payload, &progress, &cancel) {
                 Ok(v) => (true, v),
                 Err(e) => (false, e),
             };
@@ -288,6 +387,7 @@ impl TaskCenter {
                 value,
             });
         });
+        lock_read(&self.executor).spawn(job);
         Ok(task_id)
     }
 
@@ -310,8 +410,9 @@ impl TaskCenter {
         done
     }
 
-    /// 取消任务（只能是本插件发起的、尚未回投的任务）。
-    /// 后台线程照跑完，但其结果在 drain 时被丢弃，`on_task_done` 不触发。
+    /// 取消任务（只能是本插件发起的、尚未回投的任务）。取消令牌置位，
+    /// runner 可在 `run_with_cancel` 里提前收工；没配合的 runner 照跑完，
+    /// 但结果在 drain 时被丢弃，`on_task_done` 不触发。
     /// 返回 false = 任务不存在 / 不属于该插件 / 已回投过。
     pub fn cancel(&self, plugin_id: &str, task_id: u64) -> bool {
         let mut pending = lock(&self.pending);
@@ -685,5 +786,138 @@ mod tests {
         }
         assert!(rx.try_recv().is_err());
         assert_eq!(tc.drain().len(), 1);
+    }
+
+    /// 手动执行器：任务闭包排队，测试里决定什么时候跑。
+    #[derive(Default)]
+    struct QueueExecutor(Mutex<Vec<TaskJob>>);
+
+    impl TaskExecutor for QueueExecutor {
+        fn spawn(&self, job: TaskJob) {
+            self.0.lock().unwrap().push(job);
+        }
+    }
+
+    impl QueueExecutor {
+        fn run_all(&self) {
+            for job in self.0.lock().unwrap().drain(..) {
+                job();
+            }
+        }
+    }
+
+    /// 宿主注入执行器后，任务什么时候跑由执行器决定。
+    #[test]
+    fn injected_executor_decides_when_tasks_run() {
+        let executor = Arc::new(QueueExecutor::default());
+        let tc = TaskCenter::new();
+        tc.set_executor(Arc::clone(&executor) as Arc<dyn TaskExecutor>);
+        lock_write(&tc.runner).replace(Arc::new(FakeRunner));
+        tc.submit("p1", "slow-double", json!({ "n": 21 }), "")
+            .unwrap();
+        assert_eq!(executor.0.lock().unwrap().len(), 1);
+        assert!(tc.drain().is_empty(), "执行器还没跑，不该有结果");
+        executor.run_all();
+        let done = tc.drain();
+        assert_eq!(done[0].value["result"], 42);
+        assert!(tc.drain().is_empty());
+    }
+
+    /// runner 覆写 `run_with_cancel`：盯着令牌，取消后提前收工。
+    struct Watchful {
+        saw_cancel: Arc<AtomicBool>,
+    }
+
+    impl TaskRunner for Watchful {
+        fn run(&self, _k: &str, _p: &Value) -> Result<Value, Value> {
+            unreachable!("任务中心应调 run_with_cancel")
+        }
+        fn run_with_cancel(
+            &self,
+            _k: &str,
+            _p: &Value,
+            _progress: &dyn Fn(f64, String),
+            cancel: &TaskCancel,
+        ) -> Result<Value, Value> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !cancel.is_cancelled() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "取消令牌没有置位"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.saw_cancel.store(true, Ordering::SeqCst);
+            Err("cancelled".into())
+        }
+    }
+
+    #[test]
+    fn cancel_token_reaches_runner_and_result_is_dropped() {
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let tc = TaskCenter::new();
+        tc.add_runner(
+            "watch",
+            Arc::new(Watchful {
+                saw_cancel: Arc::clone(&saw_cancel),
+            }),
+        );
+        let id = tc.submit("p1", "watch", json!({}), "").unwrap();
+        assert!(tc.cancel("p1", id));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !saw_cancel.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "runner 没观察到取消");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // 等 runner 收工并把结果放进队列：结果被丢弃，令牌表随之清空
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(tc.drain().is_empty());
+        assert!(lock(&tc.board.cancels).is_empty());
+    }
+
+    /// 阻塞到被放行的 runner：用来把 pending 数顶在上限上。
+    struct Gate(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+    impl TaskRunner for Gate {
+        fn run(&self, _k: &str, _p: &Value) -> Result<Value, Value> {
+            let (released, cv) = &*self.0;
+            let mut g = released.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+            Ok(json!({}))
+        }
+    }
+
+    fn gate() -> (Arc<(Mutex<bool>, std::sync::Condvar)>, Arc<Gate>) {
+        let shared = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        (Arc::clone(&shared), Arc::new(Gate(shared)))
+    }
+
+    /// 单插件未回投任务数达到上限：提交点同步报错，别的插件不受影响。
+    #[test]
+    fn pending_cap_rejects_submit_sync_per_plugin() {
+        let (release, runner) = gate();
+        let mut tc = TaskCenter::new();
+        tc.set_max_pending_per_plugin(2);
+        tc.add_runner("gate", runner);
+        tc.submit("p1", "gate", json!({}), "").unwrap();
+        tc.submit("p1", "gate", json!({}), "").unwrap();
+        let err = tc.submit("p1", "gate", json!({}), "").unwrap_err();
+        assert!(err.contains("上限 2"), "{err}");
+        tc.submit("p2", "gate", json!({}), "").unwrap();
+        assert_eq!(lock(&tc.pending).len(), 3);
+
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut done = 0;
+        while done < 3 {
+            done += tc.drain().len();
+            assert!(std::time::Instant::now() < deadline, "任务没跑完");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lock(&tc.pending).is_empty());
+        tc.submit("p1", "gate", json!({}), "").unwrap();
     }
 }

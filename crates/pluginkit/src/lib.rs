@@ -87,4 +87,6 @@ pub use stdlib::crc32;
 pub use storage::{
     JsonFileStore, MemoryStore, PluginStorageError, RedbStore, SharedStorage, StorageStore,
 };
-pub use tasks::{ProgressEvent, TaskOutcome, TaskRunner, TaskWakeFn};
+pub use tasks::{
+    ProgressEvent, TaskCancel, TaskExecutor, TaskOutcome, TaskRunner, TaskWakeFn, ThreadExecutor,
+};
