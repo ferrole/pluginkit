@@ -134,6 +134,7 @@ fn on_task_done(result) {
 | `register_permission`、`register_extension_kind` | 声明宿主自己的权限和扩展点种类 |
 | `set_task_runner`、`add_task_runner`、`set_task_wake_fn` | 登记后台任务执行器；没有帧循环的宿主用唤醒回调 |
 | `set_task_executor` | 换任务的后台执行器：默认一任务一线程，可换成线程池或 async 运行时 |
+| `set_plugin_grants`、`plugin_grants`、`denied_permissions` | 授权集：引擎按「申请 ∩ 授权」构建，对已加载的插件立即生效 |
 | `set_ui_delegate`、`set_files_root` | 界面回调；插件文件沙箱的根目录，不设则文件函数不注册 |
 
 宿主能力一律在加载插件之前登记。下面的策略在默认值上收紧了限额，并把出站网络限制在本机：
@@ -175,12 +176,41 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 
 - `set_host_handler(名字, 权限, 处理器)` 登记同步查询，脚本侧写 `host_call(名字, payload)`，进出都是 JSON，不需要额外依赖。
 - `add_engine_hook` 注册原生函数。钩子签名是 `Fn(&mut rhai::Engine, &EngineCtx)`，`ctx.permissions` 是该插件申请的权限集，照它门控。这条路要求宿主直接依赖 `rhai`，pluginkit 不导出它。
-- 宿主自己的权限写在 `pluginkit-host.toml` 里，用 `HostDescriptor::install` 登记进宿主。`pluginkit-build check` 从插件目录向上找到这个文件，校验清单里的权限拼写。
+- 宿主的契约写在 `pluginkit-host.toml` 里，用 `install_host_descriptor` 登记进宿主。权限和 hook 事件的投递范围登记后生效；任务类型、`host_call` 处理器和 `x_*` 节点记下名字，脚本用到而宿主没接时，报错能分清是没声明还是声明了没接。`pluginkit-build check` 从插件目录向上找到这个文件，校验脚本里的 `task_run` 类型、`host_call` 处理器、hook 事件名和 `x_*` 节点。文件的顶层键要写在所有 `[[表]]` 之前：
+
+  ```toml
+  ui_nodes = ["x_game_canvas"]   # 宿主渲染的私有控件
+
+  [[permissions]]
+  name = "platform"
+
+  [[tasks]]                      # 宿主注册了执行器的 task_run 类型
+  kind = "http"
+
+  [[hook_events]]                # scope 缺省 broadcast，定向事件写 addressed
+  name = "ping_back"
+  scope = "addressed"
+
+  [[handlers]]                   # host_call 处理器
+  name = "library_selected"
+  permission = "library"
+  ```
 - 存储默认在内存里。要持久化就用 `PluginHost::with_redb_storage`（写入即提交）或 `with_json_storage`（按插件分文件）；`with_storage` 接任何 `StorageStore` 实现。
+
+## 生命周期钩子
+
+脚本可以定义这几个可选函数，宿主在对应时机调用：
+
+| 函数 | 时机 |
+| --- | --- |
+| `plugin_init()` | 每次激活：加载、重新启用、热重载。扩展点在这里登记，内存状态每次从头开始 |
+| `plugin_disable(reason)` | 被禁用之前（手动禁用或熔断）。把内存里的状态存进 storage 的机会，出错不影响禁用 |
+| `plugin_shutdown()` | 卸载时 |
+| `plugin_migrate(from)` | 版本与上次记录的不同时，在 `plugin_init` 之前调用；首次安装时 `from` 是 `()`。成功后当前版本记在插件存储的保留键 `sys.version` |
 
 ## 安全模型
 
-- **权限**：在构建引擎时生效。清单没申请的权限，对应的宿主函数不存在；申请了宿主不认识的权限，加载时会告警。
+- **权限**：在构建引擎时生效。清单没申请的权限，对应的宿主函数不存在；申请了宿主不认识的权限，加载时会告警。宿主设了授权集（`set_plugin_grants`）时，没授予的权限同样不存在，对已加载的插件立即生效。插件升级后新增的权限默认没授予，`permission_diff` 比出新旧清单的差异，宿主据此决定要不要让用户重新确认。
 - **沙箱**：操作数、字符串/数组/map 的大小、表达式深度、调用层数都有上限，每次调用受 `call_timeout` 约束，不能加载模块，`eval` 禁用。默认是 100 万次操作、500 毫秒超时。单插件的未回投任务数默认上限 1024（`max_pending_tasks_per_plugin`），超了 `task_run` 同步报错。
 - **任务取消**：`task_cancel` 置位取消令牌。runner 覆写 `TaskRunner::run_with_cancel` 并查 `cancel.is_cancelled()` 就能提前收工；没覆写的 runner 照跑完，只是结果不回投。
 - **熔断**：滑动窗口内运行错误达到阈值就自动禁用插件，默认 60 秒内 5 次。

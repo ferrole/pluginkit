@@ -71,8 +71,13 @@ pub use files::{FileExportFn, FileStore};
 pub use handlers::HostHandlerFn;
 pub use host::{HookOutcome, HostEvent, PluginHost};
 pub use host_api::{EngineCtx, EngineHook, api_surface};
-pub use host_descriptor::{HOST_DESCRIPTOR_FILE, HostDescriptor};
-pub use manifest::{ConfigItem, ConfigType, PLUGIN_API_VERSION, PluginManifest};
+pub use host_descriptor::{
+    HOST_DESCRIPTOR_FILE, HostDescriptor, HostHandler, HookEvent, TaskKind,
+};
+pub use plugin::builtin_hook_events;
+pub use manifest::{
+    ConfigItem, ConfigType, PLUGIN_API_VERSION, PermissionDiff, PluginManifest, permission_diff,
+};
 pub use net::HttpTaskRunner;
 pub use plugin::HookScope;
 pub use plugin::UiDelegate;

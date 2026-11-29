@@ -1,16 +1,32 @@
-//! 宿主描述文件（`pluginkit-host.toml`）：宿主把自己登记的权限写在这里，
-//! 运行期与静态工具读的是同一份。
+//! 宿主描述文件（`pluginkit-host.toml`）：宿主的契约，运行期与静态工具
+//! 读的是同一份。
 //!
-//! - 宿主启动时内嵌加载，[`HostDescriptor::install`] 登记进 [`PluginHost`]；
+//! - 宿主启动时内嵌加载，[`PluginHost::install_host_descriptor`] 登记进
+//!   宿主：权限、hook 事件的投递范围生效，任务类型和处理器名留给运行期
+//!   报错时区分「宿主没声明」和「声明了没接」；
 //! - `pluginkit-build check` / `cli_run` 从插件目录向上找到最近的描述文件
-//!   （[`HostDescriptor::discover`]），据此校验 manifest 的权限拼写——内置
-//!   插件放在宿主的插件树里，不需要任何参数；也可以 `--host <文件>` 指定。
+//!   （[`HostDescriptor::discover`]），据此校验插件脚本：权限拼写、
+//!   `task_run` 的类型、`host_call` 的处理器名、hook 事件名、`x_*` 节点。
+//!   内置插件放在宿主的插件树里，不需要任何参数；也可以 `--host <文件>` 指定。
 //!
 //! ```toml
+//! ui_nodes = ["x_game_canvas"]   # 宿主渲染的私有控件（顶层键要写在表前面）
+//!
 //! [[permissions]]
 //! name = "platform"
 //! description = "平台/运行态只读查询（host_call 处理器按它 gating）"
 //! # functions = ["host_router"]   # 可选：引擎钩子注册的原生函数
+//!
+//! [[tasks]]                      # 宿主注册了执行器的 task_run 类型
+//! kind = "http"
+//! description = "HTTP 请求"
+//!
+//! [[hook_events]]                # 宿主触发的 hook 事件；scope 缺省 broadcast
+//! name = "game_started"
+//!
+//! [[handlers]]                   # host_call 处理器
+//! name = "library_selected"
+//! permission = "library"
 //! ```
 
 use std::collections::HashSet;
@@ -20,9 +36,38 @@ use serde::Deserialize;
 
 use crate::PluginHost;
 use crate::capabilities::HostPermission;
+use crate::plugin::HookScope;
 
 /// 宿主描述文件的固定文件名（工具向上查找用）。
 pub const HOST_DESCRIPTOR_FILE: &str = "pluginkit-host.toml";
+
+/// 宿主注册了执行器的后台任务类型（脚本 `task_run(kind, …)`）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskKind {
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// 宿主触发的 hook 事件；`scope` 缺省是广播。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookEvent {
+    pub name: String,
+    #[serde(default)]
+    pub scope: HookScope,
+}
+
+/// `host_call` 处理器：脚本调它要有 `permission`。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostHandler {
+    pub name: String,
+    pub permission: String,
+    #[serde(default)]
+    pub description: String,
+}
 
 /// 宿主描述文件的内容。未知字段报错：`[[permission]]` 这类拼错的节名不会
 /// 悄悄变成「零条权限」。
@@ -31,6 +76,15 @@ pub const HOST_DESCRIPTOR_FILE: &str = "pluginkit-host.toml";
 pub struct HostDescriptor {
     #[serde(default)]
     pub permissions: Vec<HostPermission>,
+    #[serde(default)]
+    pub tasks: Vec<TaskKind>,
+    #[serde(default)]
+    pub hook_events: Vec<HookEvent>,
+    #[serde(default)]
+    pub handlers: Vec<HostHandler>,
+    /// 宿主渲染的私有控件：描述树里 `x_` 前缀的节点类型。
+    #[serde(default)]
+    pub ui_nodes: Vec<String>,
 }
 
 impl HostDescriptor {
@@ -46,15 +100,60 @@ impl HostDescriptor {
                 return Err(format!("权限 {:?} 声明了两次", permission.name));
             }
         }
+        let mut task_seen = HashSet::new();
+        for task in &descriptor.tasks {
+            if task.kind.trim().is_empty() {
+                return Err("[[tasks]] 里的 kind 不能为空".into());
+            }
+            if !task_seen.insert(task.kind.as_str()) {
+                return Err(format!("任务类型 {:?} 声明了两次", task.kind));
+            }
+        }
+        let mut event_seen = HashSet::new();
+        for event in &descriptor.hook_events {
+            if event.name.trim().is_empty() {
+                return Err("[[hook_events]] 里的 name 不能为空".into());
+            }
+            if !event_seen.insert(event.name.as_str()) {
+                return Err(format!("hook 事件 {:?} 声明了两次", event.name));
+            }
+        }
+        let mut handler_seen = HashSet::new();
+        for handler in &descriptor.handlers {
+            if handler.name.trim().is_empty() {
+                return Err("[[handlers]] 里的 name 不能为空".into());
+            }
+            if handler.permission.trim().is_empty() {
+                return Err(format!("处理器 {:?} 没写 permission", handler.name));
+            }
+            if !handler_seen.insert(handler.name.as_str()) {
+                return Err(format!("处理器 {:?} 声明了两次", handler.name));
+            }
+        }
+        if let Some(node) = descriptor.ui_nodes.iter().find(|n| !n.starts_with("x_")) {
+            return Err(format!("ui_nodes 里的 {node:?} 不是 x_ 前缀的私有控件"));
+        }
         Ok(descriptor)
     }
 
-    /// 把权限登记进宿主（装载插件之前调用）。
+    /// 把描述文件登记进宿主（装载插件之前调用）：
+    /// - 权限：登记为已知，缺权限的报错指向它；
+    /// - hook 事件：登记投递范围；
+    /// - 任务类型、处理器名：只记名字，脚本用到而宿主没接时报错能说清
+    ///   是「没声明」还是「声明了没接」；
+    /// - `x_*` 节点：核心不渲染，只留给 `pluginkit-build check`。
     pub fn install(&self, host: &PluginHost) {
         for permission in &self.permissions {
             let functions: Vec<&str> = permission.functions.iter().map(String::as_str).collect();
             host.register_permission(&permission.name, &functions, &permission.description);
         }
+        for event in &self.hook_events {
+            host.declare_hook_event(&event.name, event.scope);
+        }
+        *crate::plugin::lock_write(&host.handles.tasks.declared_kinds) =
+            self.tasks.iter().map(|t| t.kind.clone()).collect();
+        crate::plugin::lock_write(&host.handles.handlers)
+            .declare(self.handlers.iter().map(|h| h.name.clone()));
     }
 
     /// 从插件目录向上找最近的宿主描述文件（插件目录自身不算）。这只是
@@ -102,6 +201,107 @@ functions = ["host_add"]
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    const FULL: &str = r#"
+ui_nodes = ["x_game_canvas"]
+
+[[permissions]]
+name = "platform"
+
+[[tasks]]
+kind = "http"
+description = "HTTP 请求"
+
+[[hook_events]]
+name = "game_started"
+
+[[hook_events]]
+name = "ping_back"
+scope = "addressed"
+
+[[handlers]]
+name = "library_selected"
+permission = "library"
+"#;
+
+    #[test]
+    fn parse_reads_the_full_contract() {
+        let d = HostDescriptor::parse(FULL).unwrap();
+        assert_eq!(d.tasks, [TaskKind { kind: "http".into(), description: "HTTP 请求".into() }]);
+        assert_eq!(
+            d.hook_events,
+            [
+                HookEvent { name: "game_started".into(), scope: HookScope::Broadcast },
+                HookEvent { name: "ping_back".into(), scope: HookScope::Addressed },
+            ],
+            "scope 缺省是广播"
+        );
+        assert_eq!(
+            d.handlers,
+            [HostHandler {
+                name: "library_selected".into(),
+                permission: "library".into(),
+                description: String::new(),
+            }]
+        );
+        assert_eq!(d.ui_nodes, ["x_game_canvas"]);
+    }
+
+    #[test]
+    fn parse_rejects_contract_mistakes() {
+        let err = |src: &str| HostDescriptor::parse(src).unwrap_err();
+        assert!(err("[[task]]\nkind = \"http\"\n").contains("不是合法的宿主描述文件"));
+        assert!(err("[[tasks]]\nkind = \"a\"\n[[tasks]]\nkind = \"a\"\n").contains("声明了两次"));
+        assert!(err("[[tasks]]\nkinds = \"a\"\n").contains("不是合法的宿主描述文件"));
+        assert!(err("[[hook_events]]\nname = \"x\"\nscope = \"any\"\n").contains("不是合法的宿主描述文件"));
+        assert!(err("[[handlers]]\nname = \"x\"\npermission = \"\"\n").contains("没写 permission"));
+        assert!(err("ui_nodes = [\"button\"]\n").contains("不是 x_ 前缀"));
+        assert!(HostDescriptor::parse(FULL).is_ok(), "示例布局本身要合法");
+        assert_eq!(HostDescriptor::parse("").unwrap(), HostDescriptor::default());
+    }
+
+    /// 安装后：hook 事件的投递范围生效；任务类型和处理器名进运行期报错。
+    #[test]
+    fn install_registers_scopes_and_names_for_diagnostics() {
+        let host = PluginHost::new(
+            crate::SandboxPolicy::default(),
+            crate::BreakerConfig::default(),
+        );
+        host.install_host_descriptor(&HostDescriptor::parse(FULL).unwrap());
+        assert_eq!(host.hook_scope("ping_back"), Some(HookScope::Addressed));
+        assert_eq!(host.hook_scope("game_started"), Some(HookScope::Broadcast));
+        assert!(host.permission_known("platform"));
+        assert_eq!(
+            host.host_descriptor().as_deref(),
+            Some(&HostDescriptor::parse(FULL).unwrap())
+        );
+
+        struct Noop;
+        impl crate::TaskRunner for Noop {
+            fn run(&self, _: &str, _: &serde_json::Value) -> Result<serde_json::Value, serde_json::Value> {
+                Ok(serde_json::Value::Null)
+            }
+        }
+        host.add_task_runner("other", std::sync::Arc::new(Noop));
+        host.set_host_handler(
+            "other_handler",
+            "library",
+            std::sync::Arc::new(|_: &str, _: &serde_json::Value| Ok(serde_json::Value::Null)),
+        );
+        host.load_source(
+            "id = \"p\"\nname = \"p\"\npermissions = [\"tasks\", \"library\"]\n",
+            r#"
+fn declared_task() { task_run("http", #{}); }
+fn unknown_task() { task_run("zzz", #{}); }
+fn declared_handler() { host_call("library_selected", #{}); }
+"#,
+        )
+        .unwrap();
+        let err = |f: &str| host.call_plugin_fn("p", f, &[]).unwrap_err().to_string();
+        assert!(err("declared_task").contains("在宿主描述里声明了，但宿主没有注册执行器"));
+        assert!(err("unknown_task").contains("宿主声明的类型: http"));
+        assert!(err("declared_handler").contains("宿主声明的处理器: library_selected"));
     }
 
     #[test]

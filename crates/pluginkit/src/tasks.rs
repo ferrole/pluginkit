@@ -255,6 +255,9 @@ pub(crate) struct TaskCenter {
     pub runner: RwLock<Option<Arc<dyn TaskRunner>>>,
     pub runners: RwLock<HashMap<String, Arc<dyn TaskRunner>>>,
     pub pending: Mutex<HashMap<u64, String>>,
+    /// 宿主描述文件声明的任务类型（`HostDescriptor::install`）：报错时
+    /// 区分「宿主没声明」和「声明了没接」。
+    pub declared_kinds: RwLock<Vec<String>>,
     /// 后台执行器（[`TaskExecutor`]）：任务闭包交给它跑。
     executor: RwLock<Arc<dyn TaskExecutor>>,
     /// 单插件未回投任务数上限（`SandboxPolicy::max_pending_tasks_per_plugin`）。
@@ -271,6 +274,7 @@ impl TaskCenter {
             runner: RwLock::new(None),
             runners: RwLock::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            declared_kinds: RwLock::new(Vec::new()),
             executor: RwLock::new(Arc::new(ThreadExecutor)),
             max_pending_per_plugin,
         }
@@ -334,6 +338,19 @@ impl TaskCenter {
             let has_fallback = lock_read(&self.runner).is_some();
             if !has_fallback && kinds.is_empty() {
                 return Err("宿主未注册任务执行器（set_task_runner / add_task_runner）".into());
+            }
+            // 宿主描述文件声明过的：区分「没声明」和「声明了没接」
+            let declared = lock_read(&self.declared_kinds).clone();
+            if declared.iter().any(|k| k == kind) {
+                return Err(format!(
+                    "任务类型 {kind:?} 在宿主描述里声明了，但宿主没有注册执行器"
+                ));
+            }
+            if !declared.is_empty() {
+                return Err(format!(
+                    "不支持的任务类型 {kind:?}（宿主声明的类型: {}）",
+                    declared.join(", ")
+                ));
             }
             // 报错列出可选项：脚本作者不用翻宿主源码就知道能用哪些 kind
             return Err(format!(

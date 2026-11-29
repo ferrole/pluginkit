@@ -137,7 +137,16 @@ impl PluginHost {
         }
 
         let plugin_id = manifest.id.clone();
-        let permissions = manifest.permission_set();
+        let (permissions, denied) =
+            self.effective_permissions(&plugin_id, &manifest.permission_set());
+        if !denied.is_empty() {
+            push_log(
+                &self.handles,
+                &plugin_id,
+                LogLevel::Warn,
+                &format!("宿主没有授予权限 {denied:?}，对应的宿主函数不注册"),
+            );
+        }
         // 未知权限警告：自由字符串写错（如 "stoarge"）静默等于没申请，
         // 函数不存在，插件作者只会看到难懂的 Function not found——
         // 在加载期把话说明白。宿主自定义权限经 register_permission /
@@ -211,25 +220,16 @@ impl PluginHost {
             timer,
             errors: VecDeque::new(),
             last_error: None,
+            denied,
         };
 
-        // 顶层语句先执行（全局 let 生效），再跑 plugin_init。中途失败 =
-        // 这个插件不上架，它到此为止登记的扩展点一并撤掉。
-        let inited = plugin.reset_scope().and_then(|()| {
-            if plugin.has_fn("plugin_init") {
-                plugin
-                    .call(
-                        &self.handles,
-                        &manifest,
-                        self.policy.call_timeout,
-                        "plugin_init",
-                        &[],
-                    )
-                    .map_err(|e| PluginError::Runtime(format!("plugin_init 失败: {e}")))
-            } else {
-                Ok(serde_json::Value::Null)
-            }
-        });
+        // 顶层语句先执行（全局 let 生效），再跑版本迁移钩子，最后
+        // plugin_init。中途失败 = 这个插件不上架，它到此为止登记的扩展点
+        // 一并撤掉。
+        let inited = plugin
+            .reset_scope()
+            .and_then(|()| self.run_migrate(&mut plugin, &manifest))
+            .and_then(|()| self.run_init(&mut plugin, &manifest));
         if let Err(e) = inited {
             lock_write(&self.handles.registry).remove_plugin(&plugin_id);
             return Err(e);
@@ -309,6 +309,16 @@ impl PluginHost {
         let slot = self
             .slot(plugin_id)
             .ok_or_else(|| PluginError::NotLoaded(plugin_id.into()))?;
+        {
+            let mut exec = lock(&slot.exec);
+            notify_disabled(
+                &self.handles,
+                &slot.manifest,
+                &mut exec,
+                self.policy.call_timeout,
+                reason,
+            );
+        }
         lock_write(&self.handles.registry).remove_plugin(plugin_id);
         *lock_write(&slot.state) = PluginState::Disabled {
             reason: reason.to_string(),
@@ -333,20 +343,9 @@ impl PluginHost {
             .ok_or_else(|| PluginError::NotLoaded(plugin_id.into()))?;
         let mut exec = lock(&slot.exec);
         // 中途失败同装载：留在禁用态，这次重登记的扩展点撤掉。
-        let inited = exec.reset_scope().and_then(|()| {
-            if exec.has_fn("plugin_init") {
-                exec.call(
-                    &self.handles,
-                    &slot.manifest,
-                    self.policy.call_timeout,
-                    "plugin_init",
-                    &[],
-                )
-                .map_err(|e| PluginError::Runtime(format!("plugin_init 失败: {e}")))
-            } else {
-                Ok(serde_json::Value::Null)
-            }
-        });
+        let inited = exec
+            .reset_scope()
+            .and_then(|()| self.run_init(&mut exec, &slot.manifest));
         if let Err(e) = inited {
             lock_write(&self.handles.registry).remove_plugin(plugin_id);
             return Err(e);
@@ -475,6 +474,122 @@ impl PluginHost {
             crate::sign::SignatureStatus::Valid => Ok(()),
             status => Err(signature_error(dir.to_path_buf(), status)),
         }
+    }
+}
+
+impl PluginHost {
+    /// 跑 plugin_init（装载、重新启用、按新授权集重启共用）。没定义就跳过。
+    fn run_init(
+        &self,
+        exec: &mut LoadedPlugin,
+        manifest: &PluginManifest,
+    ) -> Result<(), PluginError> {
+        if !exec.has_fn("plugin_init") {
+            return Ok(());
+        }
+        exec.call(
+            &self.handles,
+            manifest,
+            self.policy.call_timeout,
+            "plugin_init",
+            &[],
+        )
+        .map(|_| ())
+        .map_err(|e| PluginError::Runtime(format!("plugin_init 失败: {e}")))
+    }
+
+    /// 版本迁移钩子：插件定义了 `plugin_migrate(from)`，且上次记录的版本
+    /// 与当前不同（首次安装时 from 是 `()`）时，在 plugin_init 之前调用。
+    /// 成功后把当前版本记进插件私有存储的保留键 `sys.version`。出错的
+    /// 插件不上架。
+    fn run_migrate(
+        &self,
+        exec: &mut LoadedPlugin,
+        manifest: &PluginManifest,
+    ) -> Result<(), PluginError> {
+        const VERSION_KEY: &str = "sys.version";
+        if !exec.has_fn("plugin_migrate") {
+            return Ok(());
+        }
+        let ns = (manifest.id.clone(), VERSION_KEY.to_string());
+        let current = serde_json::json!(manifest.version);
+        let previous = lock(&self.handles.storage).get(&ns);
+        if previous.as_ref() == Some(&current) {
+            return Ok(());
+        }
+        exec.call(
+            &self.handles,
+            manifest,
+            self.policy.call_timeout,
+            "plugin_migrate",
+            &[previous.unwrap_or(serde_json::Value::Null)],
+        )
+        .map(|_| ())
+        .map_err(|e| PluginError::Runtime(format!("plugin_migrate 失败: {e}")))?;
+        lock(&self.handles.storage).set(ns, current);
+        Ok(())
+    }
+
+    /// 按当前授权集重启插件：重建引擎（宿主函数按新权限集注册）。原本
+    /// 活跃的重新跑顶层 + plugin_init 并重新登记扩展点；原本禁用的只换
+    /// 引擎，保持禁用。重新初始化失败时插件留在禁用态。
+    pub(crate) fn restart(&self, plugin_id: &str) -> Result<(), PluginError> {
+        let slot = self
+            .slot(plugin_id)
+            .ok_or_else(|| PluginError::NotLoaded(plugin_id.to_string()))?;
+        let was_active = *lock_read(&slot.state) == PluginState::Active;
+        lock_write(&self.handles.registry).remove_plugin(plugin_id);
+        let (permissions, denied) =
+            self.effective_permissions(plugin_id, &slot.manifest.permission_set());
+        let timer = Arc::new(crate::plugin::EngineTimer::new());
+        let engine = crate::host_api::build_engine(
+            &self.policy,
+            &slot.manifest,
+            &permissions,
+            &self.handles,
+            &timer,
+        );
+        let mut exec = lock(&slot.exec);
+        exec.engine = engine;
+        exec.timer = timer;
+        exec.denied = denied;
+        if !was_active {
+            return Ok(());
+        }
+        let inited = exec
+            .reset_scope()
+            .and_then(|()| self.run_init(&mut exec, &slot.manifest));
+        if let Err(e) = inited {
+            lock_write(&self.handles.registry).remove_plugin(plugin_id);
+            *lock_write(&slot.state) = PluginState::Disabled {
+                reason: format!("授权变更后重新初始化失败: {e}"),
+            };
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// 禁用前通知插件：`plugin_disable(reason)`（可选）让它把内存里的状态
+/// 存进 storage。best-effort，出错只记日志。
+pub(crate) fn notify_disabled(
+    handles: &HostHandles,
+    manifest: &PluginManifest,
+    exec: &mut LoadedPlugin,
+    timeout: Option<std::time::Duration>,
+    reason: &str,
+) {
+    if !exec.has_fn("plugin_disable") {
+        return;
+    }
+    if let Err(e) = exec.call(
+        handles,
+        manifest,
+        timeout,
+        "plugin_disable",
+        &[serde_json::json!(reason)],
+    ) {
+        tracing::warn!(target: "pluginkit", plugin = manifest.id, error = %e, "plugin_disable 出错（忽略，继续禁用）");
     }
 }
 

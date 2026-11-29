@@ -6,7 +6,7 @@
 //! 插件表 → 插件执行锁 → 各张共享表（注册表/存储/日志…）；脚本从不在
 //! 持有表锁时运行，所以没有环。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -28,7 +28,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use loader::signature_error;
+pub(crate) use loader::{notify_disabled, signature_error};
 
 #[derive(Debug, Clone)]
 pub enum HostEvent {
@@ -151,6 +151,8 @@ impl PluginHost {
                 engine_hooks: RwLock::new(Vec::new()),
                 host_permissions: RwLock::new(Default::default()),
                 extension_kinds: RwLock::new(HashMap::new()),
+                grants: RwLock::new(HashMap::new()),
+                descriptor: RwLock::new(None),
             }),
             policy,
             require_signed: AtomicBool::new(require_signed),
@@ -233,6 +235,75 @@ impl PluginHost {
     /// 权限不必在这里登记（[`Self::set_host_handler`] 自动视为已知）。
     pub fn register_permission(&self, permission: &str, functions: &[&str], description: &str) {
         lock_write(&self.handles.host_permissions).register(permission, functions, description);
+    }
+
+    /// 设置插件的授权集（用户批准的权限）。`None` = 清单申请的全部授予。
+    /// 引擎按「申请 ∩ 授权」构建，没授予的权限对应的宿主函数不存在。
+    /// 对已加载的插件立即生效：重建引擎，活跃的重新初始化，禁用的只换
+    /// 引擎；没加载的在下一次装载时生效。重新初始化失败时插件留在
+    /// 禁用态，错误原样返回。
+    pub fn set_plugin_grants(
+        &self,
+        plugin_id: &str,
+        granted: Option<HashSet<String>>,
+    ) -> Result<(), PluginError> {
+        {
+            let mut grants = lock_write(&self.handles.grants);
+            match granted {
+                Some(set) => {
+                    grants.insert(plugin_id.to_string(), set);
+                }
+                None => {
+                    grants.remove(plugin_id);
+                }
+            }
+        }
+        if self.slot(plugin_id).is_some() {
+            self.restart(plugin_id)?;
+        }
+        Ok(())
+    }
+
+    /// 插件的授权集；没设置过返回 None（全部授予）。
+    pub fn plugin_grants(&self, plugin_id: &str) -> Option<HashSet<String>> {
+        lock_read(&self.handles.grants).get(plugin_id).cloned()
+    }
+
+    /// 清单申请了、但授权集没给的权限（按名排序）。没授予的权限对应的
+    /// 宿主函数不存在，脚本调用时的报错会指到这里。
+    pub fn denied_permissions(&self, plugin_id: &str) -> Vec<String> {
+        self.slot(plugin_id)
+            .map(|s| lock(&s.exec).denied.clone())
+            .unwrap_or_default()
+    }
+
+    /// 清单申请的权限里实际生效的那部分：没设授权集就是全部，设了取
+    /// 「申请 ∩ 授权」。第二个返回值是被拒的权限（按名排序）。
+    pub(crate) fn effective_permissions(
+        &self,
+        plugin_id: &str,
+        requested: &HashSet<String>,
+    ) -> (HashSet<String>, Vec<String>) {
+        let Some(granted) = lock_read(&self.handles.grants).get(plugin_id).cloned() else {
+            return (requested.clone(), Vec::new());
+        };
+        let mut denied: Vec<String> = requested.difference(&granted).cloned().collect();
+        denied.sort();
+        let effective = requested.intersection(&granted).cloned().collect();
+        (effective, denied)
+    }
+
+    /// 安装宿主描述文件（装载插件之前调用）：权限、hook 事件的投递范围
+    /// 立即生效；任务类型、`host_call` 处理器、`x_*` 节点记下名字，供
+    /// 运行期报错和文档生成用。重复安装以后一次为准。
+    pub fn install_host_descriptor(&self, descriptor: &crate::HostDescriptor) {
+        descriptor.install(self);
+        *lock_write(&self.handles.descriptor) = Some(Arc::new(descriptor.clone()));
+    }
+
+    /// 已安装的宿主描述文件。
+    pub fn host_descriptor(&self) -> Option<Arc<crate::HostDescriptor>> {
+        lock_read(&self.handles.descriptor).clone()
     }
 
     /// 权限是否已知：内置表或宿主登记过的。
@@ -562,6 +633,13 @@ impl PluginHost {
                 "熔断：窗口 {:?} 内 {} 次运行错误（最近: {err}）",
                 self.breaker.window,
                 exec.errors.len()
+            );
+            notify_disabled(
+                &self.handles,
+                &slot.manifest,
+                exec,
+                self.policy.call_timeout,
+                &reason,
             );
             lock_write(&self.handles.registry).remove_plugin(plugin_id);
             *lock_write(&slot.state) = PluginState::Disabled {

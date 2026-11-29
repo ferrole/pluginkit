@@ -268,7 +268,7 @@ fn main() {
         }
     };
     if let Some((path, descriptor)) = &descriptor {
-        descriptor.install(&host);
+        host.install_host_descriptor(descriptor);
         eprintln!("宿主描述: {}", path.display());
     }
 

@@ -23,6 +23,8 @@ pub type HostHandlerFn = Arc<dyn Fn(&str, &Value) -> Result<Value, String> + Sen
 pub struct HandlerTable {
     /// name → (permission, func)
     handlers: HashMap<String, (String, HostHandlerFn)>,
+    /// 宿主描述文件声明的处理器名（`HostDescriptor::install`）。
+    declared: Vec<String>,
 }
 
 impl HandlerTable {
@@ -33,6 +35,11 @@ impl HandlerTable {
 
     pub fn remove(&mut self, name: &str) {
         self.handlers.remove(name);
+    }
+
+    /// 记下宿主描述文件声明的处理器名（`HostDescriptor::install`）。
+    pub fn declare(&mut self, names: impl IntoIterator<Item = String>) {
+        self.declared = names.into_iter().collect();
     }
 
     /// 解析调用目标：处理器存在且插件权限集含它的 permission，返回函数
@@ -46,7 +53,16 @@ impl HandlerTable {
         let (permission, func) = self
             .handlers
             .get(name)
-            .ok_or_else(|| format!("宿主处理器 {name:?} 不存在"))?;
+            .ok_or_else(|| {
+                if self.declared.is_empty() {
+                    format!("宿主处理器 {name:?} 不存在")
+                } else {
+                    format!(
+                        "宿主处理器 {name:?} 不存在（宿主声明的处理器: {}）",
+                        self.declared.join(", ")
+                    )
+                }
+            })?;
         if !permissions.contains(permission) {
             return Err(format!(
                 "缺少权限 {permission:?}（manifest 未申请，无法调用 {name:?}）"

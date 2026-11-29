@@ -815,6 +815,98 @@ fn scan_register_issues(text: &str, defined: &HashSet<String>) -> Vec<String> {
     issues
 }
 
+/// 某宿主函数全部调用点里第一个字符串字面量（`task_run("http", …)` 的
+/// "http"）。`text` 须保留字符串内容、去掉注释（`strip_src(src, true)`）。
+fn called_string_args(text: &str, name: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let needle: Vec<char> = name.chars().collect();
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= chars.len() {
+        // 词边界：前后都不是标识符成分（防 storage_get 匹配到 storage_get_or）
+        let hit = chars[i..i + needle.len()] == needle[..]
+            && (i == 0 || !ident(chars[i - 1]))
+            && !chars[i + needle.len()..].first().is_some_and(|c| ident(*c));
+        if !hit {
+            i += 1;
+            continue;
+        }
+        // 函数名和括号之间可以有空白（`task_run ("cdn", …)`）
+        let open = i + needle.len();
+        let Some(open) = (open..chars.len()).find(|j| !chars[*j].is_whitespace()) else {
+            break;
+        };
+        if chars[open] != '(' {
+            i += needle.len();
+            continue;
+        }
+        match extract_call_region(&chars, open) {
+            Some((close, region)) => {
+                if let Some(first) = extract_string_literals(&region).first() {
+                    out.push(first.clone());
+                }
+                i = close + 1;
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// 按宿主描述文件校验脚本用到的宿主契约：`task_run` 的类型、`host_call`
+/// 的处理器、hook 事件、`x_*` 节点。返回（是否必然出错, 说明）：任务类型
+/// 和处理器写错运行期一定报错；hook 事件和 `x_*` 节点写错只是收不到事件
+/// 或画出错误占位。
+fn scan_contract_issues(text: &str, descriptor: &HostDescriptor) -> Vec<(bool, String)> {
+    let mut issues: Vec<(bool, String)> = Vec::new();
+    let tasks: Vec<&str> = descriptor.tasks.iter().map(|t| t.kind.as_str()).collect();
+    let handlers: Vec<&str> = descriptor.handlers.iter().map(|h| h.name.as_str()).collect();
+    let mut events: Vec<&str> = pluginkit::builtin_hook_events()
+        .map(|(name, _)| name)
+        .collect();
+    events.extend(descriptor.hook_events.iter().map(|e| e.name.as_str()));
+    for kind in called_string_args(text, "task_run") {
+        if !tasks.contains(&kind.as_str()) {
+            issues.push((
+                true,
+                format!("task_run 的类型 {kind:?} 不在宿主声明的任务类型里（声明: {tasks:?}）"),
+            ));
+        }
+    }
+    for name in called_string_args(text, "host_call") {
+        if !handlers.contains(&name.as_str()) {
+            issues.push((
+                true,
+                format!("host_call 的处理器 {name:?} 不在宿主声明的处理器里（声明: {handlers:?}）"),
+            ));
+        }
+    }
+    for event in called_string_args(text, "register_hook") {
+        if !events.contains(&event.as_str()) {
+            issues.push((
+                false,
+                format!("hook 事件 {event:?} 不在宿主声明的事件里（宿主可能永远不会触发它）"),
+            ));
+        }
+    }
+    let nodes: Vec<&str> = descriptor.ui_nodes.iter().map(String::as_str).collect();
+    for node in extract_string_literals(text)
+        .into_iter()
+        .filter(|s| s.starts_with("x_"))
+    {
+        if !nodes.contains(&node.as_str()) {
+            issues.push((
+                false,
+                format!("描述树里的 {node:?} 节点宿主没有声明（会画错误占位）"),
+            ));
+        }
+    }
+    issues.sort();
+    issues.dedup();
+    issues
+}
+
 fn cmd_check(args: &[String]) -> Result<(), String> {
     let (positional, opts) = parse_opts(args);
     let dir = Path::new(positional.as_deref().ok_or("缺少 plugin_dir 参数")?);
@@ -1075,6 +1167,31 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
                     rep.warn(&format!("register_* handler 校验（启发式）: {issue}"));
                 }
             }
+            // -- 宿主契约：task_run 类型 / host_call 处理器 / hook 事件 /
+            //    x_* 节点。没有宿主描述文件时无从校验，如实说明--
+            match &descriptor {
+                Some((_, d)) => {
+                    let contract = scan_contract_issues(&strip_src(src, true), d);
+                    let mut hard = 0;
+                    for (is_error, issue) in &contract {
+                        if *is_error {
+                            hard += 1;
+                            rep.fail(&format!("宿主契约: {issue}"));
+                        } else {
+                            rep.warn(&format!("宿主契约: {issue}"));
+                        }
+                    }
+                    if hard == 0 {
+                        rep.ok("宿主契约: task_run / host_call 调用均在宿主声明内");
+                    }
+                    if contract.iter().all(|(is_error, _)| *is_error) {
+                        rep.ok("宿主契约: hook 事件与 x_* 节点均在宿主声明内");
+                    }
+                }
+                None => rep.ok(
+                    "宿主契约（跳过：没有宿主描述文件，任务类型 / host_call / hook 事件 / x_* 节点未校验）",
+                ),
+            }
         }
         (None, pluginkit::manifest::Distribution::Grain) => {
             rep.ok("文本启发式（跳过：grain 模式无本地源码，产物已过验证器）");
@@ -1103,6 +1220,76 @@ mod tests {
             .map(|name| format!("[[permissions]]\nname = \"{name}\"\n"))
             .collect();
         (PathBuf::from(path), HostDescriptor::parse(&src).unwrap())
+    }
+
+    const DESCRIPTOR: &str = r#"
+ui_nodes = ["x_game_canvas"]
+
+[[tasks]]
+kind = "http"
+
+[[hook_events]]
+name = "game_started"
+
+[[handlers]]
+name = "library_selected"
+permission = "library"
+"#;
+
+    #[test]
+    fn called_string_args_takes_first_literal_of_each_call() {
+        let text = strip_src(
+            r#"
+                // task_run("commented", #{})
+                fn a() { task_run("http", #{ url: "x(" }); }
+                fn b() { task_run ("cdn", #{}, "tag"); my_task_run("nope", #{}); }
+                fn c() { host_call("library_selected", #{ name: "task_run(\"x\")" }); }
+            "#,
+            true,
+        );
+        assert_eq!(called_string_args(&text, "task_run"), ["http", "cdn"]);
+        assert_eq!(
+            called_string_args(&text, "host_call"),
+            ["library_selected"]
+        );
+        assert!(called_string_args(&text, "nope").is_empty());
+    }
+
+    #[test]
+    fn contract_issues_split_certain_errors_from_soft_ones() {
+        let d = HostDescriptor::parse(DESCRIPTOR).unwrap();
+        let ok = r#"
+            fn a() { task_run("http", #{}); }
+            fn b() { host_call("library_selected", #{}); }
+            fn init() { register_hook("game_started", "on"); register_hook("ui_event", "ui"); }
+            fn tree() { #{ type: "x_game_canvas", id: "c" }; }
+        "#;
+        assert!(scan_contract_issues(&strip_src(ok, true), &d).is_empty());
+
+        let bad = r#"
+            fn a() { task_run("cdn", #{}); task_run("cdn", #{}); }
+            fn b() { host_call("nope", #{}); }
+            fn init() { register_hook("game_startedd", "on"); }
+            fn tree() { #{ type: "x_ghost", id: "g" }; }
+        "#;
+        let issues = scan_contract_issues(&strip_src(bad, true), &d);
+        let hard: Vec<&str> = issues
+            .iter()
+            .filter(|(e, _)| *e)
+            .map(|(_, m)| m.as_str())
+            .collect();
+        assert_eq!(hard.len(), 2, "cdn 重复调用只报一次: {hard:?}");
+        assert!(hard.iter().any(|m| m.contains(r#""cdn""#)));
+        assert!(hard.iter().any(|m| m.contains("不在宿主声明的任务类型里")));
+        assert!(hard.iter().any(|m| m.contains(r#""nope""#)));
+        let soft: Vec<&str> = issues
+            .iter()
+            .filter(|(e, _)| !*e)
+            .map(|(_, m)| m.as_str())
+            .collect();
+        assert_eq!(soft.len(), 2, "{soft:?}");
+        assert!(soft.iter().any(|m| m.contains("game_startedd")));
+        assert!(soft.iter().any(|m| m.contains("x_ghost")));
     }
 
     #[test]

@@ -352,6 +352,50 @@ impl PluginManifest {
     }
 }
 
+/// 两份清单的权限差异。插件升级时宿主据此决定要不要让用户重新确认：
+/// [`crate::PluginHost::set_plugin_grants`] 存的授权集不会自动跟随新增的
+/// 权限，新权限默认是没授予的。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PermissionDiff {
+    /// 新版本新增申请的权限（按新清单里的顺序）。
+    pub permissions_added: Vec<String>,
+    /// 新版本不再申请的权限。
+    pub permissions_removed: Vec<String>,
+    /// 新版本新增的出站地址声明。
+    pub net_urls_added: Vec<String>,
+}
+
+impl PermissionDiff {
+    /// 新版本要的比旧版本多（权限或出站地址）。
+    pub fn is_expansion(&self) -> bool {
+        !self.permissions_added.is_empty() || !self.net_urls_added.is_empty()
+    }
+}
+
+/// 比较升级前后的两份清单，见 [`PermissionDiff`]。
+pub fn permission_diff(old: &PluginManifest, new: &PluginManifest) -> PermissionDiff {
+    PermissionDiff {
+        permissions_added: new
+            .permissions
+            .iter()
+            .filter(|p| !old.permissions.contains(p))
+            .cloned()
+            .collect(),
+        permissions_removed: old
+            .permissions
+            .iter()
+            .filter(|p| !new.permissions.contains(p))
+            .cloned()
+            .collect(),
+        net_urls_added: new
+            .net_urls
+            .iter()
+            .filter(|u| !old.net_urls.contains(u))
+            .cloned()
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

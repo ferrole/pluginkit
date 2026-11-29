@@ -172,17 +172,30 @@ pub(crate) struct HostHandles {
     /// 宿主登记的扩展点种类：kind → 登记它所需的权限
     /// （`PluginHost::register_extension_kind`）。
     pub extension_kinds: RwLock<HashMap<String, String>>,
+    /// 各插件的授权集：插件 id → 用户批准的权限。没登记 = 清单申请的
+    /// 全部授予；登记了就按「申请 ∩ 授权」构建引擎
+    /// （`PluginHost::set_plugin_grants`）。
+    pub grants: RwLock<HashMap<String, std::collections::HashSet<String>>>,
+    /// 宿主安装过的描述文件（`PluginHost::install_host_descriptor`）。
+    pub descriptor: RwLock<Option<Arc<crate::HostDescriptor>>>,
 }
 
 /// hook 事件的投递范围。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum HookScope {
     /// 广播：`call_hook` 发给全部订阅者。宿主生命周期事件属于这一类。
+    #[default]
     Broadcast,
     /// 定向：事件只属于一个插件（`ui_event`、`modal_closed`、`toast_action`、
     /// `config_changed`）。须经 [`crate::PluginHost::call_hook_to`] 指明归属
     /// 插件，`call_hook` 对它拒绝投递。
     Addressed,
+}
+
+/// pluginkit 自带语义的 hook 事件及其投递范围（`pluginkit-build check` 用）。
+pub fn builtin_hook_events() -> impl Iterator<Item = (&'static str, HookScope)> {
+    DEFAULT_HOOK_EVENTS.iter().copied()
 }
 
 /// 宿主默认已知的 hook 事件及其投递范围（嵌入方可在加载插件前经
@@ -191,8 +204,7 @@ pub enum HookScope {
 /// 等于让别的插件读到它的界面数据和配置改动。
 /// 游戏生命周期/库扫描事件（game_started 等）对游戏宿主是通用语义，触发点
 /// 由嵌入方自定。
-pub(crate) fn default_known_events() -> BTreeMap<String, HookScope> {
-    [
+const DEFAULT_HOOK_EVENTS: &[(&str, HookScope)] = &[
         ("startup", HookScope::Broadcast),
         ("ui_event", HookScope::Addressed),
         ("modal_closed", HookScope::Addressed),
@@ -203,10 +215,13 @@ pub(crate) fn default_known_events() -> BTreeMap<String, HookScope> {
         ("rom_added", HookScope::Broadcast),
         // 配置改动（宿主设置界面写入后回投；payload 带 plugin/key/value）
         ("config_changed", HookScope::Addressed),
-    ]
-    .into_iter()
-    .map(|(name, scope)| (name.to_string(), scope))
-    .collect()
+    ];
+
+pub(crate) fn default_known_events() -> BTreeMap<String, HookScope> {
+    DEFAULT_HOOK_EVENTS
+        .iter()
+        .map(|(name, scope)| (name.to_string(), *scope))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,6 +252,9 @@ pub(crate) struct LoadedPlugin {
     pub(crate) errors: VecDeque<Instant>,
     /// 最近一次运行错误全文（详情页展示；加载/重载时清空）。
     pub(crate) last_error: Option<String>,
+    /// 清单申请了、但宿主授权集没给的权限（按名排序）。引擎按剩余权限
+    /// 构建，这些权限对应的宿主函数不存在。
+    pub(crate) denied: Vec<String>,
 }
 
 impl LoadedPlugin {
@@ -272,7 +290,9 @@ impl LoadedPlugin {
                     _ => None,
                 };
                 if let Some(msg) = msg_ref {
-                    if let Some(hint) = missing_fn_permission_hint(msg, manifest, handles) {
+                    if let Some(hint) =
+                        missing_fn_permission_hint(msg, manifest, handles, &self.denied)
+                    {
                         msg.push_str(&hint);
                     }
                     // grain 产物已知的 FN_PTR 边界：闭包传给原生高阶函数
@@ -322,17 +342,26 @@ pub fn script_err(msg: impl Into<String>) -> Box<rhai::EvalAltResult> {
 
 /// "Function not found" 的权限诊断：rhai 报错的签名形如 `foo (…)`，
 /// 取函数名反查能力表（内置 + 宿主登记）；插件确实缺该权限时给出可
-/// 直接行动的提示。
+/// 直接行动的提示——清单没申请和宿主没授予是两种不同的修法，分开说。
 fn missing_fn_permission_hint(
     signature: &str,
     manifest: &PluginManifest,
     handles: &HostHandles,
+    denied: &[String],
 ) -> Option<String> {
     let name = signature.split(['(', ' ']).next()?.trim();
     let host = lock_read(&handles.host_permissions);
     // 权限已申请仍找不到：是真没定义，别误导
-    let permission = crate::capabilities::required_permission(&host, name)
-        .filter(|permission| !manifest.permission_set().contains(*permission))?;
+    let permission = crate::capabilities::required_permission(&host, name)?;
+    if denied.iter().any(|p| p == permission) {
+        return Some(format!(
+            "；{name:?} 是宿主 API，需要 {permission:?} 权限，但宿主没有把它授予本插件"
+        ));
+    }
+    // 权限已申请也已授予仍找不到：是真没定义，别误导
+    if manifest.permission_set().contains(permission) {
+        return None;
+    }
     Some(format!(
         "；{name:?} 是宿主 API，需要 manifest permissions 申请 {permission:?} 权限"
     ))
