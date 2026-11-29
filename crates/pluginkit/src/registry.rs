@@ -137,13 +137,44 @@ impl Registry {
         Self::default()
     }
 
-    /// 注册命令；命令名冲突返回 false（脚本侧收到错误）。
-    pub fn add_command(&mut self, entry: CommandEntry) -> bool {
-        if self.commands.contains_key(&entry.name) {
-            return false;
+    /// 登记用的全局唯一 id。`owner` 返回某 id 当前的归属插件：
+    /// - 没被占用：沿用原 id；
+    /// - 被别的插件占用：改成 `<id>@<插件 id>`（仍被占用就追加 `#2`、`#3`…），
+    ///   登记照样成功——独立作者的插件撞名不该导致装不上；
+    /// - 被自己占用：返回 None，同一插件重复登记同一个 id 是脚本错误。
+    fn qualified_id(
+        owner: impl Fn(&str) -> Option<String>,
+        id: &str,
+        plugin_id: &str,
+    ) -> Option<(String, bool)> {
+        match owner(id) {
+            None => Some((id.to_string(), false)),
+            Some(owner) if owner == plugin_id => None,
+            Some(_) => {
+                let base = format!("{id}@{plugin_id}");
+                let mut candidate = base.clone();
+                let mut n = 1;
+                while owner(&candidate).is_some() {
+                    n += 1;
+                    candidate = format!("{base}#{n}");
+                }
+                Some((candidate, true))
+            }
         }
-        self.commands.insert(entry.name.clone(), entry);
-        true
+    }
+
+    /// 登记命令，返回最终采用的命令名及是否因撞名改过（见
+    /// [`Self::qualified_id`]）。自己重复登记返回 Err。
+    pub fn add_command(&mut self, mut entry: CommandEntry) -> Result<(String, bool), String> {
+        let (name, renamed) = Self::qualified_id(
+            |n| self.commands.get(n).map(|e| e.plugin_id.clone()),
+            &entry.name,
+            &entry.plugin_id,
+        )
+        .ok_or_else(|| format!("命令名 {:?} 已被注册", entry.name))?;
+        entry.name = name.clone();
+        self.commands.insert(name.clone(), entry);
+        Ok((name, renamed))
     }
 
     pub fn command(&self, name: &str) -> Option<&CommandEntry> {
@@ -154,33 +185,46 @@ impl Registry {
         self.menus.push(entry);
     }
 
-    /// 注册面板；panel id 全局唯一（描述树事件的 panel 字段按 id 路由，
-    /// 重名会导致事件双路由），冲突返回 false。
-    pub fn add_panel(&mut self, entry: PanelEntry) -> bool {
-        if self.panels.iter().any(|p| p.id == entry.id) {
-            return false;
-        }
+    /// 登记面板，返回最终采用的 id 及是否因撞名改过（见
+    /// [`Self::qualified_id`]）。自己重复登记返回 Err。
+    pub fn add_panel(&mut self, mut entry: PanelEntry) -> Result<(String, bool), String> {
+        let (id, renamed) = Self::qualified_id(
+            |i| self.panels.iter().find(|p| p.id == i).map(|p| p.plugin_id.clone()),
+            &entry.id,
+            &entry.plugin_id,
+        )
+        .ok_or_else(|| format!("面板 id {:?} 已被注册", entry.id))?;
+        entry.id = id.clone();
         self.panels.push(entry);
-        true
+        Ok((id, renamed))
     }
 
-    /// 注册弹窗；modal id 全局唯一，冲突返回 false。
-    pub fn add_modal(&mut self, entry: ModalEntry) -> bool {
-        if self.modals.iter().any(|m| m.id == entry.id) {
-            return false;
-        }
+    /// 登记弹窗，返回最终采用的 id 及是否因撞名改过（见
+    /// [`Self::qualified_id`]）。自己重复登记返回 Err。
+    pub fn add_modal(&mut self, mut entry: ModalEntry) -> Result<(String, bool), String> {
+        let (id, renamed) = Self::qualified_id(
+            |i| self.modals.iter().find(|m| m.id == i).map(|m| m.plugin_id.clone()),
+            &entry.id,
+            &entry.plugin_id,
+        )
+        .ok_or_else(|| format!("modal id {:?} 已被注册", entry.id))?;
+        entry.id = id.clone();
         self.modals.push(entry);
-        true
+        Ok((id, renamed))
     }
 
-    /// 注册平铺页面；page id 全局唯一（同 modal：事件按 id 路由），冲突
-    /// 返回 false。
-    pub fn add_page(&mut self, entry: PageEntry) -> bool {
-        if self.pages.iter().any(|p| p.id == entry.id) {
-            return false;
-        }
+    /// 登记平铺页面，返回最终采用的 id 及是否因撞名改过（见
+    /// [`Self::qualified_id`]）。自己重复登记返回 Err。
+    pub fn add_page(&mut self, mut entry: PageEntry) -> Result<(String, bool), String> {
+        let (id, renamed) = Self::qualified_id(
+            |i| self.pages.iter().find(|p| p.id == i).map(|p| p.plugin_id.clone()),
+            &entry.id,
+            &entry.plugin_id,
+        )
+        .ok_or_else(|| format!("page id {:?} 已被注册", entry.id))?;
+        entry.id = id.clone();
         self.pages.push(entry);
-        true
+        Ok((id, renamed))
     }
 
     pub fn page_of(&self, id: &str) -> Option<&PageEntry> {
@@ -191,14 +235,26 @@ impl Registry {
         &self.pages
     }
 
-    /// 注册游戏 chrome 槽位；id 全局唯一（多插件抢同一槽位会造成 chrome
-    /// 双渲染），冲突返回 false。
-    pub fn add_game_chrome(&mut self, entry: GameChromeEntry) -> bool {
-        if self.game_chromes.iter().any(|c| c.id == entry.id) {
-            return false;
-        }
+    /// 登记游戏 chrome 槽位，返回最终采用的 id 及是否因撞名改过（见
+    /// [`Self::qualified_id`]）。自己重复登记返回 Err。
+    pub fn add_game_chrome(
+        &mut self,
+        mut entry: GameChromeEntry,
+    ) -> Result<(String, bool), String> {
+        let (id, renamed) = Self::qualified_id(
+            |i| {
+                self.game_chromes
+                    .iter()
+                    .find(|c| c.id == i)
+                    .map(|c| c.plugin_id.clone())
+            },
+            &entry.id,
+            &entry.plugin_id,
+        )
+        .ok_or_else(|| format!("game chrome id {:?} 已被注册", entry.id))?;
+        entry.id = id.clone();
         self.game_chromes.push(entry);
-        true
+        Ok((id, renamed))
     }
 
     pub fn game_chrome_of(&self, id: &str) -> Option<&GameChromeEntry> {
@@ -209,14 +265,26 @@ impl Registry {
         &self.game_chromes
     }
 
-    /// 注册游戏库列表视图；id 全局唯一（设置页切换与 `__page` 事件路由
-    /// 都按 id 定位），冲突返回 false。
-    pub fn add_library_view(&mut self, entry: LibraryViewEntry) -> bool {
-        if self.library_views.iter().any(|v| v.id == entry.id) {
-            return false;
-        }
+    /// 登记游戏库列表视图，返回最终采用的 id 及是否因撞名改过（见
+    /// [`Self::qualified_id`]）。自己重复登记返回 Err。
+    pub fn add_library_view(
+        &mut self,
+        mut entry: LibraryViewEntry,
+    ) -> Result<(String, bool), String> {
+        let (id, renamed) = Self::qualified_id(
+            |i| {
+                self.library_views
+                    .iter()
+                    .find(|v| v.id == i)
+                    .map(|v| v.plugin_id.clone())
+            },
+            &entry.id,
+            &entry.plugin_id,
+        )
+        .ok_or_else(|| format!("库视图 id {:?} 已被注册", entry.id))?;
+        entry.id = id.clone();
         self.library_views.push(entry);
-        true
+        Ok((id, renamed))
     }
 
     pub fn library_view_of(&self, id: &str) -> Option<&LibraryViewEntry> {
@@ -244,19 +312,33 @@ impl Registry {
         self.hooks.iter().filter(|h| h.event == event).collect()
     }
 
-    /// 登记一条宿主自定义扩展点。带 id 的登记在种类内全局唯一，冲突
-    /// 返回 false（脚本侧收到错误）；匿名登记可重复。
-    pub fn add_extension(&mut self, entry: ExtensionEntry) -> bool {
-        let taken = !entry.id.is_empty()
-            && self
-                .extensions
-                .iter()
-                .any(|e| e.kind == entry.kind && e.id == entry.id);
-        if taken {
-            return false;
+    /// 登记一条宿主自定义扩展点，返回最终采用的 id 及是否因撞名改过（见
+    /// [`Self::qualified_id`]）。匿名登记（id 为空）可重复，返回空 id。
+    /// 带 id 的登记在同一插件内重复返回 Err。
+    pub fn add_extension(&mut self, mut entry: ExtensionEntry) -> Result<(String, bool), String> {
+        if entry.id.is_empty() {
+            self.extensions.push(entry);
+            return Ok((String::new(), false));
         }
+        let (id, renamed) = Self::qualified_id(
+            |i| {
+                self.extensions
+                    .iter()
+                    .find(|e| e.kind == entry.kind && e.id == i)
+                    .map(|e| e.plugin_id.clone())
+            },
+            &entry.id,
+            &entry.plugin_id,
+        )
+        .ok_or_else(|| {
+            format!(
+                "扩展点 {:?} 的 id {:?} 已被注册",
+                entry.kind, entry.id
+            )
+        })?;
+        entry.id = id.clone();
         self.extensions.push(entry);
-        true
+        Ok((id, renamed))
     }
 
     /// 某种类的全部登记（按注册顺序）。
@@ -323,11 +405,13 @@ mod tests {
     #[test]
     fn remove_plugin_clears_all() {
         let mut r = Registry::new();
-        assert!(r.add_command(CommandEntry {
-            plugin_id: "a".into(),
-            name: "go".into(),
-            fn_name: "on_go".into(),
-        }));
+        assert!(r
+            .add_command(CommandEntry {
+                plugin_id: "a".into(),
+                name: "go".into(),
+                fn_name: "on_go".into(),
+            })
+            .is_ok());
         r.add_menu(MenuEntry {
             plugin_id: "a".into(),
             path: "工具/清理".into(),
@@ -346,16 +430,46 @@ mod tests {
         assert!(r.command("go").is_none());
     }
 
+    /// 别的插件撞名：登记照样成功，id 改成 `<id>@<插件 id>`；自己重复
+    /// 登记同一个 id 才报错。
     #[test]
-    fn duplicate_command_rejected() {
+    fn id_taken_by_another_plugin_is_qualified() {
         let mut r = Registry::new();
-        let e = |p: &str| CommandEntry {
+        let e = |p: &str, name: &str| CommandEntry {
             plugin_id: p.into(),
-            name: "go".into(),
+            name: name.into(),
             fn_name: "on_go".into(),
         };
-        assert!(r.add_command(e("a")));
-        assert!(!r.add_command(e("b"))); // 命令名全局唯一
+        assert_eq!(r.add_command(e("a", "go")), Ok(("go".into(), false)));
+        assert_eq!(r.add_command(e("b", "go")), Ok(("go@b".into(), true)));
+        assert!(r.add_command(e("a", "go")).is_err(), "同一插件重复登记");
+        assert!(r.add_command(e("b", "go@b")).is_err());
+        // 先注册的保持原名，两个都路由到各自的插件
+        assert_eq!(r.command("go").unwrap().plugin_id, "a");
+        assert_eq!(r.command("go@b").unwrap().plugin_id, "b");
+        // `<id>@<插件 id>` 本身也被占：追加序号
+        r.add_command(e("c", "go@c")).unwrap();
+        assert_eq!(r.add_command(e("c", "go")), Ok(("go@c#2".into(), true)));
+    }
+
+    #[test]
+    fn same_id_in_different_kinds_does_not_conflict() {
+        let mut r = Registry::new();
+        r.add_command(CommandEntry {
+            plugin_id: "a".into(),
+            name: "tools".into(),
+            fn_name: "f".into(),
+        })
+        .unwrap();
+        let panel = r
+            .add_panel(PanelEntry {
+                plugin_id: "b".into(),
+                id: "tools".into(),
+                render_fn: "f".into(),
+                default_zone: "right".into(),
+            })
+            .unwrap();
+        assert_eq!(panel, ("tools".into(), false));
     }
 
     #[test]
@@ -367,19 +481,28 @@ mod tests {
             render_fn: "render_shell".into(),
             prefs_fn: prefs.map(str::to_string),
         };
-        assert!(r.add_game_chrome(e("a", None)));
-        // id 全局唯一：另一插件抢同名槽位被拒
-        assert!(!r.add_game_chrome(e("b", Some("chrome_prefs"))));
+        assert!(r.add_game_chrome(e("a", None)).is_ok());
+        // 另一插件的同名槽位改用 `shell@b`，两个都在
+        assert_eq!(
+            r.add_game_chrome(e("b", Some("chrome_prefs"))).unwrap(),
+            ("shell@b".into(), true)
+        );
         assert_eq!(
             r.game_chrome_of("shell").map(|c| c.plugin_id.as_str()),
             Some("a")
         );
+        assert_eq!(r.game_chrome_of("shell@b").map(|c| c.plugin_id.as_str()), Some("b"));
 
         r.remove_plugin("a");
-        assert!(r.is_empty());
+        assert!(!r.is_empty());
         assert!(r.game_chrome_of("shell").is_none());
-        // 摘除后槽位空出，可重新注册
-        assert!(r.add_game_chrome(e("b", Some("chrome_prefs"))));
+        // 摘除后原名空出，可重新注册
+        assert!(r.add_game_chrome(e("c", Some("chrome_prefs"))).is_ok());
+        assert!(r.game_chrome_of("shell").is_some());
+        r.remove_plugin("b");
+        assert_eq!(r.game_chromes().len(), 1);
+        r.remove_plugin("c");
+        assert!(r.is_empty());
     }
 
     /// 库视图 id 全局唯一（P2）：另一插件抢同名 id 被拒；卸载/禁用摘除
@@ -394,18 +517,27 @@ mod tests {
             render_fn: "render_library".into(),
             owns_filter_row: false,
         };
-        assert!(r.add_library_view(e("a")));
-        assert!(!r.add_library_view(e("b")));
+        assert!(r.add_library_view(e("a")).is_ok());
+        assert_eq!(
+            r.add_library_view(e("b")).unwrap(),
+            ("arcade@b".into(), true)
+        );
         assert_eq!(
             r.library_view_of("arcade").map(|v| v.plugin_id.as_str()),
             Some("a")
         );
-        assert_eq!(r.library_views().len(), 1);
+        assert_eq!(
+            r.library_view_of("arcade@b").map(|v| v.plugin_id.as_str()),
+            Some("b")
+        );
+        assert_eq!(r.library_views().len(), 2);
 
         r.remove_plugin("a");
         assert!(r.library_view_of("arcade").is_none());
+        assert!(r.library_view_of("arcade@b").is_some());
+        r.remove_plugin("b");
         assert!(r.is_empty());
-        assert!(r.add_library_view(e("b")));
+        assert!(r.add_library_view(e("b")).is_ok());
     }
 
     /// 宿主自定义扩展点：匿名登记可重复；带 id 的在种类内全局唯一；
@@ -420,18 +552,22 @@ mod tests {
             fn_name: "f".into(),
             opts: serde_json::json!({}),
         };
-        assert!(r.add_extension(e("route", "a", "")));
-        assert!(r.add_extension(e("route", "a", ""))); // 匿名可重复
-        assert!(r.add_extension(e("route", "a", "games")));
-        assert!(!r.add_extension(e("route", "b", "games"))); // 种类内 id 全局唯一
-        assert!(r.add_extension(e("cron", "b", "games"))); // 跨种类不冲突
-        assert_eq!(r.extensions_of("route").len(), 3);
-        assert_eq!(r.extensions_of("cron").len(), 1);
-        assert!(r.extensions_of("nope").is_empty());
+        assert!(r.add_extension(e("route", "a", "")).is_ok());
+        assert!(r.add_extension(e("route", "a", "")).is_ok()); // 匿名可重复
+        assert!(r.add_extension(e("route", "a", "games")).is_ok());
+        // 另一插件的同名 id 在种类内改名，不冲突
+        assert_eq!(
+            r.add_extension(e("route", "b", "games")).unwrap(),
+            ("games@b".into(), true)
+        );
+        // 同一插件重复登记同一个 id 才报错
+        assert!(r.add_extension(e("route", "a", "games")).is_err());
+        assert!(r.add_extension(e("cron", "b", "games")).is_ok()); // 跨种类不冲突
+        assert_eq!(r.extensions_of("route").len(), 4);
 
         r.remove_plugin("a");
-        assert!(r.extensions_of("route").is_empty());
-        assert_eq!(r.extensions_of("cron")[0].plugin_id, "b");
+        assert_eq!(r.extensions_of("route").len(), 1);
+        assert_eq!(r.extensions_of("route")[0].plugin_id, "b");
         r.remove_plugin("b");
         assert!(r.is_empty());
     }

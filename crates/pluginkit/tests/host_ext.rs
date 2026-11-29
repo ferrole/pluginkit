@@ -165,6 +165,7 @@ fn f() { 1; }
         r#"
 fn unknown_kind() { register_extension("krone", "f", #{}); }
 fn dup() { register_extension("cron", "tick", "f", #{}); }
+fn own_dup() { register_extension("cron", "own", "f", #{}); register_extension("cron", "own", "f", #{}); }
 fn bad_opts() { register_extension("cron", "f", [1, 2]); }
 fn unit_opts() { register_extension("cron", "u", "f", ()); }
 fn f() { 1; }
@@ -178,16 +179,22 @@ fn f() { 1; }
         "{err}"
     );
     assert!(err.to_string().contains("\"cron\""), "{err}");
-    let err = h.call_plugin_fn("second", "dup", &[]).unwrap_err();
-    assert!(err.to_string().contains("\"tick\" 已被注册"), "{err}");
+    // 别的插件占着 "tick"：登记照样成功，id 改成 `tick@second` 并返回给脚本
+    assert_eq!(
+        h.call_plugin_fn("second", "dup", &[]).unwrap(),
+        json!("tick@second")
+    );
+    // 同一插件重复登记同一个 id 才是脚本错误
+    let err = h.call_plugin_fn("second", "own_dup", &[]).unwrap_err();
+    assert!(err.to_string().contains("\"own\" 已被注册"), "{err}");
     let err = h.call_plugin_fn("second", "bad_opts", &[]).unwrap_err();
     assert!(err.to_string().contains("opts 必须是 object map"), "{err}");
     // `()` = 没有选项：归一成空 map
     h.call_plugin_fn("second", "unit_opts", &[]).unwrap();
     let cron = h.extensions_of("cron");
-    assert_eq!(cron.len(), 2);
-    assert_eq!(cron[1].id, "u");
-    assert_eq!(cron[1].opts, json!({}));
+    assert_eq!(cron.len(), 4);
+    assert_eq!(cron[3].id, "u");
+    assert_eq!(cron[3].opts, json!({}));
 }
 
 #[test]

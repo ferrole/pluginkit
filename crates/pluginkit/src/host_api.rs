@@ -205,7 +205,7 @@ fn register_core(
             move |kind: &str,
                   fn_name: &str,
                   opts: Dynamic|
-                  -> Result<(), Box<rhai::EvalAltResult>> {
+                  -> Result<String, Box<rhai::EvalAltResult>> {
                 submit_extension(&h3, &pid3, &perms3, kind, "", fn_name, opts)
             },
         );
@@ -220,7 +220,7 @@ fn register_core(
                   id: &str,
                   fn_name: &str,
                   opts: Dynamic|
-                  -> Result<(), Box<rhai::EvalAltResult>> {
+                  -> Result<String, Box<rhai::EvalAltResult>> {
                 submit_extension(&h4, &pid4, &perms4, kind, id, fn_name, opts)
             },
         );
@@ -242,7 +242,8 @@ fn register_core(
 
 /// `register_extension` 两个 arity 的共用提交点（独立成 fn 而非捕获环境的
 /// 闭包，理由同 [`submit_task_checked`]）：种类存在性 → 种类声明的权限 →
-/// 登记。带 id 的登记在种类内全局唯一，冲突报脚本错误。
+/// 登记。带 id 的登记撞上别的插件时 id 自动改成 `<id>@<插件 id>`，同一
+/// 插件内重复才报脚本错误。
 fn submit_extension(
     h: &Arc<HostHandles>,
     pid: &str,
@@ -251,7 +252,7 @@ fn submit_extension(
     id: &str,
     fn_name: &str,
     opts: Dynamic,
-) -> Result<(), Box<rhai::EvalAltResult>> {
+) -> Result<String, Box<rhai::EvalAltResult>> {
     let kinds = lock_read(&h.extension_kinds);
     let Some(permission) = kinds.get(kind).cloned() else {
         let mut names: Vec<String> = kinds.keys().cloned().collect();
@@ -277,15 +278,14 @@ fn submit_extension(
     } else {
         opts
     };
-    let ok = lock_write(&h.registry).add_extension(crate::registry::ExtensionEntry {
+    let result = lock_write(&h.registry).add_extension(crate::registry::ExtensionEntry {
         kind: kind.to_string(),
         plugin_id: pid.to_string(),
         id: id.to_string(),
         fn_name: fn_name.to_string(),
         opts,
     });
-    ok.then_some(())
-        .ok_or_else(|| script_err(format!("扩展点 {kind:?} 的 id {id:?} 已被注册")))
+    registered(h, pid, &format!("扩展点 {kind:?} 的 id"), id, result)
 }
 
 /// ui_toast_actions 的 actions 解析（纯函数，可单测）：rhai 数组
@@ -329,21 +329,44 @@ fn parse_toast_actions(actions: &Dynamic) -> Result<Vec<ToastAction>, Box<rhai::
         .collect()
 }
 
+/// 登记结果 → 脚本返回值：返回最终采用的 id。id 被别的插件占用而改过名时
+/// 写告警日志（脚本引用自己的登记要用返回值，如 `ui_open_modal`）。
+fn registered(
+    h: &HostHandles,
+    pid: &str,
+    what: &str,
+    id: &str,
+    result: Result<(String, bool), String>,
+) -> Result<String, Box<rhai::EvalAltResult>> {
+    match result {
+        Ok((final_id, true)) => {
+            push_log(
+                h,
+                pid,
+                LogLevel::Warn,
+                &format!("{what} {id:?} 已被其他插件占用，本插件的登记改用 {final_id:?}"),
+            );
+            Ok(final_id)
+        }
+        Ok((final_id, false)) => Ok(final_id),
+        Err(msg) => Err(script_err(msg)),
+    }
+}
+
 fn register_commands(
     engine: &mut Engine,
     permissions: &HashSet<String>,
     handles: &Arc<HostHandles>,
     plugin_id: &str,
 ) {
-    // 命令名全局唯一，冲突报脚本错误
     host_fn!(gated engine, permissions, handles, plugin_id, "commands",
-    "register_command", [h, pid], move |name: &str, fn_name: &str| -> Result<(), Box<rhai::EvalAltResult>> {
-        let ok = lock_write(&h.registry).add_command(crate::registry::CommandEntry {
+    "register_command", [h, pid], move |name: &str, fn_name: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        let result = lock_write(&h.registry).add_command(crate::registry::CommandEntry {
             plugin_id: pid.to_string(),
             name: name.to_string(),
             fn_name: fn_name.to_string(),
         });
-        ok.then_some(()).ok_or_else(|| script_err(format!("命令名 {name:?} 已被注册")))
+        registered(&h, &pid, "命令名", name, result)
     });
 }
 
@@ -396,16 +419,15 @@ fn register_panels(
     handles: &Arc<HostHandles>,
     plugin_id: &str,
 ) {
-    // panel id 全局唯一（描述树事件按 id 路由），冲突报脚本错误
     host_fn!(gated engine, permissions, handles, plugin_id, "panel",
-    "register_panel", [h, pid], move |id: &str, render_fn: &str, zone: &str| -> Result<(), Box<rhai::EvalAltResult>> {
-        let ok = lock_write(&h.registry).add_panel(crate::registry::PanelEntry {
+    "register_panel", [h, pid], move |id: &str, render_fn: &str, zone: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        let result = lock_write(&h.registry).add_panel(crate::registry::PanelEntry {
             plugin_id: pid.to_string(),
             id: id.to_string(),
             render_fn: render_fn.to_string(),
             default_zone: zone.to_string(),
         });
-        ok.then_some(()).ok_or_else(|| script_err(format!("面板 id {id:?} 已被注册")))
+        registered(&h, &pid, "面板 id", id, result)
     });
 }
 
@@ -415,16 +437,15 @@ fn register_modals(
     handles: &Arc<HostHandles>,
     plugin_id: &str,
 ) {
-    // modal id 全局唯一，冲突报脚本错误
     host_fn!(gated engine, permissions, handles, plugin_id, "modal",
-    "register_modal", [h, pid], move |id: &str, title: &str, open_fn: &str| -> Result<(), Box<rhai::EvalAltResult>> {
-        let ok = lock_write(&h.registry).add_modal(crate::registry::ModalEntry {
+    "register_modal", [h, pid], move |id: &str, title: &str, open_fn: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        let result = lock_write(&h.registry).add_modal(crate::registry::ModalEntry {
             plugin_id: pid.to_string(),
             id: id.to_string(),
             title: title.to_string(),
             open_fn: open_fn.to_string(),
         });
-        ok.then_some(()).ok_or_else(|| script_err(format!("modal id {id:?} 已被注册")))
+        registered(&h, &pid, "modal id", id, result)
     });
 
     // 插件主动打开/关闭自己的 modal：经 UiDelegate 转发宿主 UI。
@@ -449,16 +470,15 @@ fn register_pages(
     handles: &Arc<HostHandles>,
     plugin_id: &str,
 ) {
-    // page id 全局唯一，冲突报脚本错误
     host_fn!(gated engine, permissions, handles, plugin_id, "page",
-    "register_page", [h, pid], move |id: &str, title: &str, open_fn: &str| -> Result<(), Box<rhai::EvalAltResult>> {
-        let ok = lock_write(&h.registry).add_page(crate::registry::PageEntry {
+    "register_page", [h, pid], move |id: &str, title: &str, open_fn: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        let result = lock_write(&h.registry).add_page(crate::registry::PageEntry {
             plugin_id: pid.to_string(),
             id: id.to_string(),
             title: title.to_string(),
             open_fn: open_fn.to_string(),
         });
-        ok.then_some(()).ok_or_else(|| script_err(format!("page id {id:?} 已被注册")))
+        registered(&h, &pid, "page id", id, result)
     });
 
     // 插件主动打开/关闭自己的平铺页面：经 UiDelegate 转发宿主 UI。
@@ -491,19 +511,18 @@ fn register_chrome(
     handles: &Arc<HostHandles>,
     plugin_id: &str,
 ) {
-    // chrome id 全局唯一，冲突报脚本错误
     host_fn!(gated engine, permissions, handles, plugin_id, "chrome",
-    "register_game_chrome", [h, pid], move |id: &str, render_fn: &str| -> Result<(), Box<rhai::EvalAltResult>> {
-        let ok = lock_write(&h.registry).add_game_chrome(crate::registry::GameChromeEntry {
+    "register_game_chrome", [h, pid], move |id: &str, render_fn: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        let result = lock_write(&h.registry).add_game_chrome(crate::registry::GameChromeEntry {
             plugin_id: pid.to_string(),
             id: id.to_string(),
             render_fn: render_fn.to_string(),
             prefs_fn: None,
         });
-        ok.then_some(()).ok_or_else(|| script_err(format!("game chrome id {id:?} 已被注册")))
+        registered(&h, &pid, "game chrome id", id, result)
     });
     host_fn!(gated engine, permissions, handles, plugin_id, "chrome",
-    "register_game_chrome", [h, pid], move |id: &str, render_fn: &str, prefs_fn: Dynamic| -> Result<(), Box<rhai::EvalAltResult>> {
+    "register_game_chrome", [h, pid], move |id: &str, render_fn: &str, prefs_fn: Dynamic| -> Result<String, Box<rhai::EvalAltResult>> {
         // prefs_fn 双形态归一：空串与 ()（脚本不想要可选参时的惯用占位）
         // 都视为未提供。
         let prefs_fn = if prefs_fn.is_unit() {
@@ -513,13 +532,13 @@ fn register_chrome(
                 script_err("register_game_chrome 的 prefs_fn 必须是字符串函数名（无则传 \"\" 或 ()）")
             })?
         };
-        let ok = lock_write(&h.registry).add_game_chrome(crate::registry::GameChromeEntry {
+        let result = lock_write(&h.registry).add_game_chrome(crate::registry::GameChromeEntry {
             plugin_id: pid.to_string(),
             id: id.to_string(),
             render_fn: render_fn.to_string(),
             prefs_fn: (!prefs_fn.is_empty()).then_some(prefs_fn),
         });
-        ok.then_some(()).ok_or_else(|| script_err(format!("game chrome id {id:?} 已被注册")))
+        registered(&h, &pid, "game chrome id", id, result)
     });
 }
 
@@ -541,15 +560,15 @@ fn register_library_views(
     host_fn!(gated_when engine,
     permissions.contains("library") && permissions.contains("ui"),
     handles, plugin_id, "register_library_view",
-    [h, pid], move |id: &str, label: &str, render_fn: &str| -> Result<(), Box<rhai::EvalAltResult>> {
-        let ok = lock_write(&h.registry).add_library_view(crate::registry::LibraryViewEntry {
+    [h, pid], move |id: &str, label: &str, render_fn: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        let result = lock_write(&h.registry).add_library_view(crate::registry::LibraryViewEntry {
             plugin_id: pid.to_string(),
             id: id.to_string(),
             label: label.to_string(),
             render_fn: render_fn.to_string(),
             owns_filter_row: false,
         });
-        ok.then_some(()).ok_or_else(|| script_err(format!("库视图 id {id:?} 已被注册")))
+        registered(&h, &pid, "库视图 id", id, result)
     });
     // 4 参重载（rhai 按参数个数分派，3 参老插件不受影响）：opts =
     // #{ owns_filter_row: true } 声明视图自绘平台筛选行——宿主内置筛选
@@ -557,20 +576,20 @@ fn register_library_views(
     host_fn!(gated_when engine,
     permissions.contains("library") && permissions.contains("ui"),
     handles, plugin_id, "register_library_view",
-    [h, pid], move |id: &str, label: &str, render_fn: &str, opts: rhai::Dynamic| -> Result<(), Box<rhai::EvalAltResult>> {
+    [h, pid], move |id: &str, label: &str, render_fn: &str, opts: rhai::Dynamic| -> Result<String, Box<rhai::EvalAltResult>> {
         let opts = crate::json::dynamic_to_json(&opts);
         let owns_filter_row = opts
             .get("owns_filter_row")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        let ok = lock_write(&h.registry).add_library_view(crate::registry::LibraryViewEntry {
+        let result = lock_write(&h.registry).add_library_view(crate::registry::LibraryViewEntry {
             plugin_id: pid.to_string(),
             id: id.to_string(),
             label: label.to_string(),
             render_fn: render_fn.to_string(),
             owns_filter_row,
         });
-        ok.then_some(()).ok_or_else(|| script_err(format!("库视图 id {id:?} 已被注册")))
+        registered(&h, &pid, "库视图 id", id, result)
     });
 }
 

@@ -530,26 +530,107 @@ fn hot_reload_bad_script_keeps_old_plugin() {
     assert_eq!(h.call_command("v", &[]).unwrap(), serde_json::json!(2));
 }
 
+/// 命令名被别的插件占用：后加载的插件照样上架，命令名改成
+/// `<name>@<插件 id>`，`register_command` 把最终名字返回给脚本。
 #[test]
-fn duplicate_command_rejected_to_script() {
+fn command_name_taken_by_another_plugin_is_qualified() {
     let h = host();
     h.load_source(
         MANIFEST,
         r#"fn plugin_init() { register_command("same", "f1"); } fn f1() { 1; }"#,
     )
     .unwrap();
-    let err = h
-        .load_source(
-            r#"id = "other"
+    h.load_source(
+        r#"id = "other"
 name = "Other"
 version = "0.1.0"
 api_version = 1
 permissions = ["commands"]
 "#,
-            r#"fn plugin_init() { register_command("same", "f2"); } fn f2() { 2; }"#,
+        r#"
+const NAME = register_command("same", "f2");
+fn plugin_init() { register_command("name", "my_name"); }
+fn f2() { 2; }
+fn my_name() { NAME; }
+"#,
+    )
+    .unwrap();
+    assert_eq!(h.call_command("same", &[]).unwrap(), serde_json::json!(1));
+    assert_eq!(h.call_command("same@other", &[]).unwrap(), serde_json::json!(2));
+    assert_eq!(
+        h.call_command("name", &[]).unwrap(),
+        serde_json::json!("same@other")
+    );
+    assert!(
+        h.take_logs()
+            .iter()
+            .any(|log| log.level == LogLevel::Warn
+                && log.plugin_id == "other"
+                && log.message.contains("same@other"))
+    );
+}
+
+/// 同一插件重复登记同一个 id 仍是脚本错误：初始化失败，插件不上架。
+#[test]
+fn duplicate_command_within_one_plugin_fails_load() {
+    let h = host();
+    let err = h
+        .load_source(
+            MANIFEST,
+            r#"fn plugin_init() { register_command("same", "f1"); register_command("same", "f1"); }
+               fn f1() { 1; }"#,
         )
-        .expect_err("命令名冲突应加载失败");
-    assert!(err.to_string().contains("已被注册"));
+        .expect_err("同一插件重复登记应加载失败");
+    assert!(err.to_string().contains("已被注册"), "{err}");
+    assert!(h.plugin_ids().is_empty());
+}
+
+/// 面板、modal 同理；脚本用 `register_modal` 的返回值打开自己的 modal。
+#[test]
+fn panel_and_modal_ids_taken_by_another_plugin_are_qualified() {
+    let h = host();
+    h.load_source(
+        r#"id = "demo"
+name = "Demo"
+version = "0.1.0"
+api_version = 1
+permissions = ["panel", "modal"]
+"#,
+        r#"fn plugin_init() {
+    register_panel("main", "render", "right");
+    register_modal("settings", "设置", "open_settings");
+}
+fn render() { #{ type: "text", text: "hi" }; }
+fn open_settings() { #{ type: "text", text: "hi" }; }"#,
+    )
+    .unwrap();
+    h.load_source(
+        r#"id = "other"
+name = "Other"
+version = "0.1.0"
+api_version = 1
+permissions = ["panel", "modal", "commands"]
+"#,
+        r#"
+const MODAL = register_modal("settings", "设置", "open_settings");
+fn plugin_init() {
+    register_panel("main", "render", "right");
+    register_command("modal_name", "my_modal");
+}
+fn render() { #{ type: "text", text: "hi" }; }
+fn open_settings() { #{ type: "text", text: "hi" }; }
+fn my_modal() { MODAL; }
+"#,
+    )
+    .expect("撞名的插件应照样加载");
+    assert_eq!(h.panels().len(), 2);
+    assert_eq!(h.panels()[1].id, "main@other");
+    assert_eq!(h.modal_of("settings").unwrap().plugin_id, "demo");
+    assert_eq!(h.modal_of("settings@other").unwrap().plugin_id, "other");
+    assert_eq!(
+        h.call_command("modal_name", &[]).unwrap(),
+        serde_json::json!("settings@other")
+    );
 }
 
 #[test]
@@ -581,19 +662,23 @@ fn chrome_prefs() { #{ hide: ["status_bar"] }; }
         Some("chrome_prefs")
     );
 
-    // id 全局唯一：另一插件抢同名槽位 → 加载失败（脚本错误）
-    let err = h
-        .load_source(
-            r#"id = "other"
+    // 另一插件的同名槽位：照样加载，id 改成 `shell@other`，先注册的不受影响
+    h.load_source(
+        r#"id = "other"
 name = "Other"
 version = "0.1.0"
 api_version = 1
 permissions = ["chrome"]
 "#,
-            r#"fn plugin_init() { register_game_chrome("shell", "render"); } fn render() { #{}; }"#,
-        )
-        .expect_err("chrome id 冲突应加载失败");
-    assert!(err.to_string().contains("已被注册"));
+        r#"fn plugin_init() { register_game_chrome("shell", "render"); } fn render() { #{}; }"#,
+    )
+    .unwrap();
+    let reg = h.registry_snapshot();
+    assert_eq!(reg.game_chrome_of("shell").unwrap().plugin_id, "demo");
+    assert_eq!(
+        reg.game_chrome_of("shell@other").unwrap().plugin_id,
+        "other"
+    );
 
     // 带参调用确认：call_plugin_fn 传 object map ctx，脚本侧拿到
     // rhai map（宿主将来传 #{platform, name, fullscreen, …} 的通路）
@@ -609,6 +694,8 @@ permissions = ["chrome"]
     // 卸载摘除
     h.unload("demo").unwrap();
     assert!(h.registry_snapshot().game_chrome_of("shell").is_none());
+    assert_eq!(h.registry_snapshot().game_chromes().len(), 1);
+    h.unload("other").unwrap();
     assert!(h.registry_snapshot().game_chromes().is_empty());
 }
 
