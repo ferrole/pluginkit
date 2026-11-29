@@ -13,6 +13,11 @@
 //!   参数（`ps` 可见），也不留在 shell 历史里。
 //! - `new <dir> [--id <id>] [--name <name>] [--force]`：脚手架（最小
 //!   plugin.toml + main.rhai）；目录已存在 / 同级 id 冲突不覆盖。
+//! - `install <zip> --root <plugins_root> [--trusted-key <公钥 hex>] [--signed]`：
+//!   校验、落盘，不装载（宿主启动时用自己的策略装载）。`--signed` 强制
+//!   验签；覆盖安装时打印新旧清单的权限差异。
+//! - `list <plugins_root> [--trusted-key <公钥 hex>]`：列出已安装的插件和
+//!   签名状态，不装载。
 //! - `check <plugin_dir> [--host <pluginkit-host.toml>] [--known-permission <p1,p2,…>]`：
 //!   加载前静态体检，逐项 ✓/⚠/✗ 清单输出，✗ 非零退出码。权限拼写按
 //!   「内置表 + 宿主描述文件」校验：描述文件从插件目录向上自动找
@@ -23,9 +28,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use pluginkit::HostDescriptor;
+use pluginkit::permission_diff;
 use pluginkit::plugin::build_probe_engine;
 use pluginkit::sign::{self, SIG_FILE};
-use pluginkit::{PluginManifest, SandboxPolicy};
+use pluginkit::{BreakerConfig, InstallOptions, PluginHost, PluginManifest, SandboxPolicy};
 use rhai::grain::Compiler;
 
 fn main() {
@@ -41,6 +47,8 @@ fn main() {
         "sign" => cmd_sign(&args[1..]),
         "new" => cmd_new(&args[1..]),
         "check" => cmd_check(&args[1..]),
+        "install" => cmd_install(&args[1..]),
+        "list" => cmd_list(&args[1..]),
         _ => {
             print_usage();
             std::process::exit(2);
@@ -72,6 +80,10 @@ fn print_usage() {
     eprintln!("        ✓ plugin.sig 存在（签发公钥 <hex>；是否可信由宿主公钥表决定）");
     eprintln!("        ✓ net_urls（无网络出站声明）");
     eprintln!("        check 结果: 0 项失败, 0 项警告");
+    eprintln!("  pluginkit-build install <zip> --root <plugins_root> [--trusted-key <公钥 hex>] [--signed]");
+    eprintln!("      校验、落盘，不装载。--signed 强制验签，需要 --trusted-key（可重复给）。");
+    eprintln!("  pluginkit-build list <plugins_root> [--trusted-key <公钥 hex>]");
+    eprintln!("      列出已安装的插件和签名状态。");
     eprintln!("  pluginkit-build grain <plugin_dir>");
     eprintln!(
         "  pluginkit-build pack <plugin_dir> [--out <zip>] [--key-file <seed 文件> | --key <hex_seed>]"
@@ -240,6 +252,156 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         None => println!("未签名：宿主的安装入口强制验签，这个包装不上"),
     }
     Ok(())
+}
+
+fn cmd_install(args: &[String]) -> Result<(), String> {
+    for line in install(args)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn cmd_list(args: &[String]) -> Result<(), String> {
+    for line in list(args)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn opt<'a>(opts: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    opts.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+fn trusted_keys(opts: &[(String, String)]) -> Result<Vec<String>, String> {
+    opts.iter()
+        .filter(|(k, _)| k == "trusted-key")
+        .map(|(_, v)| {
+            sign::parse_key32(v)
+                .map_err(|_| format!("--trusted-key 不是 32 字节的公钥 hex: {v}"))?;
+            Ok(v.to_ascii_lowercase())
+        })
+        .collect()
+}
+
+/// `plugins_root` 下带 `plugin.toml` 的一级目录和它的清单，按目录名排序。
+/// 点开头的目录（staging、被换下的旧版本）和读不出清单的目录跳过。
+fn installed(root: &Path) -> Vec<(PathBuf, PluginManifest)> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
+        .map(|entries| {
+            let mut dirs: Vec<_> = entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            dirs
+        })
+        // 还没装过任何插件：根目录不存在是正常的
+        .unwrap_or_default();
+    dirs.retain(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
+    dirs.into_iter()
+        .filter_map(|dir| {
+            let src = std::fs::read_to_string(dir.join("plugin.toml")).ok()?;
+            Some((dir, PluginManifest::parse(&src).ok()?))
+        })
+        .collect()
+}
+
+fn permissions_of(m: &PluginManifest) -> String {
+    let mut parts: Vec<String> = m.permissions.clone();
+    parts.extend(m.net_urls.iter().map(|u| format!("出站地址 {u}")));
+    if parts.is_empty() {
+        "（无）".into()
+    } else {
+        parts.join("，")
+    }
+}
+
+/// 只校验、落盘，不装载：这里没有宿主能力（界面、任务执行器、授权集），
+/// 装载的结果不代表插件在宿主里的表现。
+fn install(args: &[String]) -> Result<Vec<String>, String> {
+    let (positional, opts) = parse_opts_with(args, &["signed"]);
+    let zip = Path::new(positional.as_deref().ok_or("缺少 <zip>")?);
+    let root = PathBuf::from(opt(&opts, "root").ok_or("缺少 --root <插件目录>")?);
+    let keys = trusted_keys(&opts)?;
+    let require_signature = opts.iter().any(|(k, _)| k == "signed");
+    if require_signature && keys.is_empty() {
+        return Err("--signed 需要至少一个 --trusted-key <公钥 hex>".into());
+    }
+    // 新版本落盘后旧清单就没了：比对权限要先记下来
+    let before = installed(&root);
+    let policy = SandboxPolicy {
+        trusted_signing_keys: keys,
+        ..SandboxPolicy::default()
+    };
+    let host = PluginHost::new(policy, BreakerConfig::default());
+    let id = host
+        .install_zip_with(
+            zip,
+            &root,
+            InstallOptions {
+                require_signature,
+                load: false,
+            },
+        )
+        .map_err(|e| format!("{e}"))?;
+    let new = &installed(&root)
+        .into_iter()
+        .find(|(_, m)| m.id == id)
+        .map(|(_, m)| m)
+        .ok_or("落盘后读不到 plugin.toml")?;
+
+    let mut out = vec![format!("已安装 {id} v{}（未装载）", new.version)];
+    match before.iter().find(|(_, m)| m.id == id) {
+        Some((_, old)) => {
+            let diff = permission_diff(old, new);
+            if diff.is_expansion() {
+                out.push("覆盖安装，新版本比旧版本多要了:".into());
+                for p in &diff.permissions_added {
+                    out.push(format!("  + 权限 {p}"));
+                }
+                for u in &diff.net_urls_added {
+                    out.push(format!("  + 出站地址 {u}"));
+                }
+            } else {
+                out.push("覆盖安装，新版本没有多要权限或出站地址".into());
+            }
+        }
+        None => out.push(format!("申请的权限: {}", permissions_of(new))),
+    }
+    Ok(out)
+}
+
+fn list(args: &[String]) -> Result<Vec<String>, String> {
+    let (positional, opts) = parse_opts(args);
+    let root = Path::new(positional.as_deref().ok_or("缺少 <plugins_root>")?);
+    if !root.is_dir() {
+        return Err(format!("目录不存在: {}", root.display()));
+    }
+    let keys = trusted_keys(&opts)?;
+    let mut out = Vec::new();
+    for (dir, m) in installed(root) {
+        let distribution = match m.distribution {
+            pluginkit::manifest::Distribution::Source => "source",
+            pluginkit::manifest::Distribution::Grain => "grain",
+        };
+        let signature = match sign::verify_dir(&dir, &keys) {
+            sign::SignatureStatus::Valid => "有效".to_string(),
+            sign::SignatureStatus::Missing => "未签名".to_string(),
+            // 没给可信公钥时，有签名的包一律归到「不可信」：能看出它是谁签的
+            sign::SignatureStatus::Untrusted { signer } if keys.is_empty() => {
+                format!("已签名，签发公钥 {signer}（没给 --trusted-key，判断不了是否可信）")
+            }
+            status => status.to_string(),
+        };
+        out.push(format!(
+            "{:<24} v{:<10} {:<6} {}（签名: {}）",
+            m.id, m.version, distribution, m.name, signature
+        ));
+    }
+    if out.is_empty() {
+        out.push("（没有已安装的插件）".into());
+    }
+    Ok(out)
 }
 
 fn cmd_keygen() -> Result<(), String> {
@@ -1405,6 +1567,110 @@ permission = "chrome"
         assert_eq!(
             spelling.line,
             "权限拼写（1 项全部已知：0 项内置，1 项手工登记）"
+        );
+    }
+
+    // ---- install / list ----
+
+    fn zip_bytes(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, content) in entries {
+            w.start_file(*name, opts).unwrap();
+            std::io::Write::write_all(&mut w, content.as_bytes()).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    const PLUGIN_TOML: &str = "id = \"cli-demo\"\nname = \"CLI Demo\"\nversion = \"0.1.0\"\napi_version = 1\npermissions = [\"commands\"]\n";
+    const PLUGIN_TOML_V2: &str = "id = \"cli-demo\"\nname = \"CLI Demo\"\nversion = \"0.2.0\"\napi_version = 1\npermissions = [\"commands\", \"storage\"]\nnet_urls = [\"https://api.example.com/*\"]\n";
+    const SCRIPT: &str = "fn plugin_init() { register_command(\"hi\", \"say_hi\"); }\nfn say_hi() { \"你好\"; }\n";
+
+    fn write_plugin_zip(dir: &Path, name: &str, manifest: &str) -> Vec<String> {
+        let zip = dir.join(name);
+        std::fs::write(&zip, zip_bytes(&[("plugin.toml", manifest), ("main.rhai", SCRIPT)])).unwrap();
+        install(&[
+            zip.to_string_lossy().to_string(),
+            "--root".into(),
+            dir.join("plugins").to_string_lossy().to_string(),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn install_places_the_plugin_without_loading_and_lists_what_it_asks_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = write_plugin_zip(tmp.path(), "v1.zip", PLUGIN_TOML);
+        assert_eq!(out[0], "已安装 cli-demo v0.1.0（未装载）");
+        assert_eq!(out[1], "申请的权限: commands");
+        assert!(tmp.path().join("plugins/cli-demo/main.rhai").exists());
+    }
+
+    #[test]
+    fn install_reports_what_an_upgrade_adds() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_plugin_zip(tmp.path(), "v1.zip", PLUGIN_TOML);
+        let out = write_plugin_zip(tmp.path(), "v2.zip", PLUGIN_TOML_V2);
+        assert_eq!(out[0], "已安装 cli-demo v0.2.0（未装载）");
+        assert_eq!(out[1], "覆盖安装，新版本比旧版本多要了:");
+        assert_eq!(out[2], "  + 权限 storage");
+        assert_eq!(out[3], "  + 出站地址 https://api.example.com/*");
+        // 同一个包再装一次：没有新增
+        let out = write_plugin_zip(tmp.path(), "v2-again.zip", PLUGIN_TOML_V2);
+        assert_eq!(out[1], "覆盖安装，新版本没有多要权限或出站地址");
+    }
+
+    #[test]
+    fn install_rejects_signed_without_a_key_and_bad_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("v1.zip");
+        std::fs::write(&zip, zip_bytes(&[("plugin.toml", PLUGIN_TOML), ("main.rhai", SCRIPT)])).unwrap();
+        let zip = zip.to_string_lossy().to_string();
+        let root = tmp.path().join("plugins").to_string_lossy().to_string();
+        let err = install(&[zip.clone(), "--root".into(), root.clone(), "--signed".into()]).unwrap_err();
+        assert!(err.contains("--trusted-key"), "{err}");
+        let err = install(&[zip, "--root".into(), root, "--trusted-key".into(), "not-hex".into()]).unwrap_err();
+        assert!(err.contains("公钥 hex"), "{err}");
+    }
+
+    #[test]
+    fn list_shows_version_distribution_and_signature_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("plugins");
+        write_plugin_zip(tmp.path(), "unsigned.zip", PLUGIN_TOML);
+        let out = list(&[root.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].starts_with("cli-demo"), "{}", out[0]);
+        assert!(out[0].contains(" v0.1.0"), "{}", out[0]);
+        assert!(out[0].contains("source CLI Demo（签名: 未签名）"), "{}", out[0]);
+
+        // 签过的插件：没给公钥时看得出签发者；给了可信公钥才判有效
+        let dir = root.join("cli-demo");
+        let seed = sign::parse_key32(&"11".repeat(32)).unwrap();
+        let pubkey = sign::sign_dir(&dir, &seed).unwrap();
+        let out = list(&[root.to_string_lossy().to_string()]).unwrap();
+        assert!(out[0].contains(&format!("签名: 已签名，签发公钥 {pubkey}")), "{}", out[0]);
+        let out = list(&[
+            root.to_string_lossy().to_string(),
+            "--trusted-key".into(),
+            pubkey.clone(),
+        ])
+        .unwrap();
+        assert!(out[0].contains("签名: 有效"), "{}", out[0]);
+        let other = sign::to_hex(&sign::parse_key32(&"22".repeat(32)).unwrap());
+        let out = list(&[
+            root.to_string_lossy().to_string(),
+            "--trusted-key".into(),
+            other,
+        ])
+        .unwrap();
+        assert!(out[0].contains("签发者不可信"), "{}", out[0]);
+
+        // 空目录、不存在的目录
+        assert_eq!(
+            list(&[tmp.path().join("empty").to_string_lossy().to_string()]).unwrap_err(),
+            format!("目录不存在: {}", tmp.path().join("empty").display())
         );
     }
 }

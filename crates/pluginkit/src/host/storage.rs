@@ -66,6 +66,21 @@ impl PluginHost {
         v
     }
 
+    /// 把某插件的存储整体换成 `rows`：先清空该插件的键，再逐键写入，走
+    /// 后端自己的提交路径（对任何存储后端都成立）。覆盖安装回滚时用它
+    /// 撤掉新版本 `plugin_migrate` 的改动；宿主导入、撤销也可以用。
+    pub fn replace_plugin_storage(
+        &self,
+        plugin_id: &str,
+        rows: Vec<(String, serde_json::Value)>,
+    ) {
+        let mut store = lock(&self.handles.storage);
+        store.retain_plugin(plugin_id);
+        for (key, value) in rows {
+            store.set((plugin_id.to_string(), key), value);
+        }
+    }
+
     /// 删除某插件的一个 storage 键（存储检查器逐键删除）。
     /// 返回是否确实删除。
     pub fn delete_storage_key(&self, plugin_id: &str, key: &str) -> bool {

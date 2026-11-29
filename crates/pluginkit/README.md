@@ -143,6 +143,8 @@ fn on_task_done(result) {
 | `set_breaker_policy` | 换熔断策略：哪些错误计入、熔断后是否自动恢复 |
 | `set_plugin_grants`、`plugin_grants`、`denied_permissions` | 授权集：引擎按「申请 ∩ 授权」构建，对已加载的插件立即生效 |
 | `set_ui_delegate`、`set_files_root` | 界面回调；插件文件沙箱的根目录，不设则文件函数不注册 |
+| `install_zip`、`install_zip_signed`、`install_zip_with`、`uninstall` | 从 zip 安装（验签跟随策略、强制验签、自定选项）；卸载并删除目录 |
+| `set_install_limits`、`install_limits` | 安装包的解压限额：单文件、总量、条目数 |
 | `set_image_roots`、`resolve_image`、`plugin_permissions` | 插件能显示的本地图片范围；判断某张图能不能给某插件显示；读插件当前生效的权限 |
 
 宿主能力一律在加载插件之前登记。下面的策略在默认值上收紧了限额，并把出站网络限制在本机：
@@ -252,6 +254,7 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 - **钩子事件**：`ui_event`、`modal_closed`、`toast_action`、`config_changed` 是定向事件，只投给归属插件（`call_hook_to`），`call_hook` 对它们拒绝投递。宿主自己登记的事件默认是广播，用 `declare_hook_event` 可以改成定向。
 - **标识符撞名**：命令名和面板、modal、页面等的 id 全局唯一。被**其他插件**占用时登记照样成功，id 自动改成 `<id>@<插件 id>`，`register_*` 返回最终 id 并打告警日志；同一插件重复登记同一个 id 才报错。脚本引用自己的登记（如 `ui_open_modal`）要用返回值，不要写死名字。
 - **签名**：`plugin.sig` 是 ed25519 签名，覆盖 `plugin.toml`、入口脚本和函数表。宿主把公钥写进 `SandboxPolicy.trusted_signing_keys` 并开启 `require_signed` 之后，`load_dir` 和 `install_zip` 都拒绝被改动过的插件；`install_zip_signed` 无条件验签。
+- **安装**：zip 先解压到 staging 目录，验签、清单和入口产物都过了才原子换入最终目录，被拒的包不留任何东西。解压限额由 `set_install_limits` 设，按实际写盘的字节数计。首次安装的插件装载失败时目录保留，下次启动重试；覆盖安装的新版本装载失败时回滚：旧目录、运行中的旧版本、插件存储（新版本的 `plugin_migrate` 可能改过）都恢复成安装前的样子，错误是 `PluginError::UpdateFailed`。不回滚的是新版本往文件沙箱写的东西。装载时机要自己安排的宿主用 `install_zip_with` 把 `load` 关掉，只校验、落盘。
 
 ## grain 分发
 
@@ -263,7 +266,11 @@ pluginkit-build grain my-plugin        # 源码编译成字节码，并生成函
 pluginkit-build keygen                 # 生成签发密钥
 pluginkit-build sign my-plugin --key-file <seed 文件>   # 写 plugin.sig
 pluginkit-build pack my-plugin --out my-plugin.zip --key-file <seed 文件>   # grain 分发包，不含源码
+pluginkit-build install my-plugin.zip --root <插件目录>   # 校验并落盘，不装载
+pluginkit-build list <插件目录> --trusted-key <公钥 hex>   # 已安装的插件和签名状态
 ```
+
+`install` 不装载插件：命令行里没有宿主的能力（界面、任务执行器、授权集），装载结果不代表插件在宿主里的表现，宿主启动时用自己的策略装载。给了 `--signed` 就强制验签，要同时给 `--trusted-key`。覆盖安装时它会打印新版本比旧版本多要的权限和出站地址。
 
 `check` 逐项报告清单、权限拼写、入口、脚本编译、签名和 `net_urls`，有不通过的项就返回非零退出码。密钥推荐放文件里走 `--key-file`，不进命令行。不想单独安装工具，可以在仓库里用 `cargo run -p pluginkit --bin pluginkit-build -- <子命令>`；`cargo install pluginkit` 会把 `pluginkit-build` 装进 cargo 的 bin 目录。
 

@@ -36,6 +36,18 @@ pub enum PluginError {
     /// 不是脚本错误，不计入熔断；`target` 是调用方给的归属名。
     #[error("已熔断，不再执行: {target}（{reason}）")]
     Tripped { target: String, reason: String },
+    /// 覆盖安装的新版本落盘后装载失败。`restored` 为 None 表示旧版本已经
+    /// 恢复：磁盘上的目录、运行中的插件、插件存储都是安装前的样子；有值
+    /// 表示恢复旧版本也失败了，它是那一步的错误，这时磁盘上可能留着
+    /// 新版本的残留。
+    #[error(
+        "新版本装载失败{}: {error}",
+        if .restored.is_none() { "，已回滚到旧版本" } else { "，回滚旧版本也失败了" }
+    )]
+    UpdateFailed {
+        error: Box<PluginError>,
+        restored: Option<Box<PluginError>>,
+    },
     #[error("IO 错误: {0}")]
     Io(#[from] std::io::Error),
     #[error("插件存储错误: {0}")]
@@ -137,6 +149,7 @@ impl PluginError {
             PluginError::FnMissing(_) => "fn_missing",
             PluginError::NotLoaded(_) => "not_loaded",
             PluginError::Tripped { .. } => "tripped",
+            PluginError::UpdateFailed { .. } => "update_failed",
             PluginError::Io(_) => "io",
             PluginError::Storage(_) => "storage",
             PluginError::At { msg, .. } => msg.code(),

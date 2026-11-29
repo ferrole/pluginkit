@@ -99,6 +99,8 @@ pub struct PluginHost {
     /// [`PluginHost::set_require_signed`] 翻转。
     require_signed: AtomicBool,
     pub(crate) breaker: BreakerConfig,
+    /// 安装包的解压限额（[`PluginHost::set_install_limits`]）。
+    pub(crate) install_limits: RwLock<crate::install::InstallLimits>,
     pub(crate) handles: Arc<HostHandles>,
     pub(crate) plugins: RwLock<BTreeMap<String, Arc<PluginSlot>>>,
     events: Mutex<Vec<HostEvent>>,
@@ -196,6 +198,7 @@ impl PluginHost {
             policy,
             require_signed: AtomicBool::new(require_signed),
             breaker,
+            install_limits: RwLock::new(crate::install::InstallLimits::default()),
             plugins: RwLock::new(BTreeMap::new()),
             events: Mutex::new(Vec::new()),
             event_wake: RwLock::new(None),

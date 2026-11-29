@@ -8,7 +8,8 @@
 //! 3. manifest 解析校验 + 入口脚本编译预检（与正式引擎同限额）；
 //! 4. staging rename 为最终目录（同卷原子；旧目录先 rename 到 .old，
 //!    rename 失败回滚——不能先删旧版，两步间崩溃会两头空）；
-//! 5. `load_dir` 完整装载（plugin_init 失败会报错，但已落盘，下次启动重试）。
+//! 5. `load_dir` 完整装载。首次安装时装载失败：已落盘，下次启动重试。
+//!    覆盖安装时装载失败：回滚到旧版本（目录、运行中的插件、插件存储）。
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,7 +18,29 @@ use crate::error::PluginError;
 use crate::host::PluginHost;
 use crate::host::signature_error;
 use crate::manifest::PluginManifest;
+use crate::plugin::{lock_read, lock_write};
 use crate::sign::SignatureStatus;
+
+/// [`PluginHost::install_zip_with`] 的选项。
+#[derive(Debug, Clone, Copy)]
+pub struct InstallOptions {
+    /// 无条件验签，不看策略 `require_signed`。
+    pub require_signature: bool,
+    /// 落盘后装载。关掉的话只校验、落盘：给装载时机由自己安排的宿主用
+    /// （先让用户确认新版本的权限、启动时统一装载），命令行安装也走这里。
+    /// 没有装载这一步，也就没有需要回滚的失败，旧版本的目录在落盘后删除。
+    pub load: bool,
+}
+
+impl Default for InstallOptions {
+    /// 验签跟随策略，落盘后装载。
+    fn default() -> Self {
+        Self {
+            require_signature: false,
+            load: true,
+        }
+    }
+}
 
 /// 安装大小限制（防解压炸弹）。
 #[derive(Debug, Clone)]
@@ -67,6 +90,17 @@ fn safe_rel_path(name: &str) -> Result<PathBuf, PluginError> {
 }
 
 impl PluginHost {
+    /// 安装包的解压限额（防解压炸弹）。按单文件、总量、条目数三个维度
+    /// 限制，缺省是 [`InstallLimits::default`]。
+    pub fn install_limits(&self) -> InstallLimits {
+        lock_read(&self.install_limits).clone()
+    }
+
+    /// 换安装包的解压限额，对之后的安装生效。
+    pub fn set_install_limits(&self, limits: InstallLimits) {
+        *lock_write(&self.install_limits) = limits;
+    }
+
     /// 从 zip 安装插件并装载。zip 布局：`plugin.toml` 在包根，
     /// 或所有文件都在同一个顶层目录下（macOS/Windows 打包工具常见形态）。
     ///
@@ -74,7 +108,19 @@ impl PluginHost {
     /// 签名直接拒绝（最终目录分毫不动）；关闭时不验。安装包必须带签名
     /// 的宿主走 [`Self::install_zip_signed`]——那条路与策略无关。
     pub fn install_zip(&self, zip_path: &Path, plugins_root: &Path) -> Result<String, PluginError> {
-        self.install_zip_inner(zip_path, plugins_root, self.require_signed())
+        self.install_zip_with(zip_path, plugins_root, InstallOptions::default())
+    }
+
+    /// 按给定选项安装：[`Self::install_zip`]、[`Self::install_zip_signed`]
+    /// 和「只落盘不装载」都是它的特例。
+    pub fn install_zip_with(
+        &self,
+        zip_path: &Path,
+        plugins_root: &Path,
+        options: InstallOptions,
+    ) -> Result<String, PluginError> {
+        let verify_signature = options.require_signature || self.require_signed();
+        self.install_zip_inner(zip_path, plugins_root, verify_signature, options.load)
     }
 
     /// 强制验签安装：无论策略 `require_signed` 开没开，包里都必须有能被
@@ -89,7 +135,14 @@ impl PluginHost {
         zip_path: &Path,
         plugins_root: &Path,
     ) -> Result<String, PluginError> {
-        self.install_zip_inner(zip_path, plugins_root, true)
+        self.install_zip_with(
+            zip_path,
+            plugins_root,
+            InstallOptions {
+                require_signature: true,
+                ..InstallOptions::default()
+            },
+        )
     }
 
     fn install_zip_inner(
@@ -97,8 +150,9 @@ impl PluginHost {
         zip_path: &Path,
         plugins_root: &Path,
         verify_signature: bool,
+        load: bool,
     ) -> Result<String, PluginError> {
-        let limits = InstallLimits::default();
+        let limits = self.install_limits();
         let file = std::fs::File::open(zip_path)?;
         let mut archive = zip::ZipArchive::new(file)
             .map_err(|e| PluginError::Manifest(format!("zip 读取失败: {e}")))?;
@@ -169,31 +223,49 @@ impl PluginHost {
         std::fs::create_dir_all(&staging)?;
 
         let mut total: u64 = 0;
-        for i in 0..archive.len() {
-            let mut zf = archive
-                .by_index(i)
-                .map_err(|e| PluginError::Manifest(format!("zip 读取失败: {e}")))?;
-            if zf.is_dir() {
-                continue;
+        let extracted = (|| -> Result<(), PluginError> {
+            for i in 0..archive.len() {
+                let mut zf = archive
+                    .by_index(i)
+                    .map_err(|e| PluginError::Manifest(format!("zip 读取失败: {e}")))?;
+                if zf.is_dir() {
+                    continue;
+                }
+                let name = zf
+                    .name()
+                    .map_err(|e| PluginError::Manifest(format!("zip 读取失败: {e}")))?
+                    .to_string();
+                let rel = safe_rel_path(&name)?;
+                let rel = rel
+                    .strip_prefix(&root_prefix)
+                    .map_err(|_| PluginError::Manifest("zip 条目在顶层目录之外".into()))?;
+                // 按实际写盘的字节数卡单文件和总量两个上限，多读一个字节就
+                // 判定超限。zip 库本身按头部声明的大小读并校验 CRC，这里
+                // 不依赖它：无上限的 io::copy 接的是外部输入。
+                let room = limits
+                    .max_file_size
+                    .min(limits.max_total_size.saturating_sub(total))
+                    .saturating_add(1);
+                let dest = staging.join(rel);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out = std::fs::File::create(&dest)?;
+                let written = std::io::copy(&mut (&mut zf).take(room), &mut out)?;
+                if written == room {
+                    return Err(PluginError::Manifest(if written > limits.max_file_size {
+                        format!("zip 内文件 {name:?} 解压后超过单文件上限")
+                    } else {
+                        "zip 解压总量超限".into()
+                    }));
+                }
+                total += written;
             }
-            let name = zf
-                .name()
-                .map_err(|e| PluginError::Manifest(format!("zip 读取失败: {e}")))?;
-            let rel = safe_rel_path(&name)?;
-            let rel = rel
-                .strip_prefix(&root_prefix)
-                .map_err(|_| PluginError::Manifest("zip 条目在顶层目录之外".into()))?;
-            total += zf.size();
-            if total > limits.max_total_size {
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err(PluginError::Manifest("zip 解压总量超限".into()));
-            }
-            let dest = staging.join(rel);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut out = std::fs::File::create(&dest)?;
-            std::io::copy(&mut zf, &mut out)?;
+            Ok(())
+        })();
+        if let Err(e) = extracted {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
         }
 
         // 验签在 staging 目录上做（解压后的形态 = 将来落盘的形态），
@@ -246,7 +318,12 @@ impl PluginHost {
         let final_dir = plugins_root.join(&manifest.id);
         let old_dir = plugins_root.join(format!(".old-{}-{pid}", manifest.id, pid = now_pid()));
         let _ = std::fs::remove_dir_all(&old_dir);
-        if final_dir.exists() {
+        // 覆盖安装：旧版本留到新版本装载成功之后才删。装载失败会把磁盘上的
+        // 目录、运行中的插件和插件存储都恢复成安装前的样子——新版本的
+        // plugin_migrate 可能已经改过存储，所以装载前先给它留一份快照。
+        let upgrading = final_dir.exists();
+        let storage_before = upgrading.then(|| self.plugin_storage(&manifest.id));
+        if upgrading {
             std::fs::rename(&final_dir, &old_dir)?;
         }
         if let Err(e) = std::fs::rename(&staging, &final_dir) {
@@ -254,21 +331,67 @@ impl PluginHost {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e.into());
         }
-        let _ = std::fs::remove_dir_all(&old_dir);
 
-        match self.load_dir(&final_dir) {
+        if !load {
+            let _ = std::fs::remove_dir_all(&old_dir);
+            return Ok(manifest.id);
+        }
+
+        let loaded = self.load_dir(&final_dir);
+        match loaded {
             Ok(id) => {
+                let _ = std::fs::remove_dir_all(&old_dir);
                 tracing::info!(plugin = %id, from = %zip_path.display(), "zip 安装完成");
                 Ok(id)
             }
+            // 首次安装：已落盘但装载失败，保留目录（下次启动重试），错误上报
+            Err(e) if !upgrading => Err(PluginError::At {
+                path: final_dir,
+                msg: Box::new(e),
+            }),
             Err(e) => {
-                // 已落盘但装载失败：保留目录（下次启动重试），错误上报
-                Err(PluginError::At {
-                    path: final_dir,
-                    msg: Box::new(e),
+                let restored = self
+                    .rollback_install(&final_dir, &old_dir, &manifest.id, storage_before)
+                    .err();
+                match &restored {
+                    None => tracing::warn!(
+                        plugin = %manifest.id,
+                        from = %zip_path.display(),
+                        error = %e,
+                        "新版本装载失败，已回滚到旧版本"
+                    ),
+                    Some(r) => tracing::error!(
+                        plugin = %manifest.id,
+                        from = %zip_path.display(),
+                        error = %e,
+                        restore_error = %r,
+                        "新版本装载失败，回滚旧版本也失败了"
+                    ),
+                }
+                Err(PluginError::UpdateFailed {
+                    error: Box::new(e),
+                    restored: restored.map(Box::new),
                 })
             }
         }
+    }
+
+    /// 覆盖安装失败后的回滚：拿掉新版本的目录，把旧目录改回来，插件存储
+    /// 换回安装前的内容，再把旧版本装回来。
+    fn rollback_install(
+        &self,
+        final_dir: &Path,
+        old_dir: &Path,
+        plugin_id: &str,
+        storage_before: Option<Vec<(String, serde_json::Value)>>,
+    ) -> Result<(), PluginError> {
+        // 失败的装载多半已经把旧插件卸了；早期失败（如 api_version 不符）
+        // 时旧插件还在，重装一遍等于原地重载，所以这里一律先卸
+        let _ = self.unload(plugin_id);
+        std::fs::remove_dir_all(final_dir)?;
+        std::fs::rename(old_dir, final_dir)?;
+        self.replace_plugin_storage(plugin_id, storage_before.unwrap_or_default());
+        self.load_dir(final_dir).map(|_| ())
     }
 
     /// 卸载并删除插件目录（按已加载插件记录的目录；不在 plugins_root

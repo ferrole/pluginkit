@@ -75,6 +75,7 @@ pub use files::{FileExportFn, FileStore};
 pub use handlers::HostHandlerFn;
 pub use host::{HookOutcome, HostEvent, HostWakeFn, PluginHost};
 pub use host_api::{EngineCtx, EngineHook, api_surface};
+pub use install::{InstallLimits, InstallOptions};
 pub use host_descriptor::{
     HOST_DESCRIPTOR_FILE, HostDescriptor, HostHandler, HookEvent, TaskKind, UiNodeDecl,
 };
