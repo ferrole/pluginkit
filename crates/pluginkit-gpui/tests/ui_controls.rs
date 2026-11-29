@@ -763,3 +763,75 @@ fn render() {
         });
     }
 }
+
+/// 渲染函数连错只熔断出错的那个面板：面板不再执行脚本，同插件的别的
+/// 面板照常，插件保持启用。
+#[test]
+fn failing_panel_trips_alone() {
+    let host = PluginHost::new(
+        SandboxPolicy::default(),
+        BreakerConfig {
+            max_errors: 3,
+            window: std::time::Duration::from_secs(60),
+        },
+    );
+    host.load_source(
+        "id = \"p\"\nname = \"p\"\npermissions = [\"panel\", \"storage\"]\n",
+        r#"
+let hits = 0;
+fn plugin_init() {
+    register_panel("bad", "renderBad", "right");
+    register_panel("good", "renderGood", "right");
+}
+fn renderBad() { hits += 1; throw "bad"; }
+fn renderGood() { #{ type: "text", text: "好" } }
+fn hits() { hits; }
+"#,
+    )
+    .expect("加载测试插件");
+    let bridge = UiBridge::new(host, Theme::default());
+
+    let mut cx = TestAppContext::single();
+    {
+        let visual = cx.add_empty_window();
+        let view_entity = visual.new_window_entity(|_, _| BridgeProbe { bridge });
+        visual.update_window_entity(&view_entity, |view, window, cx| {
+            fn panel(bridge: &UiBridge, id: &str) -> pluginkit::PanelEntry {
+                bridge
+                    .panels()
+                    .into_iter()
+                    .find(|panel| panel.id == id)
+                    .unwrap_or_else(|| panic!("面板 {id} 应已登记"))
+            }
+            // render_panel 不返回错误：出错时原位画错误占位
+            for _ in 0..3 {
+                view.bridge
+                    .render_panel(&panel(&view.bridge, "bad"), "right", window, cx);
+            }
+            // 每次现取：不让对 bridge 的借用跨过下面的 render_panel
+            fn hits(host: &PluginHost) -> serde_json::Value {
+                host.call_plugin_fn("p", "hits", &[]).unwrap()
+            }
+            assert_eq!(hits(&view.bridge.host), 3);
+            let tripped = view.bridge.host.tripped_sites("p");
+            assert_eq!(tripped.len(), 1, "{tripped:?}");
+            assert_eq!(tripped[0].0, "面板 \"bad\"");
+
+            view.bridge
+                .render_panel(&panel(&view.bridge, "bad"), "right", window, cx);
+            assert_eq!(hits(&view.bridge.host), 3, "熔断后渲染函数不再执行");
+            let shown = format!("{:?}", view.bridge.error_for("bad"));
+            assert!(shown.contains("已熔断"), "面板上说明它已熔断: {shown}");
+            view.bridge
+                .render_panel(&panel(&view.bridge, "good"), "right", window, cx);
+            assert!(
+                view.bridge.error_for("good").is_none(),
+                "同插件的另一个面板照常渲染"
+            );
+            assert!(matches!(
+                view.bridge.host.plugin_state("p"),
+                Some(pluginkit::PluginState::Active)
+            ));
+        });
+    }
+}

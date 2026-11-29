@@ -445,7 +445,7 @@ fn do_boom() { throw "always fails"; }
 "#;
     h.load_source(MANIFEST, script).unwrap();
     for _ in 0..3 {
-        assert!(h.call_command("boom", &[]).is_err());
+        assert!(h.call_plugin_fn("demo", "do_boom", &[]).is_err());
     }
     match h.plugin_state("demo") {
         Some(PluginState::Disabled { reason }) => assert!(reason.contains("熔断")),

@@ -51,6 +51,12 @@ pub enum HostEvent {
     Enabled {
         plugin_id: String,
     },
+    /// 某个扩展点（命令、界面、hook 事件）熔断；插件本身仍然启用。
+    SiteTripped {
+        plugin_id: String,
+        site: String,
+        reason: String,
+    },
     Reloaded {
         plugin_id: String,
     },
@@ -96,6 +102,15 @@ pub struct PluginHost {
     /// 有插件处于熔断等待恢复：置位时 `poll_tasks` 才去逐个检查冷却，
     /// 平时是 O(1)。
     recovery_pending: AtomicBool,
+}
+
+/// 一次调用在熔断里的归属：`name` 是扩展点的名字（命令、界面、hook
+/// 事件），出错只记到它名下；None 按整个插件计。`probe` 表示这次是扩展点
+/// 熔断冷却后的探测。
+struct CallSite<'a> {
+    name: Option<&'a str>,
+    probe: bool,
+    policy: Arc<dyn crate::policy::BreakerPolicy>,
 }
 
 /// 熔断自动恢复的判定结果。
@@ -536,6 +551,7 @@ impl PluginHost {
             let _ = self.call_in_slot(
                 &slot,
                 &p.plugin_id,
+                Some("任务进度回投"),
                 "on_task_progress",
                 std::slice::from_ref(&payload),
             );
@@ -560,7 +576,7 @@ impl PluginHost {
             payload.insert(if o.ok { "value" } else { "error" }.into(), o.value.clone());
             let args = [serde_json::Value::Object(payload)];
             if self.ready(&slot, "on_task_done") {
-                let _ = self.call_in_slot(&slot, &plugin_id, "on_task_done", &args);
+                let _ = self.call_in_slot(&slot, &plugin_id, Some("任务结果回投"), "on_task_done", &args);
             } else {
                 // 静默丢弃会让脚本作者以为 task_run 没生效——留下可查的线索。
                 push_log(
@@ -594,7 +610,8 @@ impl PluginHost {
         let slot = self
             .slot(&entry.plugin_id)
             .ok_or_else(|| PluginError::NotLoaded(entry.plugin_id.clone()))?;
-        self.call_in_slot(&slot, &entry.plugin_id, &entry.fn_name, args)
+        let site = format!("命令 {name:?}");
+        self.call_in_slot(&slot, &entry.plugin_id, Some(&site), &entry.fn_name, args)
     }
 
     /// 直接调用指定插件的导出函数（渲染面板等桥接场景用；UI 层经此取
@@ -632,7 +649,57 @@ impl PluginHost {
                 "插件 {plugin_id} 缺少函数 {fn_name:?}"
             )));
         }
-        self.call_in_slot_bounded(&slot, plugin_id, fn_name, args, timeout)
+        self.call_in_slot_bounded(&slot, plugin_id, None, fn_name, args, timeout)
+    }
+
+    /// 同 [`Self::call_plugin_fn_with`]，但这次调用归属 `site`：一个扩展点
+    /// 的名字，如界面 id。带归属的调用出错只停这个扩展点，插件其余部分
+    /// 照常；不带归属的出错按整个插件计。熔断中的扩展点不执行脚本，返回
+    /// [`PluginError::Tripped`]。
+    pub fn call_plugin_fn_at(
+        &self,
+        plugin_id: &str,
+        site: &str,
+        fn_name: &str,
+        args: &[serde_json::Value],
+        timeout: Option<std::time::Duration>,
+    ) -> Result<serde_json::Value, PluginError> {
+        let slot = self
+            .slot(plugin_id)
+            .ok_or_else(|| PluginError::NotLoaded(plugin_id.to_string()))?;
+        self.call_in_slot_bounded(&slot, plugin_id, Some(site), fn_name, args, timeout)
+    }
+
+    /// 插件当前熔断中的扩展点：(归属, 熔断原因)，按归属名排序。
+    pub fn tripped_sites(&self, plugin_id: &str) -> Vec<(String, String)> {
+        let Some(slot) = self.slot(plugin_id) else {
+            return Vec::new();
+        };
+        let mut sites: Vec<(String, String)> = lock(&slot.exec)
+            .sites
+            .iter()
+            .filter(|(_, state)| state.tripped_at.is_some())
+            .map(|(site, state)| (site.clone(), state.reason.clone()))
+            .collect();
+        sites.sort_by(|a, b| a.0.cmp(&b.0));
+        sites
+    }
+
+    /// 清掉插件熔断中的扩展点，下一次调用照常执行。`site` 给了只清那
+    /// 一个，否则全清。插件的状态、登记和内存状态都不动；默认的熔断策略
+    /// 不自动恢复，宿主让用户「重试」时用它。插件不存在返回 false。
+    pub fn clear_tripped(&self, plugin_id: &str, site: Option<&str>) -> bool {
+        let Some(slot) = self.slot(plugin_id) else {
+            return false;
+        };
+        let mut exec = lock(&slot.exec);
+        match site {
+            Some(site) => {
+                exec.sites.remove(site);
+            }
+            None => exec.sites.clear(),
+        }
+        true
     }
 
     /// 事件钩子广播：按注册顺序调所有订阅者，单插件失败不影响其他。
@@ -687,8 +754,14 @@ impl PluginHost {
             if *lock_read(&slot.state) != PluginState::Active {
                 continue;
             }
-            let result =
-                self.call_in_slot(&slot, &plugin_id, &fn_name, std::slice::from_ref(&payload));
+            let site = format!("hook 事件 {event:?}");
+            let result = self.call_in_slot(
+                &slot,
+                &plugin_id,
+                Some(&site),
+                &fn_name,
+                std::slice::from_ref(&payload),
+            );
             outcomes.push(HookOutcome { plugin_id, result });
         }
         outcomes
@@ -707,15 +780,18 @@ impl PluginHost {
     }
 
     /// 在插件的执行锁内调一个函数——宿主唯一的脚本执行入口。非活跃 →
-    /// NotLoaded；出错计入熔断。锁序：执行锁 → 共享表，不反向。
+    /// NotLoaded；出错计入熔断。`site` 是这次调用归属的扩展点，带归属的
+    /// 出错只停它自己（见 [`Self::call_plugin_fn_at`]）。锁序：执行锁 →
+    /// 共享表，不反向。
     fn call_in_slot(
         &self,
         slot: &PluginSlot,
         plugin_id: &str,
+        site: Option<&str>,
         fn_name: &str,
         args: &[serde_json::Value],
     ) -> Result<serde_json::Value, PluginError> {
-        self.call_in_slot_bounded(slot, plugin_id, fn_name, args, self.policy.call_timeout)
+        self.call_in_slot_bounded(slot, plugin_id, site, fn_name, args, self.policy.call_timeout)
     }
 
     /// [`Self::call_in_slot`]，但用调用方给的墙钟时间片（None = 不限时）。
@@ -723,6 +799,7 @@ impl PluginHost {
         &self,
         slot: &PluginSlot,
         plugin_id: &str,
+        site: Option<&str>,
         fn_name: &str,
         args: &[serde_json::Value],
         timeout: Option<std::time::Duration>,
@@ -738,11 +815,42 @@ impl PluginHost {
                 }
             }
         }
+        let policy = Arc::clone(&lock_read(&self.handles.breaker_policy));
+        let mut call_site = CallSite {
+            name: site.filter(|site| policy.isolate(plugin_id, site)),
+            probe: false,
+            policy,
+        };
+        if let Some(site) = call_site.name
+            && let Some(state) = exec.sites.get(site)
+            && state.tripped_at.is_some()
+        {
+            match call_site.policy.recover_after(plugin_id, state.trips) {
+                // 熔断中的扩展点不执行脚本；冷却到期后的下一次调用是探测
+                Some(cooldown) if state.tripped_at.is_some_and(|at| at.elapsed() >= cooldown) => {
+                    call_site.probe = true;
+                }
+                _ => {
+                    return Err(PluginError::Tripped {
+                        target: site.to_string(),
+                        reason: state.reason.clone(),
+                    });
+                }
+            }
+        }
         let result = exec.call(&self.handles, &slot.manifest, timeout, fn_name, args);
         let result = self.enforce_state_budget(slot, plugin_id, &mut exec, result);
         match &result {
-            Ok(_) => self.note_success(&mut exec),
-            Err(e) => self.record_error(slot, plugin_id, &mut exec, e),
+            Ok(_) => {
+                self.note_success(&mut exec);
+                // 探测成功：这个扩展点的熔断簿记清零
+                if let Some(site) = call_site.name
+                    && exec.sites.get(site).is_some_and(|state| state.tripped_at.is_some())
+                {
+                    exec.sites.remove(site);
+                }
+            }
+            Err(e) => self.record_error(slot, plugin_id, &mut exec, e, &call_site),
         }
         result
     }
@@ -790,13 +898,16 @@ impl PluginHost {
     }
 
     /// 熔断：滑动窗口内运行错误达到阈值 → 自动禁用 + 事件。调用方持有
-    /// 该插件的执行锁（错误环在执行态里）。
+    /// 该插件的执行锁（错误环在执行态里）。带归属的调用只记到归属名下
+    /// （[`Self::record_site_error`]）；内存状态超限不算某个扩展点的问题，
+    /// 状态已经整个清空了，仍按插件计。
     fn record_error(
         &self,
         slot: &PluginSlot,
         plugin_id: &str,
         exec: &mut LoadedPlugin,
         err: &PluginError,
+        call_site: &CallSite<'_>,
     ) {
         push_log(&self.handles, plugin_id, LogLevel::Error, &format!("{err}"));
         if !err.is_runtime_failure() {
@@ -804,8 +915,12 @@ impl PluginHost {
         }
         // 详情页「上次错误」：记全文（含行号），加载/重载时清零
         exec.last_error = Some(err.to_string());
-        let policy = Arc::clone(&lock_read(&self.handles.breaker_policy));
-        if !policy.count(plugin_id, err) {
+        if !call_site.policy.count(plugin_id, err) {
+            return;
+        }
+        let state_overflow = matches!(err, PluginError::Limit { kind: "state", .. });
+        if let Some(site) = call_site.name.filter(|_| !state_overflow) {
+            self.record_site_error(plugin_id, site, call_site.probe, exec, err);
             return;
         }
         let now = Instant::now();
@@ -850,6 +965,58 @@ impl PluginHost {
                 reason,
             });
         }
+    }
+
+    /// 带归属的调用出错：记到这个扩展点名下，窗口内达到阈值只停它自己。
+    /// `probe` 表示这次是熔断冷却后的探测，探测失败直接重新熔断。
+    /// 调用方持有该插件的执行锁。
+    fn record_site_error(
+        &self,
+        plugin_id: &str,
+        site: &str,
+        probe: bool,
+        exec: &mut LoadedPlugin,
+        err: &PluginError,
+    ) {
+        let now = Instant::now();
+        let state = exec.sites.entry(site.to_string()).or_default();
+        if !probe {
+            state.errors.push_back(now);
+            while let Some(front) = state.errors.front() {
+                if now.duration_since(*front) > self.breaker.window {
+                    state.errors.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if state.errors.len() < self.breaker.max_errors {
+                return;
+            }
+        }
+        let reason = if probe {
+            format!("熔断冷却后的探测又出错（最近: {err}）")
+        } else {
+            format!(
+                "窗口 {:?} 内 {} 次运行错误（最近: {err}）",
+                self.breaker.window,
+                state.errors.len()
+            )
+        };
+        state.errors.clear();
+        state.trips += 1;
+        state.tripped_at = Some(now);
+        state.reason = reason.clone();
+        push_log(
+            &self.handles,
+            plugin_id,
+            LogLevel::Warn,
+            &format!("{site} 已熔断，不再执行；插件的其余部分照常。{reason}"),
+        );
+        self.push_event(HostEvent::SiteTripped {
+            plugin_id: plugin_id.to_string(),
+            site: site.to_string(),
+            reason,
+        });
     }
 
     /// 熔断冷却到期的插件自动恢复（调用方持执行锁，且已确认它未启用）。
@@ -1065,10 +1232,37 @@ impl PluginHost {
     }
 
     /// 熔断滑动窗口内的错误计数（与 [`BreakerConfig::max_errors`] 对照展示）。
+    /// 带归属的调用记在各自的扩展点名下，这里把它们的窗口内计数也加
+    /// 进来；单个扩展点离阈值还有多远看 [`Self::site_error_count`]。
     pub fn error_count_of(&self, plugin_id: &str) -> usize {
-        self.slot(plugin_id)
-            .map(|s| lock(&s.exec).errors.len())
-            .unwrap_or(0)
+        let Some(slot) = self.slot(plugin_id) else {
+            return 0;
+        };
+        let exec = lock(&slot.exec);
+        exec.errors.len()
+            + exec
+                .sites
+                .values()
+                .map(|state| self.in_window(state))
+                .sum::<usize>()
+    }
+
+    /// 某个扩展点在熔断滑动窗口内的错误计数；没有记录返回 0。
+    pub fn site_error_count(&self, plugin_id: &str, site: &str) -> usize {
+        let Some(slot) = self.slot(plugin_id) else {
+            return 0;
+        };
+        let exec = lock(&slot.exec);
+        exec.sites.get(site).map(|state| self.in_window(state)).unwrap_or(0)
+    }
+
+    fn in_window(&self, state: &crate::plugin::SiteBreaker) -> usize {
+        let now = Instant::now();
+        state
+            .errors
+            .iter()
+            .filter(|at| now.duration_since(**at) <= self.breaker.window)
+            .count()
     }
 
     /// 熔断阈值（UI 拼进度展示用）。

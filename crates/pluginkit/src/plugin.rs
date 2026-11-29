@@ -270,6 +270,19 @@ pub(crate) struct LoadedPlugin {
     pub(crate) breaker_trips: u32,
     pub(crate) tripped_at: Option<Instant>,
     pub(crate) recovered_at: Option<Instant>,
+    /// 各扩展点（命令、界面、hook 事件）自己的熔断簿记。带归属的调用出错
+    /// 记在这里，达到阈值只停那个扩展点。
+    pub(crate) sites: HashMap<String, SiteBreaker>,
+}
+
+/// 一个扩展点的熔断簿记，字段含义同 [`LoadedPlugin`] 里的插件级簿记。
+#[derive(Default)]
+pub(crate) struct SiteBreaker {
+    pub(crate) errors: VecDeque<Instant>,
+    pub(crate) trips: u32,
+    pub(crate) tripped_at: Option<Instant>,
+    /// 熔断原因：再调用时原样放进 `PluginError::Tripped`。
+    pub(crate) reason: String,
 }
 
 impl LoadedPlugin {
@@ -347,6 +360,7 @@ impl LoadedPlugin {
 
     pub(crate) fn reset_scope(&mut self) -> Result<(), PluginError> {
         self.scope = rhai::Scope::new();
+        self.sites.clear();
         if let Some(program) = &self.program {
             return rhai::grain::Vm::new(&self.engine)
                 .run_with_scope(&mut self.scope, program)

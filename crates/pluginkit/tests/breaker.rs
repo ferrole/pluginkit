@@ -1,5 +1,9 @@
-//! 熔断策略：哪些错误计入由宿主决定；熔断后可自动恢复（半开），冷却
-//! 随连续熔断次数退避。
+//! 插件级熔断与熔断策略：哪些错误计入由宿主决定；熔断后可自动恢复
+//! （半开），冷却随连续熔断次数退避。
+//!
+//! 这里的调用都不带归属（直接 `call_plugin_fn`），出错按整个插件计。
+//! 带归属的调用（命令、界面、hook 事件）只停出错的那个扩展点，见
+//! `breaker_sites.rs`。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,7 +51,7 @@ const BASE: Duration = Duration::from_millis(50);
 #[test]
 fn default_policy_never_recovers() {
     let host = host(1, None);
-    assert!(host.call_command("boom", &[]).is_err());
+    assert!(host.call_plugin_fn("p", "do_boom", &[]).is_err());
     assert!(is_disabled(&host));
     std::thread::sleep(Duration::from_millis(80));
     host.poll_tasks();
@@ -60,7 +64,7 @@ fn default_policy_never_recovers() {
 #[test]
 fn recovers_after_cooldown_with_backoff() {
     let host = host(1, Some(BASE));
-    host.call_command("boom", &[]).unwrap_err();
+    host.call_plugin_fn("p", "do_boom", &[]).unwrap_err();
     host.drain_events();
 
     std::thread::sleep(Duration::from_millis(20));
@@ -79,7 +83,7 @@ fn recovers_after_cooldown_with_backoff() {
     );
 
     // 第二次熔断：冷却 100ms，80ms 时还没到
-    host.call_command("boom", &[]).unwrap_err();
+    host.call_plugin_fn("p", "do_boom", &[]).unwrap_err();
     std::thread::sleep(Duration::from_millis(80));
     host.poll_tasks();
     assert!(is_disabled(&host), "第二次熔断的冷却应翻倍");
@@ -92,7 +96,7 @@ fn recovers_after_cooldown_with_backoff() {
 #[test]
 fn a_call_after_cooldown_triggers_recovery() {
     let host = host(1, Some(BASE));
-    host.call_command("boom", &[]).unwrap_err();
+    host.call_plugin_fn("p", "do_boom", &[]).unwrap_err();
     std::thread::sleep(Duration::from_millis(80));
     assert_eq!(
         host.call_plugin_fn("p", "do_ok", &[]).unwrap(),
@@ -125,7 +129,7 @@ fn ok() { 1; }
 "#,
     )
     .unwrap();
-    host.call_command("boom", &[]).unwrap_err();
+    host.call_plugin_fn("q", "do_boom", &[]).unwrap_err();
     std::thread::sleep(Duration::from_millis(80));
     let err = host.call_plugin_fn("q", "ok", &[]).unwrap_err();
     assert!(err.to_string().contains("plugin_init 失败"), "{err}");
@@ -161,7 +165,7 @@ fn do_spin() { let x = 0; loop { x += 1; } }
     let strict = PluginHost::new(policy.clone(), breaker.clone());
     strict.load_source(MANIFEST, script).unwrap();
     for _ in 0..2 {
-        assert!(strict.call_command("spin", &[]).is_err());
+        assert!(strict.call_plugin_fn("p", "do_spin", &[]).is_err());
     }
     assert!(is_disabled(&strict), "默认策略：超时也计入");
 
@@ -169,7 +173,7 @@ fn do_spin() { let x = 0; loop { x += 1; } }
     lenient.set_breaker_policy(Arc::new(IgnoreTimeout));
     lenient.load_source(MANIFEST, script).unwrap();
     for _ in 0..5 {
-        assert!(lenient.call_command("spin", &[]).is_err());
+        assert!(lenient.call_plugin_fn("p", "do_spin", &[]).is_err());
     }
     assert!(!is_disabled(&lenient), "策略不计入超时，不该熔断");
     assert!(lenient.last_error_of("p").is_some(), "错误照常记录");
@@ -178,7 +182,7 @@ fn do_spin() { let x = 0; loop { x += 1; } }
 #[test]
 fn manual_disable_after_a_trip_is_not_recovered() {
     let host = host(1, Some(BASE));
-    host.call_command("boom", &[]).unwrap_err();
+    host.call_plugin_fn("p", "do_boom", &[]).unwrap_err();
     host.disable("p", "用户关掉的").unwrap();
     std::thread::sleep(Duration::from_millis(80));
     host.poll_tasks();
@@ -202,7 +206,7 @@ fn a_healthy_window_resets_the_backoff() {
     host.set_breaker_policy(Arc::new(ExponentialRecovery::new(BASE)));
     host.load_source(MANIFEST, SCRIPT).unwrap();
 
-    host.call_command("boom", &[]).unwrap_err();
+    host.call_plugin_fn("p", "do_boom", &[]).unwrap_err();
     std::thread::sleep(Duration::from_millis(80));
     host.poll_tasks();
     host.call_command("ok", &[]).unwrap();
@@ -210,7 +214,7 @@ fn a_healthy_window_resets_the_backoff() {
     std::thread::sleep(Duration::from_millis(80));
     host.call_command("ok", &[]).unwrap();
 
-    host.call_command("boom", &[]).unwrap_err();
+    host.call_plugin_fn("p", "do_boom", &[]).unwrap_err();
     std::thread::sleep(Duration::from_millis(80));
     host.poll_tasks();
     assert!(

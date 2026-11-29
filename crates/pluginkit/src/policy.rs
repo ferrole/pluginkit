@@ -122,6 +122,17 @@ pub trait BreakerPolicy: Send + Sync {
         true
     }
 
+    /// 出错的调用归属某个扩展点（命令、界面、hook 事件）时，是只停这个
+    /// 扩展点（true），还是按整个插件计（false）。缺省只停扩展点，所以
+    /// 一个渲染函数连错不会连累插件的其他功能。返回 false 时这些错误
+    /// 进插件级的计数。
+    ///
+    /// 内存状态超限不受它影响，一律按插件计。
+    fn isolate(&self, plugin_id: &str, site: &str) -> bool {
+        let _ = (plugin_id, site);
+        true
+    }
+
     /// 熔断后多久自动恢复（半开）：冷却结束后插件重新初始化并回到活跃，
     /// 之后的调用就是探测，再错重新熔断。`trips` 是连续熔断次数。返回
     /// None 表示不自动恢复，只能等宿主手动 `enable`。

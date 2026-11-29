@@ -32,6 +32,10 @@ pub enum PluginError {
     FnMissing(String),
     #[error("插件未加载: {0}")]
     NotLoaded(String),
+    /// 扩展点（命令、界面、hook 事件）熔断中，这次调用没有执行脚本。
+    /// 不是脚本错误，不计入熔断；`target` 是调用方给的归属名。
+    #[error("已熔断，不再执行: {target}（{reason}）")]
+    Tripped { target: String, reason: String },
     #[error("IO 错误: {0}")]
     Io(#[from] std::io::Error),
     #[error("插件存储错误: {0}")]

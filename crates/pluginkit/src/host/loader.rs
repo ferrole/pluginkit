@@ -220,6 +220,7 @@ impl PluginHost {
             timer,
             errors: VecDeque::new(),
             last_error: None,
+            sites: HashMap::new(),
             denied,
             breaker_trips: 0,
             tripped_at: None,

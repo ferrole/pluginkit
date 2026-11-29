@@ -128,6 +128,8 @@ fn on_task_done(result) {
 | `unload`、`disable`、`enable`、`reload_from_dir`、`reload_script` | 卸载、停用、启用、热重载 |
 | `call_command`、`call_plugin_fn`、`call_hook` | 调用命令、调用插件函数、广播 hook 事件 |
 | `call_plugin_fn_with` | 同上，但用调用方给的墙钟时间片：渲染这类跑在帧里的调用可以给更短的预算 |
+| `call_plugin_fn_at` | 同上，但调用归属一个扩展点（界面 id 等）：出错只停这个扩展点，不停整个插件 |
+| `tripped_sites`、`clear_tripped`、`site_error_count` | 查熔断中的扩展点、清掉它们（让它重试）、查某个扩展点在熔断窗口内错了几次 |
 | `call_hook_to`、`declare_hook_event` | 定向投递 hook 事件；登记事件的投递范围（广播或定向） |
 | `registry_snapshot`、`panels`、`pages`、`menus` 等 | 读取插件的登记内容 |
 | `drain_events`、`take_logs`、`poll_tasks` | 取走装载事件、插件日志、后台任务结果 |
@@ -228,7 +230,11 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 - **内存状态**：脚本留在顶层变量里的内容跨调用保留，估算字节数默认上限 1MB（`max_state_bytes`，0 表示不限）。超过后这次调用返回 `Limit` 错误（`kind` 为 `state`），插件的内存状态清空并重新初始化，`plugin_init` 会重新跑。一次调用里建了又丢的大对象不算在里面，要长期保留的数据放 storage 或文件沙箱。
 - **任务超时**：`set_task_timeout(kind, Some(时长))` 或描述文件里的 `timeout_ms`。到点还没交回结果的任务，`on_task_done` 收到 `code` 为 `timeout` 的失败，未回投名额立即释放，取消令牌置位，runner 之后才交回的结果丢弃。默认不限。设了超时的宿主会多一条看门狗线程，没有带截止时间的任务时挂起。
 - **任务取消**：`task_cancel` 置位取消令牌。runner 覆写 `TaskRunner::run_with_cancel` 并查 `cancel.is_cancelled()` 就能提前收工；没覆写的 runner 照跑完，只是结果不回投。
-- **熔断**：滑动窗口内运行错误达到阈值就自动禁用插件，默认 60 秒内 5 次。哪些错误计入、熔断后要不要自动恢复由 `BreakerPolicy` 决定（`set_breaker_policy`）。内置的 `ExponentialRecovery` 在冷却后自动恢复，冷却随连续熔断次数翻倍，插件健康运行满一个窗口后清零；冷却是否到期在每次调用插件和 `poll_tasks` 时检查。手动禁用的插件不参与自动恢复。
+- **熔断**：滑动窗口内运行错误达到阈值就停掉出错的调用方，默认 60 秒内 5 次。
+  - 带归属的调用只停出错的那个扩展点，插件其余部分照常：命令（`call_command`）、hook 事件（`call_hook`）、任务回投，以及宿主用 `call_plugin_fn_at` 标了归属的调用（pluginkit-gpui 渲染面板、modal、页面时标了界面 id）。熔断中的扩展点不再执行脚本，返回 `PluginError::Tripped`，发 `HostEvent::SiteTripped`；用 `tripped_sites` 查，`clear_tripped` 清。
+  - 不带归属的调用（`call_plugin_fn`）出错按整个插件计，达到阈值自动禁用插件。
+  - 哪些错误计入、熔断后要不要自动恢复由 `BreakerPolicy` 决定（`set_breaker_policy`）。内置的 `ExponentialRecovery` 在冷却后自动恢复，冷却随连续熔断次数翻倍，健康运行满一个窗口后清零。策略的 `isolate` 返回 `false` 可以让某些归属改回按整个插件计。
+  - 内存状态超限一律按整个插件计。手动禁用的插件不参与自动恢复。
 - **网络**：脚本要先有 `net` 权限；清单的 `net_urls` 非空时只能访问匹配的地址；最后还要过宿主的 `net_http` 出站策略。
 - **文件**：`files` 函数只在宿主调用 `set_files_root` 之后才注册。
 - **图片**：描述树的 `image` 节点只能引用插件自己的文件沙箱和宿主用 `set_image_roots` 放行的目录，`resolve_image` 做这个判断：相对路径按沙箱解析，绝对路径要落在上述目录内，符号链接按指向的真实位置判定。

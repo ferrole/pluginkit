@@ -62,9 +62,9 @@ fn plugin_disable(reason) {
 "#,
     )
     .unwrap();
-    assert!(host.call_command("boom", &[]).is_err());
+    assert!(host.call_plugin_fn("demo", "do_boom", &[]).is_err());
     assert!(storage(&host, "disabled").is_null(), "还没熔断，不该通知");
-    assert!(host.call_command("boom", &[]).is_err());
+    assert!(host.call_plugin_fn("demo", "do_boom", &[]).is_err());
     assert!(matches!(
         host.plugin_state("demo"),
         Some(PluginState::Disabled { .. })

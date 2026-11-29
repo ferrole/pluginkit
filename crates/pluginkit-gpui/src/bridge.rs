@@ -551,21 +551,33 @@ impl UiBridge {
             kind,
         } = f;
         self.track_surface(id, plugin_id);
+        // 带界面归属：渲染函数连错只熔断这个界面，插件的其余部分照常
         let value = self
             .host
-            .call_plugin_fn_with(plugin_id, open_fn, args, self.render_budget())
+            .call_plugin_fn_at(
+                plugin_id,
+                &format!("{kind} {id:?}"),
+                open_fn,
+                args,
+                self.render_budget(),
+            )
             .map_err(|e| {
+                // 熔断中的界面不重复写日志：核心在熔断那一刻告警过，而
+                // 渲染每帧都跑
+                let tripped = matches!(e, PluginError::Tripped { .. });
                 let m = match e {
                     PluginError::Runtime(m) => m,
                     other => other.to_string(),
                 };
                 // 渲染错误双通道：页面照旧显示给用户，同时进插件日志面板
                 // ——只在页面上显示的话，作者无从定位（本插件日志一条不剩）。
-                self.host.log_plugin(
-                    plugin_id,
-                    pluginkit::LogLevel::Error,
-                    &format!("{kind} {id:?} 渲染失败（{open_fn}）: {m}"),
-                );
+                if !tripped {
+                    self.host.log_plugin(
+                        plugin_id,
+                        pluginkit::LogLevel::Error,
+                        &format!("{kind} {id:?} 渲染失败（{open_fn}）: {m}"),
+                    );
+                }
                 m
             })?;
         let tree = parse_tree(&value).map_err(|e| {
@@ -719,23 +731,27 @@ impl UiBridge {
         self.track_surface(&panel.id, &panel.plugin_id);
         let value = self
             .host
-            .call_plugin_fn_with(
+            .call_plugin_fn_at(
                 &panel.plugin_id,
+                &format!("面板 {:?}", panel.id),
                 &panel.render_fn,
                 &[],
                 self.render_budget(),
             )
             .map_err(|e| {
+                // 与 page/modal 同款双通道：显示 + 插件日志；熔断中的不重复写
+                let tripped = matches!(e, PluginError::Tripped { .. });
                 let m = match e {
                     PluginError::Runtime(m) => m,
                     other => other.to_string(),
                 };
-                // 与 page/modal 同款双通道：显示 + 插件日志
-                self.host.log_plugin(
-                    &panel.plugin_id,
-                    pluginkit::LogLevel::Error,
-                    &format!("panel {:?} 渲染失败（{}）: {m}", panel.id, panel.render_fn),
-                );
+                if !tripped {
+                    self.host.log_plugin(
+                        &panel.plugin_id,
+                        pluginkit::LogLevel::Error,
+                        &format!("panel {:?} 渲染失败（{}）: {m}", panel.id, panel.render_fn),
+                    );
+                }
                 m
             })?;
         let tree = parse_tree(&value).map_err(|e| {
