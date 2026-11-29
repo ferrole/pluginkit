@@ -332,6 +332,19 @@ impl LoadedPlugin {
         self.ast.iter_functions().any(|f| f.name == name)
     }
 
+    /// 跨调用保留的内存状态（顶层变量）的估算字节数是否超过 `limit`。
+    /// 超过了就提前返回，不量完。
+    pub(crate) fn state_exceeds(&self, limit: usize) -> bool {
+        let mut remaining = limit.max(1);
+        for (_, _, value) in self.scope.iter_raw() {
+            remaining -= dynamic_size(value, remaining, 0);
+            if remaining == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn reset_scope(&mut self) -> Result<(), PluginError> {
         self.scope = rhai::Scope::new();
         if let Some(program) = &self.program {
@@ -343,6 +356,51 @@ impl LoadedPlugin {
             .run_ast_with_scope(&mut self.scope, &self.ast)
             .map_err(|e| PluginError::Runtime(e.to_string()))
     }
+}
+
+/// 量内存状态时最多走进多少层嵌套。更深的状态按超限处理：递归量深嵌套
+/// 的结构有爆栈风险，而状态嵌套一百层在实际插件里不会出现。
+const MAX_STATE_DEPTH: u32 = 100;
+
+/// `value` 的估算字节数，最多量到 `remaining`：返回值不小于 `remaining`
+/// 就表示至少有 `remaining` 这么多。每个值按 [`Dynamic`] 自身的大小计，
+/// 字符串、blob 加内容长度，map 加键的长度，数组和 map 计入子项，柯里化
+/// 的函数指针计入它带的参数（闭包捕获的变量存在这里）。
+fn dynamic_size(value: &Dynamic, remaining: usize, depth: u32) -> usize {
+    let atom = std::cmp::min(std::mem::size_of::<Dynamic>(), remaining);
+    if remaining == atom || depth > MAX_STATE_DEPTH {
+        return remaining;
+    }
+    let mut rest = remaining - atom;
+    if let Ok(s) = value.as_immutable_string_ref() {
+        rest -= s.len().min(rest);
+    } else if let Ok(blob) = value.as_blob_ref() {
+        rest -= blob.len().min(rest);
+    } else if let Ok(arr) = value.as_array_ref() {
+        for item in arr.iter() {
+            rest -= dynamic_size(item, rest, depth + 1);
+            if rest == 0 {
+                return remaining;
+            }
+        }
+    } else if let Ok(map) = value.as_map_ref() {
+        for (key, item) in map.iter() {
+            rest -= key.len().min(rest);
+            rest -= dynamic_size(item, rest, depth + 1);
+            if rest == 0 {
+                return remaining;
+            }
+        }
+    } else if value.is::<rhai::FnPtr>() {
+        let f = value.clone().cast::<rhai::FnPtr>();
+        for item in f.curry() {
+            rest -= dynamic_size(item, rest, depth + 1);
+            if rest == 0 {
+                return remaining;
+            }
+        }
+    }
+    remaining - rest
 }
 
 /// 脚本侧运行时错误（`EvalAltResult::ErrorRuntime` 包装），宿主函数向脚本

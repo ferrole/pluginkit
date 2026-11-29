@@ -217,10 +217,13 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 | `plugin_shutdown()` | 卸载时 |
 | `plugin_migrate(from)` | 版本与上次记录的不同时，在 `plugin_init` 之前调用；首次安装时 `from` 是 `()`。成功后当前版本记在插件存储的保留键 `sys.version` |
 
+顶层变量（入口脚本里的 `let`）是插件的内存状态，宿主调用的那个函数可以读写，调用之间保留；`enable` 和热重载会清空。只有宿主直接调用的函数能看到它们：从它再调别的脚本函数，或从 `plugin_init` 里调，被调的函数里没有这些变量，要改成参数传递。
+
 ## 安全模型
 
 - **权限**：在构建引擎时生效。清单没申请的权限，对应的宿主函数不存在；申请了宿主不认识的权限，加载时会告警。宿主设了授权集（`set_plugin_grants`）时，没授予的权限同样不存在，对已加载的插件立即生效。插件升级后新增的权限默认没授予，`permission_diff` 比出新旧清单的差异，宿主据此决定要不要让用户重新确认。
 - **沙箱**：操作数、字符串/数组/map 的大小、表达式深度、调用层数都有上限，每次调用受 `call_timeout` 约束，不能加载模块，`eval` 禁用。默认是 100 万次操作、500 毫秒超时。单插件的未回投任务数默认上限 1024（`max_pending_tasks_per_plugin`），超了 `task_run` 同步报错。
+- **内存状态**：脚本留在顶层变量里的内容跨调用保留，估算字节数默认上限 1MB（`max_state_bytes`，0 表示不限）。超过后这次调用返回 `Limit` 错误（`kind` 为 `state`），插件的内存状态清空并重新初始化，`plugin_init` 会重新跑。一次调用里建了又丢的大对象不算在里面，要长期保留的数据放 storage 或文件沙箱。
 - **任务取消**：`task_cancel` 置位取消令牌。runner 覆写 `TaskRunner::run_with_cancel` 并查 `cancel.is_cancelled()` 就能提前收工；没覆写的 runner 照跑完，只是结果不回投。
 - **熔断**：滑动窗口内运行错误达到阈值就自动禁用插件，默认 60 秒内 5 次。哪些错误计入、熔断后要不要自动恢复由 `BreakerPolicy` 决定（`set_breaker_policy`）。内置的 `ExponentialRecovery` 在冷却后自动恢复，冷却随连续熔断次数翻倍，插件健康运行满一个窗口后清零；冷却是否到期在每次调用插件和 `poll_tasks` 时检查。手动禁用的插件不参与自动恢复。
 - **网络**：脚本要先有 `net` 权限；清单的 `net_urls` 非空时只能访问匹配的地址；最后还要过宿主的 `net_http` 出站策略。

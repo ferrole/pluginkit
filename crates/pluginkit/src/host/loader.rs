@@ -504,7 +504,15 @@ impl PluginHost {
             &[],
         )
         .map(|_| ())
-        .map_err(|e| PluginError::Runtime(format!("plugin_init 失败: {e}")))
+        .map_err(|e| PluginError::Runtime(format!("plugin_init 失败: {e}")))?;
+        // 初始化就撑爆状态的插件不上架，不留到第一次调用才发现
+        let limit = self.policy.max_state_bytes;
+        if limit > 0 && exec.state_exceeds(limit) {
+            return Err(PluginError::Runtime(format!(
+                "plugin_init 失败: 内存状态超过上限 {limit} 字节（max_state_bytes）"
+            )));
+        }
+        Ok(())
     }
 
     /// 版本迁移钩子：插件定义了 `plugin_migrate(from)`，且上次记录的版本
@@ -565,13 +573,27 @@ impl PluginHost {
         if !was_active {
             return Ok(());
         }
+        self.reinit(plugin_id, &slot, &mut exec, "授权变更后重新初始化失败")
+    }
+
+    /// 清空内存状态并重新初始化：重跑顶层脚本和 `plugin_init`，扩展点
+    /// 重新登记。调用方持有该插件的执行锁，并已撤掉它原来的登记。失败
+    /// 时撤掉这次登记的扩展点，插件置为禁用态，禁用原因是 `failure`
+    /// 接错误全文。
+    pub(super) fn reinit(
+        &self,
+        plugin_id: &str,
+        slot: &PluginSlot,
+        exec: &mut LoadedPlugin,
+        failure: &str,
+    ) -> Result<(), PluginError> {
         let inited = exec
             .reset_scope()
-            .and_then(|()| self.run_init(&mut exec, &slot.manifest));
+            .and_then(|()| self.run_init(exec, &slot.manifest));
         if let Err(e) = inited {
             lock_write(&self.handles.registry).remove_plugin(plugin_id);
             *lock_write(&slot.state) = PluginState::Disabled {
-                reason: format!("授权变更后重新初始化失败: {e}"),
+                reason: format!("{failure}: {e}"),
             };
             return Err(e);
         }

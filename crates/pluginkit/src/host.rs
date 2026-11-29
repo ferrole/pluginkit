@@ -730,11 +730,42 @@ impl PluginHost {
             }
         }
         let result = exec.call(&self.handles, &slot.manifest, timeout, fn_name, args);
+        let result = self.enforce_state_budget(slot, plugin_id, &mut exec, result);
         match &result {
             Ok(_) => self.note_success(&mut exec),
             Err(e) => self.record_error(slot, plugin_id, &mut exec, e),
         }
         result
+    }
+
+    /// 调用后查内存状态：超过 `SandboxPolicy::max_state_bytes` 就清空状态
+    /// 重新初始化，这次调用按 Limit 报错（调用方原持有该插件的执行锁）。
+    /// 只报错不清理是不够的：之后的调用照样执行、照样往状态里写。
+    fn enforce_state_budget(
+        &self,
+        slot: &PluginSlot,
+        plugin_id: &str,
+        exec: &mut LoadedPlugin,
+        result: Result<serde_json::Value, PluginError>,
+    ) -> Result<serde_json::Value, PluginError> {
+        let limit = self.policy.max_state_bytes;
+        if limit == 0 || !exec.state_exceeds(limit) {
+            return result;
+        }
+        push_log(
+            &self.handles,
+            plugin_id,
+            LogLevel::Warn,
+            &format!("内存状态超过上限 {limit} 字节，已清空并重新初始化"),
+        );
+        lock_write(&self.handles.registry).remove_plugin(plugin_id);
+        let _ = self.reinit(plugin_id, slot, exec, "内存状态超限后重新初始化失败");
+        Err(PluginError::Limit {
+            kind: "state",
+            detail: format!(
+                "插件的内存状态超过上限 {limit} 字节（max_state_bytes），已清空并重新初始化"
+            ),
+        })
     }
 
     /// 一次成功调用：恢复后健康运行满一个熔断窗口，连续熔断的退避清零。

@@ -37,6 +37,12 @@ pub struct SandboxPolicy {
     pub max_storage_keys: usize,
     /// 单个 storage 值序列化后的字节上限。
     pub max_storage_value_size: usize,
+    /// 单插件跨调用保留的内存状态（顶层变量）的估算字节数上限。单个值
+    /// 的大小限额管不到累积：每次调用往同一个变量追加一点，跨调用就没有
+    /// 上限了。超过后这次调用报 Limit 错误，插件的状态清空并重新初始化。
+    /// 每次调用结束都量一遍，耗时与状态大小成正比（约 6ns 一个元素）。
+    /// 0 = 不限。
+    pub max_state_bytes: usize,
     /// 单插件沙箱文件数上限（files 能力域，[`crate::files`]）。文件落盘
     /// 不占宿主内存，但失控插件能把 inode/磁盘塞满，同 storage 配额哲学。
     pub max_file_count: usize,
@@ -79,6 +85,7 @@ impl Default for SandboxPolicy {
             block_modules: true,
             max_storage_keys: 1_000,
             max_storage_value_size: 64 * 1024,
+            max_state_bytes: 1024 * 1024,
             // 沙箱文件配额：封面/缓存类插件的合理量级（200 个文件、
             // 单文件 20MB、总量 200MB），宿主可按场景收紧或放宽。
             max_file_count: 200,
