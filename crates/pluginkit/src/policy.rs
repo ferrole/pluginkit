@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use crate::error::PluginError;
+
 /// 模块解析封锁 + eval 禁用 + 资源限额。
 #[derive(Debug, Clone)]
 pub struct SandboxPolicy {
@@ -94,11 +96,64 @@ impl Default for SandboxPolicy {
     }
 }
 
-/// 运行期错误熔断：滑动窗口内连续错误达到阈值自动禁用插件。
+/// 运行期错误熔断：滑动窗口内连续错误达到阈值自动禁用插件。哪些错误
+/// 计入、熔断后要不要自动恢复由 [`BreakerPolicy`] 决定
+/// （`PluginHost::set_breaker_policy`）。
 #[derive(Debug, Clone)]
 pub struct BreakerConfig {
     pub max_errors: usize,
     pub window: Duration,
+}
+
+/// 熔断策略：宿主可覆盖「哪些错误计入」和「熔断后是否自动恢复」。
+/// 不安装就是 [`DefaultBreakerPolicy`]。
+pub trait BreakerPolicy: Send + Sync {
+    /// 这次运行错误是否计入熔断。不计入的错误照常进日志和 `last_error`，
+    /// 只是不占熔断名额。
+    fn count(&self, plugin_id: &str, error: &PluginError) -> bool {
+        let _ = (plugin_id, error);
+        true
+    }
+
+    /// 熔断后多久自动恢复（半开）：冷却结束后插件重新初始化并回到活跃，
+    /// 之后的调用就是探测，再错重新熔断。`trips` 是连续熔断次数。返回
+    /// None 表示不自动恢复，只能等宿主手动 `enable`。
+    fn recover_after(&self, plugin_id: &str, trips: u32) -> Option<Duration> {
+        let _ = (plugin_id, trips);
+        None
+    }
+}
+
+/// 默认行为：全部运行期错误计入，熔断后不自动恢复。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultBreakerPolicy;
+
+impl BreakerPolicy for DefaultBreakerPolicy {}
+
+/// 熔断后自动恢复，冷却时间随连续熔断次数翻倍：`base`、`2 × base`、
+/// `4 × base`……上限 `max`（缺省 64 倍）。插件健康运行满一个熔断窗口后
+/// 退避清零。冷却是否到期在每次调用插件和 `poll_tasks` 时检查。
+#[derive(Debug, Clone, Copy)]
+pub struct ExponentialRecovery {
+    pub base: Duration,
+    pub max: Duration,
+}
+
+impl ExponentialRecovery {
+    pub fn new(base: Duration) -> Self {
+        Self {
+            max: base.saturating_mul(64),
+            base,
+        }
+    }
+}
+
+impl BreakerPolicy for ExponentialRecovery {
+    fn recover_after(&self, plugin_id: &str, trips: u32) -> Option<Duration> {
+        let _ = plugin_id;
+        let factor = 1u32 << trips.saturating_sub(1).min(16);
+        Some(self.base.saturating_mul(factor).min(self.max))
+    }
 }
 
 impl Default for BreakerConfig {

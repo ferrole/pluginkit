@@ -178,6 +178,9 @@ pub(crate) struct HostHandles {
     pub grants: RwLock<HashMap<String, std::collections::HashSet<String>>>,
     /// 宿主安装过的描述文件（`PluginHost::install_host_descriptor`）。
     pub descriptor: RwLock<Option<Arc<crate::HostDescriptor>>>,
+    /// 熔断策略（`PluginHost::set_breaker_policy`）。调用前先克隆 Arc 再
+    /// 放锁：策略是宿主代码，不持锁跑。
+    pub breaker_policy: RwLock<Arc<dyn crate::policy::BreakerPolicy>>,
 }
 
 /// hook 事件的投递范围。
@@ -255,6 +258,12 @@ pub(crate) struct LoadedPlugin {
     /// 清单申请了、但宿主授权集没给的权限（按名排序）。引擎按剩余权限
     /// 构建，这些权限对应的宿主函数不存在。
     pub(crate) denied: Vec<String>,
+    /// 熔断簿记：连续熔断次数（恢复冷却按它退避）、最近一次熔断时刻
+    /// （None = 没有处于熔断，手动禁用会清掉）、最近一次自动恢复时刻
+    /// （健康运行满一个窗口后清零退避）。
+    pub(crate) breaker_trips: u32,
+    pub(crate) tripped_at: Option<Instant>,
+    pub(crate) recovered_at: Option<Instant>,
 }
 
 impl LoadedPlugin {

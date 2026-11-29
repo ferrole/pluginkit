@@ -104,6 +104,10 @@ pub struct UiBridge {
     modal_stack: Vec<String>,
     modal_opener: Option<ModalOpener>,
     modal_closer: Option<ModalCloser>,
+    /// 渲染调用的墙钟时间片（`set_render_timeout`）。None = 用
+    /// `SandboxPolicy::call_timeout`。渲染跑在帧里，宿主通常想给它比命令、
+    /// 任务回调短得多的预算。
+    render_timeout: Option<std::time::Duration>,
     /// 已渲染界面（面板/modal/页面）的归属：界面 id → 插件 id。`ui_event`
     /// 按它定向投递给归属插件的钩子，别的插件收不到。
     surface_owners: HashMap<String, String>,
@@ -176,6 +180,7 @@ impl UiBridge {
             modal_stack: Vec::new(),
             modal_opener: None,
             modal_closer: None,
+            render_timeout: None,
             surface_owners: HashMap::new(),
             inputs: HashMap::new(),
             input_tree_values: HashMap::new(),
@@ -299,6 +304,18 @@ impl UiBridge {
     /// panic，主题数据本身仍是上个完整值。
     pub fn theme(&self) -> Theme {
         self.theme.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 给渲染调用（面板、modal、页面、带参渲染口）单独的墙钟时间片。
+    /// `None` 用回 `SandboxPolicy::call_timeout`。超时的渲染函数照常进
+    /// 插件日志并计入熔断。
+    pub fn set_render_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.render_timeout = timeout;
+    }
+
+    /// 本次渲染调用用的时间片：桥单独设的，没设就是策略的。
+    fn render_budget(&self) -> Option<std::time::Duration> {
+        self.render_timeout.or(self.host.call_timeout())
     }
 
     /// 注册 modal 开启确认闭包（缺省：modal 存在且未打开即允许）。
@@ -532,7 +549,7 @@ impl UiBridge {
         self.track_surface(id, plugin_id);
         let value = self
             .host
-            .call_plugin_fn(plugin_id, open_fn, args)
+            .call_plugin_fn_with(plugin_id, open_fn, args, self.render_budget())
             .map_err(|e| {
                 let m = match e {
                     PluginError::Runtime(m) => m,
@@ -689,7 +706,12 @@ impl UiBridge {
         self.track_surface(&panel.id, &panel.plugin_id);
         let value = self
             .host
-            .call_plugin_fn(&panel.plugin_id, &panel.render_fn, &[])
+            .call_plugin_fn_with(
+                &panel.plugin_id,
+                &panel.render_fn,
+                &[],
+                self.render_budget(),
+            )
             .map_err(|e| {
                 let m = match e {
                     PluginError::Runtime(m) => m,

@@ -161,6 +161,7 @@ let content = render_docked(
 | `LogsView::new(cap)` | 插件日志视图，每帧把 `host.take_logs()` 推进去 |
 | `publish_nav_items`、`drain_nav_sink_from` | 渲染期登记的可聚焦控件表，宿主用它做手柄和方向键导航 |
 | `forget_plugin(plugin_id)` | 插件卸载或停用后调用，清掉它留下的控件状态 |
+| `set_render_timeout` | 渲染调用单独的墙钟时间片；不设就用 `SandboxPolicy::call_timeout` |
 | `Theme::default()`、`dark()`、`light()`，`set_theme` | 配色；不绑定主题库，换主题不用重建桥 |
 
 ## 托盘：`tray` feature

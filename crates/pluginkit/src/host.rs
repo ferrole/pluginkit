@@ -93,6 +93,19 @@ pub struct PluginHost {
     events: Mutex<Vec<HostEvent>>,
     /// `poll_tasks` 泵互斥：进度→完成的回投顺序在多线程并发泵下依然成立。
     pump: Mutex<()>,
+    /// 有插件处于熔断等待恢复：置位时 `poll_tasks` 才去逐个检查冷却，
+    /// 平时是 O(1)。
+    recovery_pending: AtomicBool,
+}
+
+/// 熔断自动恢复的判定结果。
+enum Recovery {
+    /// 不是待恢复的熔断插件：手动禁用的，或策略不自动恢复。
+    NotApplicable,
+    /// 冷却还没到。
+    Waiting,
+    /// 这次调用触发了恢复：成功则插件回到活跃，失败则继续冷却。
+    Done(Result<(), PluginError>),
 }
 
 impl PluginHost {
@@ -153,6 +166,9 @@ impl PluginHost {
                 extension_kinds: RwLock::new(HashMap::new()),
                 grants: RwLock::new(HashMap::new()),
                 descriptor: RwLock::new(None),
+                breaker_policy: RwLock::new(Arc::new(
+                    crate::policy::DefaultBreakerPolicy,
+                )),
             }),
             policy,
             require_signed: AtomicBool::new(require_signed),
@@ -160,12 +176,23 @@ impl PluginHost {
             plugins: RwLock::new(BTreeMap::new()),
             events: Mutex::new(Vec::new()),
             pump: Mutex::new(()),
+            recovery_pending: AtomicBool::new(false),
         }
     }
 
     /// 插件入口是否定义了某个顶层函数（内省：可选回调存在与否）。
     pub fn plugin_has_fn(&self, plugin_id: &str, fn_name: &str) -> Option<bool> {
         Some(lock(&self.slot(plugin_id)?.exec).has_fn(fn_name))
+    }
+
+    /// 单次脚本调用的默认墙钟时间片（`SandboxPolicy::call_timeout`）。
+    pub fn call_timeout(&self) -> Option<std::time::Duration> {
+        self.policy.call_timeout
+    }
+
+    /// 换熔断策略：哪些错误计入、熔断后是否自动恢复。对之后的错误生效。
+    pub fn set_breaker_policy(&self, policy: Arc<dyn crate::policy::BreakerPolicy>) {
+        *lock_write(&self.handles.breaker_policy) = policy;
     }
 
     /// 运行期切换签名闸门（[`SandboxPolicy::require_signed`]）：之后的
@@ -402,6 +429,7 @@ impl PluginHost {
     /// 什么时候调：有帧循环的宿主每帧调；没有的宿主用
     /// [`Self::set_task_wake_fn`] 等通知，醒来再调。
     pub fn poll_tasks(&self) -> Vec<crate::tasks::TaskOutcome> {
+        self.recover_due_plugins();
         let _pump = lock(&self.pump);
         // 进度先于完成回投：同一任务的 frac 时间线不被完成事件插队。
         // 缺 on_task_progress / 插件未启用时**静默丢弃**——与 on_task_done
@@ -493,10 +521,26 @@ impl PluginHost {
         fn_name: &str,
         args: &[serde_json::Value],
     ) -> Result<serde_json::Value, PluginError> {
+        self.call_plugin_fn_with(plugin_id, fn_name, args, self.policy.call_timeout)
+    }
+
+    /// [`Self::call_plugin_fn`]，但用调用方给的墙钟时间片（None = 不限时）。
+    /// 渲染这类跑在帧里的调用可以给比 `SandboxPolicy::call_timeout` 短得
+    /// 多的预算，一个慢的渲染函数不至于卡住宿主一整片。
+    pub fn call_plugin_fn_with(
+        &self,
+        plugin_id: &str,
+        fn_name: &str,
+        args: &[serde_json::Value],
+        timeout: Option<std::time::Duration>,
+    ) -> Result<serde_json::Value, PluginError> {
         let slot = self
             .slot(plugin_id)
             .ok_or_else(|| PluginError::NotLoaded(plugin_id.to_string()))?;
-        if *lock_read(&slot.state) != PluginState::Active {
+        // 熔断等待恢复的插件放行：冷却到没到由执行锁里的恢复逻辑判定
+        if *lock_read(&slot.state) != PluginState::Active
+            && lock(&slot.exec).tripped_at.is_none()
+        {
             return Err(PluginError::NotLoaded(format!("{plugin_id}（未启用）")));
         }
         if !lock(&slot.exec).has_fn(fn_name) {
@@ -504,7 +548,7 @@ impl PluginHost {
                 "插件 {plugin_id} 缺少函数 {fn_name:?}"
             )));
         }
-        self.call_in_slot(&slot, plugin_id, fn_name, args)
+        self.call_in_slot_bounded(&slot, plugin_id, fn_name, args, timeout)
     }
 
     /// 事件钩子广播：按注册顺序调所有订阅者，单插件失败不影响其他。
@@ -587,21 +631,47 @@ impl PluginHost {
         fn_name: &str,
         args: &[serde_json::Value],
     ) -> Result<serde_json::Value, PluginError> {
+        self.call_in_slot_bounded(slot, plugin_id, fn_name, args, self.policy.call_timeout)
+    }
+
+    /// [`Self::call_in_slot`]，但用调用方给的墙钟时间片（None = 不限时）。
+    fn call_in_slot_bounded(
+        &self,
+        slot: &PluginSlot,
+        plugin_id: &str,
+        fn_name: &str,
+        args: &[serde_json::Value],
+        timeout: Option<std::time::Duration>,
+    ) -> Result<serde_json::Value, PluginError> {
         let mut exec = lock(&slot.exec);
         if *lock_read(&slot.state) != PluginState::Active {
-            return Err(PluginError::NotLoaded(format!("{plugin_id}（未启用）")));
+            // 熔断冷却到期的插件在这里恢复，这次调用就是探测
+            match self.try_recover(slot, plugin_id, &mut exec) {
+                Recovery::Done(Err(e)) => return Err(e),
+                Recovery::Done(Ok(())) => {}
+                Recovery::NotApplicable | Recovery::Waiting => {
+                    return Err(PluginError::NotLoaded(format!("{plugin_id}（未启用）")));
+                }
+            }
         }
-        let result = exec.call(
-            &self.handles,
-            &slot.manifest,
-            self.policy.call_timeout,
-            fn_name,
-            args,
-        );
-        if let Err(e) = &result {
-            self.record_error(slot, plugin_id, &mut exec, e);
+        let result = exec.call(&self.handles, &slot.manifest, timeout, fn_name, args);
+        match &result {
+            Ok(_) => self.note_success(&mut exec),
+            Err(e) => self.record_error(slot, plugin_id, &mut exec, e),
         }
         result
+    }
+
+    /// 一次成功调用：恢复后健康运行满一个熔断窗口，连续熔断的退避清零。
+    /// 调用方持有该插件的执行锁。
+    fn note_success(&self, exec: &mut LoadedPlugin) {
+        if exec.breaker_trips > 0
+            && exec.tripped_at.is_none()
+            && exec.recovered_at.is_some_and(|t| t.elapsed() >= self.breaker.window)
+        {
+            exec.breaker_trips = 0;
+            exec.recovered_at = None;
+        }
     }
 
     /// 熔断：滑动窗口内运行错误达到阈值 → 自动禁用 + 事件。调用方持有
@@ -619,6 +689,10 @@ impl PluginHost {
         }
         // 详情页「上次错误」：记全文（含行号），加载/重载时清零
         exec.last_error = Some(err.to_string());
+        let policy = Arc::clone(&lock_read(&self.handles.breaker_policy));
+        if !policy.count(plugin_id, err) {
+            return;
+        }
         let now = Instant::now();
         exec.errors.push_back(now);
         while let Some(front) = exec.errors.front() {
@@ -646,6 +720,10 @@ impl PluginHost {
                 reason: reason.clone(),
             };
             exec.errors.clear();
+            exec.breaker_trips += 1;
+            exec.tripped_at = Some(now);
+            exec.recovered_at = None;
+            self.recovery_pending.store(true, Ordering::Relaxed);
             push_log(
                 &self.handles,
                 plugin_id,
@@ -657,6 +735,83 @@ impl PluginHost {
                 reason,
             });
         }
+    }
+
+    /// 熔断冷却到期的插件自动恢复（调用方持执行锁，且已确认它未启用）。
+    /// 恢复 = 重跑顶层 + plugin_init 重新登记扩展点；探测失败时冷却重新
+    /// 计时，错误返回给触发这次恢复的调用。
+    fn try_recover(
+        &self,
+        slot: &PluginSlot,
+        plugin_id: &str,
+        exec: &mut LoadedPlugin,
+    ) -> Recovery {
+        let Some(tripped_at) = exec.tripped_at else {
+            return Recovery::NotApplicable;
+        };
+        let policy = Arc::clone(&lock_read(&self.handles.breaker_policy));
+        let Some(cooldown) = policy.recover_after(plugin_id, exec.breaker_trips) else {
+            return Recovery::NotApplicable;
+        };
+        if tripped_at.elapsed() < cooldown {
+            return Recovery::Waiting;
+        }
+        let result = exec
+            .reset_scope()
+            .and_then(|()| self.run_init(exec, &slot.manifest));
+        match &result {
+            Ok(()) => {
+                exec.tripped_at = None;
+                exec.recovered_at = Some(Instant::now());
+                *lock_write(&slot.state) = PluginState::Active;
+                push_log(
+                    &self.handles,
+                    plugin_id,
+                    LogLevel::Info,
+                    &format!(
+                        "熔断冷却结束，插件自动恢复（第 {} 次熔断后的探测）",
+                        exec.breaker_trips
+                    ),
+                );
+                self.push_event(HostEvent::Enabled {
+                    plugin_id: plugin_id.to_string(),
+                });
+            }
+            Err(e) => {
+                exec.tripped_at = Some(Instant::now());
+                push_log(
+                    &self.handles,
+                    plugin_id,
+                    LogLevel::Warn,
+                    &format!("熔断后的恢复探测失败，继续冷却: {e}"),
+                );
+            }
+        }
+        Recovery::Done(result)
+    }
+
+    /// 给熔断等待中的插件做恢复检查（`poll_tasks` 每次调用时跑）。没有
+    /// 待恢复的插件时 O(1)。调用插件时也会检查，所以没有帧循环、不泵
+    /// 任务的宿主一样能恢复——只要之后还有调用到达。
+    fn recover_due_plugins(&self) {
+        if !self.recovery_pending.load(Ordering::Relaxed) {
+            return;
+        }
+        // 先取出全部登记项再逐个取执行锁：恢复要跑脚本，不能持插件表锁
+        let slots: Vec<(String, Arc<PluginSlot>)> = lock_read(&self.plugins)
+            .iter()
+            .map(|(id, slot)| (id.clone(), Arc::clone(slot)))
+            .collect();
+        let mut waiting = false;
+        for (plugin_id, slot) in slots {
+            let mut exec = lock(&slot.exec);
+            if exec.tripped_at.is_some()
+                && matches!(self.try_recover(&slot, &plugin_id, &mut exec), Recovery::Waiting)
+            {
+                waiting = true;
+            }
+        }
+        self.recovery_pending.store(waiting, Ordering::Relaxed);
     }
 
     fn push_event(&self, event: HostEvent) {

@@ -221,6 +221,9 @@ impl PluginHost {
             errors: VecDeque::new(),
             last_error: None,
             denied,
+            breaker_trips: 0,
+            tripped_at: None,
+            recovered_at: None,
         };
 
         // 顶层语句先执行（全局 let 生效），再跑版本迁移钩子，最后
@@ -318,6 +321,8 @@ impl PluginHost {
                 self.policy.call_timeout,
                 reason,
             );
+            // 手动禁用的插件不参与熔断自动恢复
+            exec.tripped_at = None;
         }
         lock_write(&self.handles.registry).remove_plugin(plugin_id);
         *lock_write(&slot.state) = PluginState::Disabled {
@@ -342,6 +347,10 @@ impl PluginHost {
             .slot(plugin_id)
             .ok_or_else(|| PluginError::NotLoaded(plugin_id.into()))?;
         let mut exec = lock(&slot.exec);
+        // 手动启用：熔断簿记清零，退避从头算
+        exec.breaker_trips = 0;
+        exec.tripped_at = None;
+        exec.recovered_at = None;
         // 中途失败同装载：留在禁用态，这次重登记的扩展点撤掉。
         let inited = exec
             .reset_scope()
@@ -479,7 +488,7 @@ impl PluginHost {
 
 impl PluginHost {
     /// 跑 plugin_init（装载、重新启用、按新授权集重启共用）。没定义就跳过。
-    fn run_init(
+    pub(super) fn run_init(
         &self,
         exec: &mut LoadedPlugin,
         manifest: &PluginManifest,

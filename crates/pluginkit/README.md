@@ -127,6 +127,7 @@ fn on_task_done(result) {
 | `load_dir`、`load_source`、`load_manifest` | 从目录加载；从内存里的清单和脚本加载；从已解析的清单和目录加载 |
 | `unload`、`disable`、`enable`、`reload_from_dir`、`reload_script` | 卸载、停用、启用、热重载 |
 | `call_command`、`call_plugin_fn`、`call_hook` | 调用命令、调用插件函数、广播 hook 事件 |
+| `call_plugin_fn_with` | 同上，但用调用方给的墙钟时间片：渲染这类跑在帧里的调用可以给更短的预算 |
 | `call_hook_to`、`declare_hook_event` | 定向投递 hook 事件；登记事件的投递范围（广播或定向） |
 | `registry_snapshot`、`panels`、`pages`、`menus` 等 | 读取插件的登记内容 |
 | `drain_events`、`take_logs`、`poll_tasks` | 取走装载事件、插件日志、后台任务结果 |
@@ -134,6 +135,7 @@ fn on_task_done(result) {
 | `register_permission`、`register_extension_kind` | 声明宿主自己的权限和扩展点种类 |
 | `set_task_runner`、`add_task_runner`、`set_task_wake_fn` | 登记后台任务执行器；没有帧循环的宿主用唤醒回调 |
 | `set_task_executor` | 换任务的后台执行器：默认一任务一线程，可换成线程池或 async 运行时 |
+| `set_breaker_policy` | 换熔断策略：哪些错误计入、熔断后是否自动恢复 |
 | `set_plugin_grants`、`plugin_grants`、`denied_permissions` | 授权集：引擎按「申请 ∩ 授权」构建，对已加载的插件立即生效 |
 | `set_ui_delegate`、`set_files_root` | 界面回调；插件文件沙箱的根目录，不设则文件函数不注册 |
 
@@ -213,7 +215,7 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 - **权限**：在构建引擎时生效。清单没申请的权限，对应的宿主函数不存在；申请了宿主不认识的权限，加载时会告警。宿主设了授权集（`set_plugin_grants`）时，没授予的权限同样不存在，对已加载的插件立即生效。插件升级后新增的权限默认没授予，`permission_diff` 比出新旧清单的差异，宿主据此决定要不要让用户重新确认。
 - **沙箱**：操作数、字符串/数组/map 的大小、表达式深度、调用层数都有上限，每次调用受 `call_timeout` 约束，不能加载模块，`eval` 禁用。默认是 100 万次操作、500 毫秒超时。单插件的未回投任务数默认上限 1024（`max_pending_tasks_per_plugin`），超了 `task_run` 同步报错。
 - **任务取消**：`task_cancel` 置位取消令牌。runner 覆写 `TaskRunner::run_with_cancel` 并查 `cancel.is_cancelled()` 就能提前收工；没覆写的 runner 照跑完，只是结果不回投。
-- **熔断**：滑动窗口内运行错误达到阈值就自动禁用插件，默认 60 秒内 5 次。
+- **熔断**：滑动窗口内运行错误达到阈值就自动禁用插件，默认 60 秒内 5 次。哪些错误计入、熔断后要不要自动恢复由 `BreakerPolicy` 决定（`set_breaker_policy`）。内置的 `ExponentialRecovery` 在冷却后自动恢复，冷却随连续熔断次数翻倍，插件健康运行满一个窗口后清零；冷却是否到期在每次调用插件和 `poll_tasks` 时检查。手动禁用的插件不参与自动恢复。
 - **网络**：脚本要先有 `net` 权限；清单的 `net_urls` 非空时只能访问匹配的地址；最后还要过宿主的 `net_http` 出站策略。
 - **文件**：`files` 函数只在宿主调用 `set_files_root` 之后才注册。
 - **钩子事件**：`ui_event`、`modal_closed`、`toast_action`、`config_changed` 是定向事件，只投给归属插件（`call_hook_to`），`call_hook` 对它们拒绝投递。宿主自己登记的事件默认是广播，用 `declare_hook_event` 可以改成定向。

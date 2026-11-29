@@ -83,7 +83,9 @@ pub use plugin::HookScope;
 pub use plugin::UiDelegate;
 pub use plugin::script_err;
 pub use plugin::{LogEntry, LogLevel, PluginState, ToastAction};
-pub use policy::{BreakerConfig, SandboxPolicy};
+pub use policy::{
+    BreakerConfig, BreakerPolicy, DefaultBreakerPolicy, ExponentialRecovery, SandboxPolicy,
+};
 pub use registry::{
     CommandEntry, ContextMenuEntry, ExtensionEntry, GameChromeEntry, HookEntry, LibraryViewEntry,
     MenuEntry, ModalEntry, PageEntry, PanelEntry, Registry,
