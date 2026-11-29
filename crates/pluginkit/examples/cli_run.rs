@@ -13,7 +13,7 @@
 //!   --list                    打印注册表快照（菜单/命令/页面/modal/hook）
 //!   --call <fn> [json...]     直接调用插件函数
 //!   --command <name> [json...] 调经 register_command 注册的命令
-//!   --hook <event> [json]     广播 hook 事件
+//!   --hook <event> [json]     投递 hook 事件（定向事件投给本插件，其余广播）
 //!   --page <id>               渲染声明的 Page（打印 UI 描述树 JSON）
 //!   --modal <id>              渲染声明的 modal（打印 UI 描述树 JSON）
 //!
@@ -424,7 +424,11 @@ fn run_action(
         Action::Hook { event, payload } => {
             let p: serde_json::Value = serde_json::from_str(payload)
                 .map_err(|e| PluginError::Manifest(format!("--hook payload 不是合法 JSON: {e}")))?;
-            let outcomes = host.call_hook(event, p);
+            // 定向事件（ui_event 等）投给当前加载的这个插件，其余广播
+            let outcomes = match host.hook_scope(event) {
+                Some(pluginkit::HookScope::Addressed) => host.call_hook_to(_plugin_id, event, p),
+                _ => host.call_hook(event, p),
+            };
             let vals: Vec<serde_json::Value> = outcomes
                 .iter()
                 .map(|o| match &o.result {

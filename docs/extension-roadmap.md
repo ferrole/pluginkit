@@ -1,0 +1,233 @@
+# pluginkit 可扩展设计清单
+
+这份文档记录一次设计评审的结论：把 pluginkit 当作面向 Rust 生态的通用插件机制来看，现有设计里哪些可以继续扩展。评审基于 2026-11-29 的代码（提交 `7d988e2`）。文末的「推进记录」跟踪各项的落地进度。
+
+## 评审范围
+
+- 通读了 `pluginkit` 核心 crate 的全部源码、`pluginkit-build` 命令行工具，以及 `pluginkit-gpui` 的桥接层、描述树协议和渲染器。
+- `pluginkit-gpui` 的 dock、logs、theme、tray 只看了模块结构，没有逐行读。
+- `cargo test -p pluginkit`：14 个测试套件、200 个测试全部通过。
+- Rhai 的状态语义用 `cli_run` 示例实测过（见第 4 项），没有凭文档或记忆下结论。
+
+## 总体判断
+
+现有骨架成套且自洽，下面几项是同类系统里少见的完整设计：
+
+- 权限靠"函数不存在"在引擎构建期落实，缺权限时的报错能反查到该申请哪个权限。
+- 任务出站走 `net_decl` 统一门，自定义任务类型绕不过出站声明。
+- 插件间并行、插件内串行，卸载会等在途调用跑完。
+- 安装走 staging 加 rename，ed25519 签名覆盖清单、入口和函数表，grain 字节码支持不带源码分发。
+
+离通用的生态级插件机制，差距集中在三处：
+
+- **能力模型只管了函数这一条通道。** 经数据跨界的内容（事件、描述树、任务 payload）不受权限约束。
+- **生命周期全程急切，没有阶段。** 插件一加载就全部初始化，宿主的配置顺序靠文档约定。
+- **宿主与插件之间没有正式契约。** 宿主描述文件只声明权限，其余约定散落在代码和文档里。
+
+## 一、能力边界
+
+### 1. hook 事件是全局广播，没有按插件寻址
+
+**现状**：`call_hook` 按事件名发给全部订阅者（[host.rs](../crates/pluginkit/src/host.rs)）。GPUI 桥用它回投 `ui_event`（[bridge.rs](../crates/pluginkit-gpui/src/bridge.rs)）和 `modal_closed`；`toast_action`、`config_changed` 的约定也是由宿主调用 `call_hook` 广播。
+
+**问题**：
+
+- 控件 id 只在插件内唯一。申请了 `hooks` 权限的插件能收到其他插件面板的全部事件，包括输入框的 `Change` 文本。
+- 两个插件有同名控件（比如都有 `id="inc"` 的按钮）时，按示例只判断控件 id 的插件会互相触发。
+- `ui_event` 的 payload 里没有归属插件，收到事件的插件无法判断是不是发给自己的。
+- hook 只有"通知"一种语义：没有优先级，不能改写 payload，不能否决。
+
+**扩展方向**：
+
+- 定向投递：只调用归属插件登记的钩子。
+- 事件登记表声明每个事件的作用域（广播或定向）；定向事件拒绝广播投递。
+- 桥接层记住每个面板、modal、页面归属哪个插件，按归属投递。
+- 后续再补事件级权限、优先级，以及可改写 payload、可否决的管道语义。
+
+### 2. 权限"申请即授予"
+
+**现状**：加载时直接取 `manifest.permission_set()` 构建引擎（[loader.rs](../crates/pluginkit/src/host/loader.rs)），未知权限只告警。
+
+**问题**：没有用户授权层，所以也没有运行期撤销和升级时重新确认。
+
+**扩展方向**：引入授权集，引擎按"申请 ∩ 已授予"构建。提供清单差异比对函数，升级后新增权限时由宿主决定是否重新确认。撤销后重载该插件即可生效。
+
+### 3. 数据通道不受权限约束
+
+**现状**：
+
+- 描述树的 `image.path` 可以是磁盘上任意文件（[render.rs](../crates/pluginkit-gpui/src/render.rs)），宿主直接按路径读取并显示。
+- `x_*` 节点任何有面板权限的插件都能发，宿主渲染器的 `NodeCtx` 里也拿不到来源插件 id。
+- 自定义任务 runner 的 payload，除网络外全靠 runner 作者自己校验。
+
+**问题**：权限模型只覆盖"函数"这一条通道，插件经数据（描述树、任务 payload）触发的宿主行为不受约束。
+
+**扩展方向**：把 `net_decl` 推广成通用的资源声明，由任务提交点统一校验。图片改用插件文件沙箱内的相对名。`x_*` 节点可声明所需权限。
+
+### 4. 持久状态没有总量上限
+
+**现状**：实测（Rhai 1.27，用 `cli_run` 示例）脚本能读写顶层变量，且跨调用保留，这才是插件真正的内存状态。`apply_limits`（[plugin.rs](../crates/pluginkit/src/plugin.rs)）限制了单个字符串、数组、map 的大小，没有针对跨调用累积状态的上限。
+
+**问题**：单次调用有操作数上限，但每次调用都能往同一个数组里追加内容，跨调用累积没有配额。storage 和文件都有配额，这里没有。
+
+**扩展方向**：按插件计内存预算，在变量写入处计量，超限报 `Limit` 错误。
+
+## 二、生命周期
+
+### 5. `plugin_init` 身兼三职
+
+**现状**：首次加载、`enable`、热重载都会重跑 `plugin_init` 并清空 Scope（[loader.rs](../crates/pluginkit/src/host/loader.rs)），内存状态每次归零。`disable` 和熔断禁用不通知插件。
+
+**问题**：一次性初始化和每次激活没有区分，插件无法在禁用时保存状态。GPUI README 的示例在 `plugin_init` 里 `storage_set("count", 0)`，开关一次插件计数就归零。
+
+**扩展方向**：拆成一次性初始化和每次激活两个钩子，补禁用通知和 `plugin_migrate(from_version)`（升级时迁移旧存储）。热重载时把旧 Scope 的变量回填到新实例。
+
+### 6. 宿主的配置阶段是隐含的
+
+**现状**：六个登记接口的文档都写着"须在加载插件之前"（[host.rs](../crates/pluginkit/src/host.rs)），但没有强制。
+
+**问题**：晚调用的结果是对已加载插件静默不生效。
+
+**扩展方向**：改成 builder，构建完成后再登记就报错；或者登记变化时自动重建受影响插件的引擎。
+
+### 7. 调用预算一刀切
+
+**现状**：渲染函数和命令共用 `call_timeout`（默认 500ms），而渲染是在帧内同步调用的。
+
+**问题**：一个慢的渲染函数能卡住宿主一帧最多 500ms。
+
+**扩展方向**：按调用类型给超时，渲染给几毫秒。底层的 `exec.call` 本来就接收 timeout 参数。
+
+## 三、扩展点模型
+
+### 8. 标识符全局唯一，冲突即加载失败
+
+**现状**：命令、面板、modal、页面的 id 先到先得（[registry.rs](../crates/pluginkit/src/registry.rs)），后来的插件整个加载失败。
+
+**问题**：独立作者多了，`settings`、`refresh` 这类名字必然撞，撞上就是一个插件装不上。
+
+**扩展方向**：规范名带插件前缀，短名做别名，由宿主解析冲突。别名规则和冲突策略需要先定。
+
+### 9. 内置种类和自定义种类是两套模型
+
+**现状**：
+
+- 内置种类是 `Registry` 里手写的十个字段加十个 `add_*`。
+- `register_extension_kind` 是通用路径，但 `opts` 没有 schema 和文档。
+- `register_library_view` 的双权限门只能写在 `gated_when` 里（[host_api.rs](../crates/pluginkit/src/host_api.rs)）。
+- 没有 `unregister_*`，插件不能撤销或原地更新贡献。
+
+**扩展方向**：所有种类统一为带 schema 的扩展点，权限支持多个，内置种类成为预置实例，登记返回可撤销的句柄。再进一步，清单可以直接声明菜单和命令，宿主不加载插件就能列出它们，也为懒激活铺路。
+
+### 10. 插件之间没有依赖，也没有互调
+
+**现状**：`version` 不解析（[manifest.rs](../crates/pluginkit/src/manifest.rs)），没有依赖声明，脚本调不了其他插件的命令。
+
+**扩展方向**：`provides` / `requires` 服务声明，宿主按依赖排序加载，提供 `plugin_call`。
+
+### 11. 宿主契约只覆盖权限
+
+**现状**：`HostDescriptor` 只有 `[[permissions]]`（[host_descriptor.rs](../crates/pluginkit/src/host_descriptor.rs)）。任务种类、事件名、`host_call` 名、`x_*` 节点都没处声明，`check` 对它们只能做文本启发式扫描（[pluginkit-build.rs](../crates/pluginkit/src/bin/pluginkit-build.rs)）。宿主用 `EngineHook` 注册的函数进不了 `api_surface()`。
+
+**问题**：宿主提供什么、插件需要什么，两边没有可校验的契约。
+
+**扩展方向**：描述文件扩成带版本的完整宿主清单。给宿主提供声明式注册宏，权限表、文档、缺权限提示自动生成。
+
+## 四、运行时治理
+
+### 12. 一个任务一个线程
+
+**现状**：`submit` 直接 `std::thread::spawn`（[tasks.rs](../crates/pluginkit/src/tasks.rs)），没有并发上限、队列、超时和每插件配额。取消只是丢弃结果，runner 感知不到。
+
+**问题**：插件循环发起任务就是一个循环建线程，取消后后台照样跑完。
+
+**扩展方向**：任务执行器抽象，由宿主注入线程池或 tokio；取消令牌传给 runner；每插件并发上限。上限的默认值和"超限拒绝"还是"排队"需要先定，因为 HTTP runner 自带全局限速，批量任务的 pending 数会长期偏高。
+
+### 13. 熔断一刀切，且不可自愈
+
+**现状**：所有运行期错误同权计入（[error.rs](../crates/pluginkit/src/error.rs)），包括宿主函数拒绝和撞限额。禁用后只能等宿主手动 `enable`。
+
+**问题**：渲染函数连错五帧，整个插件连同正常的命令一起被禁用。
+
+**扩展方向**：按错误类别分别计策，按扩展点隔离（只停出错的面板），冷却后半开探测，策略做成宿主可覆盖的 trait。
+
+### 14. 可观测性只有日志环和 `last_error`
+
+**现状**：没有调用次数、耗时等指标，没有 tracing span。宿主事件只能轮询 `drain_events`。错误是 `Runtime(String)` 这类字符串。
+
+**扩展方向**：每次调用包一个 span，事件加唤醒回调，错误带稳定的机器可读代码。
+
+## 五、分发与信任
+
+### 15. 签名和安装都比较单薄
+
+**现状**：
+
+- 签名是单签发者的静态公钥表，没有密钥角色、轮换、吊销和多方会签。域分离串还是 `anyemu-plugin-sig-v1`（[sign.rs](../crates/pluginkit/src/sign.rs)）。
+- `install_zip` 是唯一入口，`InstallLimits` 写死为默认值（[install.rs](../crates/pluginkit/src/install.rs)），旧版本目录立即删除，没有回滚。
+
+**扩展方向**：公钥带 id 和角色，加吊销列表；安装来源抽成 trait，补索引文件、带回滚的 `update`，CLI 补 `install` / `list` / `run`。
+
+## 六、结构性方向
+
+### 16. 运行时抽象
+
+**现状**：一切都绑在 Rhai 上。宿主写原生函数必须自己依赖 `rhai`，而库不导出它。清单、权限、注册表、熔断、任务、签名其实与运行时无关。
+
+**扩展方向**：如果要让 WASM 或 dylib 后端复用这套基础设施，需要抽一层运行时 trait。成本最高，建议最后做。
+
+### 17. UI 协议独立成 crate
+
+**现状**：`UiNode` 和事件协议定义在 GPUI 绑定里（[tree.rs](../crates/pluginkit-gpui/src/tree.rs)），换前端就要重写。协议没有版本号；`__close`、`__page`、`x_` 都是魔法约定。每帧整棵树重建重渲染，没有 diff 和长列表虚拟化。GPUI crate 没有提供现成的 `UiDelegate`。
+
+**扩展方向**：抽出前端中立的协议 crate（含校验和一致性测试），协议版本化，按控件 id 做 diff。
+
+## 七、较小的几处
+
+- 配置没有密钥类型，API key 只能明文进 storage。
+- 日志环是全局的，没有每插件配额，话多的插件会把别人的日志挤掉。
+- UI 文案写死在脚本里，没有本地化和无障碍元数据。
+- `register_*` 不校验 handler 函数名是否存在，拼错要到调用时才暴露；编译期已有 AST 和函数表，可以提前拦。
+
+## 八、工程问题
+
+- `rhai-scraper` 和 `rhai-httpx` 是仓库外的 path 依赖（[Cargo.toml](../crates/pluginkit/Cargo.toml)），新 clone 编不过。
+- `pluginkit` 没有 feature，`redb`、`zip`、`rhai-httpx`、`rhai-scraper` 都是必选依赖。
+- MSRV 1.98 是被 GPUI 抬上去的，只要核心的宿主被迫跟随。
+- 核心 crate 里还有 anyemu 的残留：`library` 和 `chrome` 权限、游戏相关的默认事件名、CLI 脚手架模板的标题。
+
+## 建议的顺序
+
+1. **先做事件寻址、命名空间、任务执行器。** 改动小，而且都是多插件、多作者场景下才会暴露的问题，anyemu 单宿主下不会触发。
+2. **再做授权集、生命周期钩子、宿主契约。** 这三项决定别的宿主能不能采用。
+3. **运行时抽象和 UI 协议独立**，等确定要支持多运行时或多前端再动。
+
+## 推进记录
+
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| 1 事件寻址 | 第一批已做 | 见下文「事件寻址：第一批」；事件级权限、优先级、管道语义未做 |
+| 8 命名空间 | 未开始 | 待定别名规则和冲突策略 |
+| 12 任务执行器 | 未开始 | 待定并发上限的默认值与超限语义（HTTP runner 自带全局限速，批量任务的 pending 数会长期偏高） |
+| 其余 | 未开始 | |
+
+### 事件寻址：第一批
+
+改动：
+
+- 新增 `HookScope`（`Broadcast` / `Addressed`）和 `PluginHost::declare_hook_event`，宿主可登记事件的投递范围。默认把 `ui_event`、`modal_closed`、`toast_action`、`config_changed` 定为定向，其余默认事件是广播。
+- 新增 `PluginHost::call_hook_to(plugin_id, event, payload)`，只调归属插件登记的钩子。
+- `call_hook` 遇到定向事件时返回空并打 `tracing::warn!`，不再广播。
+- GPUI 桥记住每个渲染过的面板、modal、页面的归属插件（`render_panel`、`render_modal`、`render_page`、`render_plain_tree`、`render_scrolled_fn` 五个入口），`dispatch_standard` 按归属投递 `ui_event`。归属未知的界面丢弃事件并告警。
+- `close_modal` 的 `modal_closed` 按注册表查归属插件后定向投递。
+- `cli_run` 的 `--hook` 对定向事件投给当前加载的插件。
+
+宿主需要跟着改的调用点：
+
+- toast 按钮点击：`call_hook("toast_action", …)` 改为 `call_hook_to(plugin_id, "toast_action", …)`。
+- 配置改动：`call_hook("config_changed", …)` 改为 `call_hook_to(plugin_id, "config_changed", …)`。
+- 宿主自己写的 `call_hook("ui_event", …)` 改为 `call_hook_to(面板归属插件, …)`，或者改走 `dispatch_standard`。
+
+不改的后果：这些调用会返回空并告警，对应的插件功能失效。
+
+没做的部分：事件级权限、优先级、可改写 payload 和可否决的管道语义。

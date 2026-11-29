@@ -30,7 +30,7 @@ The full documentation below is in Chinese.
 
 - 可交互的控件必须带 `id`，事件靠它定位。
 - 未知的 `type` 算插件错误：面板原位显示错误信息，也写进插件日志，`error_for` 可以取到。
-- 控件事件回投给插件用 `register_hook("ui_event", …)` 登记的函数。参数是 `#{ panel, control, kind: #{ kind, value }, data }`：`panel` 是所在面板、modal 或页面的 id，`control` 是控件 id，`kind.kind` 是 `"Click"`、`"Toggle"`、`"Change"` 或 `"Slide"`，后三种在 `kind.value` 里带新值；控件声明了 `data` 属性时原样带回。
+- 控件事件回投给所在面板、modal 或页面**归属的插件**用 `register_hook("ui_event", …)` 登记的函数，别的插件收不到。参数是 `#{ panel, control, kind: #{ kind, value }, data }`：`panel` 是所在面板、modal 或页面的 id，`control` 是控件 id，`kind.kind` 是 `"Click"`、`"Toggle"`、`"Change"` 或 `"Slide"`，后三种在 `kind.value` 里带新值；控件声明了 `data` 属性时原样带回。
 - 宿主用 `dispatch_standard` 回投事件时，带 `opens_modal` 的按钮被桥直接拦截去开 modal，不进 `ui_event`；id 为 `__close` 的控件关闭所在的 modal。
 
 ## 脚本侧
@@ -150,7 +150,7 @@ let content = render_docked(
 | 入口 | 作用 |
 | --- | --- |
 | `UiBridge::new(host, theme)` | 建桥；`bridge.host` 就是 `PluginHost` |
-| `dispatch_standard(ev, cx)` | 事件回投：打开 modal、关闭 modal，其余转给插件的 `ui_event` hook，最后 `cx.notify()` |
+| `dispatch_standard(ev, cx)` | 事件回投：打开 modal、关闭 modal，其余只转给界面归属插件的 `ui_event` hook，最后 `cx.notify()` |
 | `render_panel(panel, zone, window, cx)` | 渲染单个面板，整面板是一个滚动区 |
 | `render_docked(bridge, state, panels, logs, center, window, cx)` | 左、右、底三区停靠壳；尺寸和开合记在 `PanelDockState`，可以用 `to_json` / `from_json` 持久化 |
 | `render_modal`、`render_page` | 渲染插件声明的 modal 和整页视图，返回 `Result` |
@@ -195,7 +195,7 @@ cargo test -p pluginkit-gpui
 
 依赖 `pluginkit` 和 [gpui-kit](https://crates.io/crates/gpui-kit) 0.9，控件用 gpui-kit 的组件渲染，`gpui_kit::*` 就是 GPUI。`Theme` 是本 crate 自己的配色结构体，经 `UiBridge::new` 或 `set_theme` 注入。
 
-脚本里的 `ui_toast`、`ui_open_modal`、`ui_refresh` 走 pluginkit 的 `UiDelegate`，要宿主自己实现并 `set_ui_delegate`，这个 crate 不代劳。
+脚本里的 `ui_toast`、`ui_open_modal`、`ui_refresh` 走 pluginkit 的 `UiDelegate`，要宿主自己实现并 `set_ui_delegate`，这个 crate 不代劳。toast 按钮点击用 `host.call_hook_to(plugin_id, "toast_action", …)` 回投，不要广播。
 
 ## 许可
 

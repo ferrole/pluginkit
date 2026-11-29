@@ -104,6 +104,9 @@ pub struct UiBridge {
     modal_stack: Vec<String>,
     modal_opener: Option<ModalOpener>,
     modal_closer: Option<ModalCloser>,
+    /// 已渲染界面（面板/modal/页面）的归属：界面 id → 插件 id。`ui_event`
+    /// 按它定向投递给归属插件的钩子，别的插件收不到。
+    surface_owners: HashMap<String, String>,
     /// (plugin_id, control_id) → Input 实体。惰性创建；初始值以脚本树首次为准。
     inputs: HashMap<(String, String), Entity<InputState>>,
     /// (plugin_id, control_id) → 上一帧树里的 input value。用于区分「脚本改了
@@ -173,6 +176,7 @@ impl UiBridge {
             modal_stack: Vec::new(),
             modal_opener: None,
             modal_closer: None,
+            surface_owners: HashMap::new(),
             inputs: HashMap::new(),
             input_tree_values: HashMap::new(),
             sliders: HashMap::new(),
@@ -339,10 +343,45 @@ impl UiBridge {
         if let Some(closer) = &self.modal_closer {
             closer(&id);
         }
-        let _ = self
+        // modal_closed 是定向事件：只回投给声明它的插件。modal 可能没经桥
+        // 渲染过，归属以注册表为准，桥的记录兜底（已卸载的插件收不到）。
+        let owner = self
             .host
-            .call_hook("modal_closed", serde_json::json!({ "modal": id }));
+            .modal_of(&id)
+            .map(|m| m.plugin_id)
+            .or_else(|| self.surface_owners.get(&id).cloned());
+        if let Some(owner) = owner {
+            let _ = self
+                .host
+                .call_hook_to(&owner, "modal_closed", serde_json::json!({ "modal": id }));
+        }
         Some(id)
+    }
+
+    /// 记下界面归属：之后这个界面的 `ui_event` 只投给 `plugin_id`。
+    fn track_surface(&mut self, surface: &str, plugin_id: &str) {
+        self.surface_owners
+            .insert(surface.to_string(), plugin_id.to_string());
+    }
+
+    /// `ui_event` 只投给界面归属插件登记的钩子。控件 id 只在插件内唯一，
+    /// 广播会让别的插件收到这个界面的全部事件（含输入内容）。
+    fn deliver_ui_event(
+        &self,
+        surface: &str,
+        payload: serde_json::Value,
+    ) -> Vec<pluginkit::HookOutcome> {
+        match self.surface_owners.get(surface) {
+            Some(owner) => self.host.call_hook_to(owner, "ui_event", payload),
+            None => {
+                tracing::warn!(
+                    target: "pluginkit_gpui",
+                    surface,
+                    "ui_event 的界面归属未知，已丢弃；桥外自渲染的插件界面请改走 render_plain_tree"
+                );
+                Vec::new()
+            }
+        }
     }
 
     /// 内建事件泵（roadmap §4.3）：宿主把 `UiEventTarget::on_ui_event`
@@ -370,7 +409,7 @@ impl UiBridge {
             }
             _ => {
                 let payload = serde_json::to_value(&ev).unwrap_or(serde_json::Value::Null);
-                for outcome in self.host.call_hook("ui_event", payload) {
+                for outcome in self.deliver_ui_event(&ev.panel, payload) {
                     if let Err(e) = outcome.result {
                         tracing::warn!(
                             plugin = %outcome.plugin_id,
@@ -490,6 +529,7 @@ impl UiBridge {
             id,
             kind,
         } = f;
+        self.track_surface(id, plugin_id);
         let value = self
             .host
             .call_plugin_fn(plugin_id, open_fn, args)
@@ -589,6 +629,7 @@ impl UiBridge {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> gpui_kit::AnyElement {
+        self.track_surface(panel_id, plugin_id);
         let sink = Sink::<V>::new(panel_id.to_string(), &cx.entity());
         // 主题快照取一次，整棵树共用（渲染期间不再碰锁，同 render_panel）
         let theme = self.theme();
@@ -645,6 +686,7 @@ impl UiBridge {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> Result<gpui_kit::AnyElement, String> {
+        self.track_surface(&panel.id, &panel.plugin_id);
         let value = self
             .host
             .call_plugin_fn(&panel.plugin_id, &panel.render_fn, &[])
@@ -1252,6 +1294,8 @@ impl UiBridge {
     /// 随插件移除：闭包持有旧 Input/Slider 实体的强引用，留着会让
     /// 反复装卸插件的会话持续泄漏实体。
     pub fn forget_plugin(&mut self, plugin_id: &str) {
+        self.surface_owners
+            .retain(|_, owner| owner != plugin_id);
         let keys: Vec<(String, String)> = self
             .inputs
             .keys()
@@ -1323,5 +1367,103 @@ mod tests {
             UiBridge::library_view_page_delta(&ev(Some(serde_json::json!({ "__page": 1.5 })))),
             None
         );
+    }
+
+    /// 两个插件都订阅 `ui_event` / `modal_closed`，各自记下收到的事件。
+    fn two_plugin_host() -> PluginHost {
+        let host = PluginHost::new(
+            pluginkit::SandboxPolicy::default(),
+            pluginkit::BreakerConfig::default(),
+        );
+        for id in ["a", "b"] {
+            host.load_source(
+                &format!(
+                    "id = \"{id}\"\nname = \"{id}\"\npermissions = [\"hooks\", \"storage\"]\n"
+                ),
+                r#"
+fn plugin_init() {
+    register_hook("ui_event", "on_ui_event");
+    register_hook("modal_closed", "on_closed");
+}
+fn on_ui_event(ev) { storage_set("ui", `${ev.panel}:${ev.control}`); }
+fn on_closed(ev) { storage_set("closed", ev.modal); }
+fn ui() { storage_get_or("ui", "none"); }
+fn closed() { storage_get_or("closed", "none"); }
+"#,
+            )
+            .unwrap();
+        }
+        host
+    }
+
+    fn seen(bridge: &UiBridge, plugin: &str, fn_name: &str) -> serde_json::Value {
+        bridge.host.call_plugin_fn(plugin, fn_name, &[]).unwrap()
+    }
+
+    #[test]
+    fn ui_event_reaches_only_the_owning_plugin() {
+        let host = two_plugin_host();
+        let mut bridge = UiBridge::new(host, Theme::default());
+        bridge.track_surface("panel-a", "a");
+        let ev = UiEvent {
+            panel: "panel-a".into(),
+            control: "go".into(),
+            kind: UiEventKind::Click,
+            data: None,
+        };
+        let outcomes = bridge.deliver_ui_event("panel-a", serde_json::to_value(&ev).unwrap());
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].plugin_id, "a");
+        assert_eq!(seen(&bridge, "a", "ui"), serde_json::json!("panel-a:go"));
+        assert_eq!(seen(&bridge, "b", "ui"), serde_json::json!("none"));
+    }
+
+    #[test]
+    fn ui_event_for_unknown_surface_is_dropped() {
+        let host = two_plugin_host();
+        let bridge = UiBridge::new(host, Theme::default());
+        assert!(bridge
+            .deliver_ui_event("never-rendered", serde_json::Value::Null)
+            .is_empty());
+        assert_eq!(seen(&bridge, "a", "ui"), serde_json::json!("none"));
+        assert_eq!(seen(&bridge, "b", "ui"), serde_json::json!("none"));
+    }
+
+    #[test]
+    fn forget_plugin_clears_surface_ownership() {
+        let host = two_plugin_host();
+        let mut bridge = UiBridge::new(host, Theme::default());
+        bridge.track_surface("panel-a", "a");
+        bridge.forget_plugin("a");
+        assert!(bridge
+            .deliver_ui_event("panel-a", serde_json::Value::Null)
+            .is_empty());
+        assert_eq!(seen(&bridge, "a", "ui"), serde_json::json!("none"));
+    }
+
+    /// modal 没经桥渲染过也能关：归属查注册表，`modal_closed` 只回投给
+    /// 声明它的插件。
+    #[test]
+    fn modal_closed_reaches_only_the_declaring_plugin() {
+        let host = two_plugin_host();
+        host.load_source(
+            "id = \"m\"\nname = \"m\"\npermissions = [\"modal\", \"hooks\", \"storage\"]\n",
+            r#"
+fn plugin_init() {
+    register_modal("settings", "设置", "open");
+    register_hook("modal_closed", "on_closed");
+}
+fn open() { #{} }
+fn on_closed(ev) { storage_set("closed", ev.modal); }
+fn closed() { storage_get_or("closed", "none"); }
+"#,
+        )
+        .unwrap();
+        let mut bridge = UiBridge::new(host, Theme::default());
+        assert!(bridge.open_modal("settings"));
+        assert_eq!(bridge.close_modal(None).as_deref(), Some("settings"));
+        assert_eq!(seen(&bridge, "m", "closed"), serde_json::json!("settings"));
+        assert_eq!(seen(&bridge, "a", "closed"), serde_json::json!("none"));
+        assert_eq!(seen(&bridge, "b", "closed"), serde_json::json!("none"));
     }
 }

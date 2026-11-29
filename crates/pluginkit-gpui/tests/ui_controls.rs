@@ -371,6 +371,63 @@ fn on_modal_closed(res) {
     }
 }
 
+/// `ui_event` 定向投递走完整桥路径：两个插件的面板经 render_panel 渲染后，
+/// a 面板的事件经 dispatch_standard 只有 a 的钩子收到。
+#[test]
+fn dispatch_standard_delivers_ui_event_to_owning_plugin_only() {
+    let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
+    for id in ["pa", "pb"] {
+        host.load_source(
+            &format!(
+                "id = \"{id}\"\nname = \"{id}\"\npermissions = [\"panel\", \"hooks\", \"storage\"]\n"
+            ),
+            &format!(
+                r#"
+fn plugin_init() {{
+    register_panel("{id}-main", "render", "right");
+    register_hook("ui_event", "on_ui_event");
+}}
+fn render() {{ #{{ type: "text", text: "面板" }} }}
+fn on_ui_event(ev) {{ storage_set("seen", `${{ev.panel}}:${{ev.control}}`); }}
+fn seen() {{ storage_get_or("seen", "none"); }}
+"#
+            ),
+        )
+        .expect("加载测试插件");
+    }
+    let bridge = UiBridge::new(host, Theme::default());
+
+    let mut cx = TestAppContext::single();
+    {
+        let visual = cx.add_empty_window();
+        let view_entity = visual.new_window_entity(|_, _| BridgeProbe { bridge });
+        visual.update_window_entity(&view_entity, |view, window, cx| {
+            let panels: Vec<_> = view.bridge.panels();
+            assert_eq!(panels.len(), 2);
+            for panel in &panels {
+                let _ = view.bridge.render_panel(panel, "right", window, cx);
+            }
+            view.on_ui_event(
+                UiEvent {
+                    panel: "pa-main".into(),
+                    control: "go".into(),
+                    kind: UiEventKind::Click,
+                    data: None,
+                },
+                cx,
+            );
+            let seen = |plugin: &str| {
+                view.bridge
+                    .host
+                    .call_plugin_fn(plugin, "seen", &[])
+                    .unwrap()
+            };
+            assert_eq!(seen("pa"), json!("pa-main:go"));
+            assert_eq!(seen("pb"), json!("none"), "pb 不该收到 pa 面板的事件");
+        });
+    }
+}
+
 /// 完整桥路径：内联加载一个只用 x_* 节点的插件，验证注册表命中交给
 /// 宿主闭包（ctx 携全量 attrs / id / panel）、未注册与拒渲染走占位分支。
 /// allow：NodeRenderer 刻意不要求 Send+Sync（宿主闭包捕获 gpui Rc 实体

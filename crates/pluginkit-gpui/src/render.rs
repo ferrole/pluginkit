@@ -22,7 +22,8 @@ use crate::theme::Theme;
 use crate::tree::{ButtonKind, UiAlign, UiEvent, UiEventKind, UiJustify, UiNode, UiObjectFit};
 
 /// 实现 `UiEventTarget` 的宿主视图：sink 事件最终落到这个回调。
-/// 实现里通常做：`bridge.host.call_hook("ui_event", json)` + `cx.notify()`。
+/// 实现里通常做：`bridge.dispatch_standard(ev, cx)`（`ui_event` 按界面归属
+/// 定向投递给插件）。
 pub trait UiEventTarget: Render + 'static {
     fn on_ui_event(&mut self, ev: UiEvent, cx: &mut Context<Self>);
 }

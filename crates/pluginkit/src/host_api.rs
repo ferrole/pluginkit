@@ -584,13 +584,14 @@ fn register_hooks(
     "register_hook", [h, pid], move |event: &str, fn_name: &str| {
         {
             let known = lock_read(&h.known_events);
-            if !known.iter().any(|e| e == event) {
+            if !known.contains_key(event) {
+                let names: Vec<&str> = known.keys().map(String::as_str).collect();
                 crate::plugin::push_log(
                     &h,
                     &pid,
                     LogLevel::Warn,
                     &format!(
-                        "hook 事件 {event:?} 不在宿主已知事件列表（{known:?}），可能永远不会触发"
+                        "hook 事件 {event:?} 不在宿主已知事件列表（{names:?}），可能永远不会触发"
                     ),
                 );
             }
@@ -1061,12 +1062,7 @@ pub fn api_surface(policy: &SandboxPolicy) -> BTreeMap<String, Vec<String>> {
         tasks: Arc::new(TaskCenter::new()),
         handlers: Arc::new(RwLock::new(HandlerTable::default())),
         ui: RwLock::new(None),
-        known_events: RwLock::new(
-            crate::plugin::default_known_events()
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-        ),
+        known_events: RwLock::new(crate::plugin::default_known_events()),
         // files 组也要撑开完整面：给占位 root + dummy 导出处理器
         // （路径只是注册条件，函数不会真正执行）。
         files_root: RwLock::new(Some(PathBuf::from("/tmp/pluginkit-api-surface-files"))),

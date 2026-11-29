@@ -127,6 +127,7 @@ fn on_task_done(result) {
 | `load_dir`、`load_source`、`load_manifest` | 从目录加载；从内存里的清单和脚本加载；从已解析的清单和目录加载 |
 | `unload`、`disable`、`enable`、`reload_from_dir`、`reload_script` | 卸载、停用、启用、热重载 |
 | `call_command`、`call_plugin_fn`、`call_hook` | 调用命令、调用插件函数、广播 hook 事件 |
+| `call_hook_to`、`declare_hook_event` | 定向投递 hook 事件；登记事件的投递范围（广播或定向） |
 | `registry_snapshot`、`panels`、`pages`、`menus` 等 | 读取插件的登记内容 |
 | `drain_events`、`take_logs`、`poll_tasks` | 取走装载事件、插件日志、后台任务结果 |
 | `set_host_handler`、`add_engine_hook` | 登记宿主能力：同步的 JSON 处理器，脚本用 `host_call` 调；Rhai 引擎钩子，用来注册原生函数 |
@@ -183,6 +184,7 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 - **熔断**：滑动窗口内运行错误达到阈值就自动禁用插件，默认 60 秒内 5 次。
 - **网络**：脚本要先有 `net` 权限；清单的 `net_urls` 非空时只能访问匹配的地址；最后还要过宿主的 `net_http` 出站策略。
 - **文件**：`files` 函数只在宿主调用 `set_files_root` 之后才注册。
+- **钩子事件**：`ui_event`、`modal_closed`、`toast_action`、`config_changed` 是定向事件，只投给归属插件（`call_hook_to`），`call_hook` 对它们拒绝投递。宿主自己登记的事件默认是广播，用 `declare_hook_event` 可以改成定向。
 - **签名**：`plugin.sig` 是 ed25519 签名，覆盖 `plugin.toml`、入口脚本和函数表。宿主把公钥写进 `SandboxPolicy.trusted_signing_keys` 并开启 `require_signed` 之后，`load_dir` 和 `install_zip` 都拒绝被改动过的插件；`install_zip_signed` 无条件验签。
 
 ## grain 分发

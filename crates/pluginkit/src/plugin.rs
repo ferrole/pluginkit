@@ -2,7 +2,7 @@
 //! 外加宿主/引擎共享的句柄 `HostHandles`。二者都线程安全：`PluginHost`
 //! 可跨线程共享，插件间并行、插件内串行（见 `host.rs`）。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -117,7 +117,9 @@ pub trait UiDelegate: Send + Sync {
     /// 插件请求弹 toast（level: "ok" | "warn" | "error" | "info"）。
     fn toast(&self, plugin_id: &str, level: &str, message: &str);
     /// 带动作按钮的 toast（roadmap §4.6）：宿主渲染按钮，用户点击后经
-    /// `toast_action` hook 回投 `{plugin_id, id, label}`。default 空实现 =
+    /// `toast_action` hook 回投 `{plugin_id, id, label}`。这是定向事件，宿主
+    /// 用 `PluginHost::call_hook_to(plugin_id, "toast_action", …)` 投递。
+    /// default 空实现 =
     /// 宿主不区分普通/动作 toast（按钮静默丢弃）——与 refresh 同哲学，
     /// 宿主无感升级。
     fn toast_actions(
@@ -153,9 +155,9 @@ pub(crate) struct HostHandles {
     pub tasks: Arc<crate::tasks::TaskCenter>,
     pub handlers: crate::handlers::SharedHandlerTable,
     pub ui: RwLock<Option<std::sync::Arc<dyn UiDelegate>>>,
-    /// 宿主已知 hook 事件名（register_hook 时未知事件给出警告）。
-    /// 宿主可经 `set_known_hook_events` 扩充。
-    pub known_events: RwLock<Vec<String>>,
+    /// 宿主已知 hook 事件：事件名 → 投递范围（register_hook 时未知事件给出
+    /// 警告；定向事件拒绝 `call_hook` 广播）。
+    pub known_events: RwLock<BTreeMap<String, HookScope>>,
     /// files 能力域的沙箱根目录（roadmap §2.4）。None = 未配置，
     /// 文件函数一律不注册（「没人消费宁可不存在」）。须在加载插件
     /// 前设置——引擎构建期按此条件注册。
@@ -172,26 +174,39 @@ pub(crate) struct HostHandles {
     pub extension_kinds: RwLock<HashMap<String, String>>,
 }
 
-/// 宿主默认触发的 hook 事件（嵌入方可在加载插件前经
-/// `PluginHost::set_known_hook_events` 扩充，如 anyemu 的 "rom_loaded"）。
-pub(crate) fn default_known_events() -> &'static [&'static str] {
-    // toast_action：ui_toast_actions 按钮点击的宿主回投事件（roadmap
-    // §4.6）——列进默认已知表，避免插件 register_hook 时被误报「未知事件」。
-    // 游戏生命周期/库扫描事件（game_started / game_ended /
-    // library_rescanned / rom_added）对游戏宿主是通用语义，进默认表；
-    // 触发点由嵌入方自定（anyemu 在 load_rom / close_game / 库扫描完成处）。
-    &[
-        "startup",
-        "ui_event",
-        "modal_closed",
-        "toast_action",
-        "game_started",
-        "game_ended",
-        "library_rescanned",
-        "rom_added",
+/// hook 事件的投递范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookScope {
+    /// 广播：`call_hook` 发给全部订阅者。宿主生命周期事件属于这一类。
+    Broadcast,
+    /// 定向：事件只属于一个插件（`ui_event`、`modal_closed`、`toast_action`、
+    /// `config_changed`）。须经 [`crate::PluginHost::call_hook_to`] 指明归属
+    /// 插件，`call_hook` 对它拒绝投递。
+    Addressed,
+}
+
+/// 宿主默认已知的 hook 事件及其投递范围（嵌入方可在加载插件前经
+/// `PluginHost::set_known_hook_events` / `PluginHost::declare_hook_event` 扩充）。
+/// 宿主生命周期事件是广播；只属于一个插件的事件是定向——投给全部插件
+/// 等于让别的插件读到它的界面数据和配置改动。
+/// 游戏生命周期/库扫描事件（game_started 等）对游戏宿主是通用语义，触发点
+/// 由嵌入方自定。
+pub(crate) fn default_known_events() -> BTreeMap<String, HookScope> {
+    [
+        ("startup", HookScope::Broadcast),
+        ("ui_event", HookScope::Addressed),
+        ("modal_closed", HookScope::Addressed),
+        ("toast_action", HookScope::Addressed),
+        ("game_started", HookScope::Broadcast),
+        ("game_ended", HookScope::Broadcast),
+        ("library_rescanned", HookScope::Broadcast),
+        ("rom_added", HookScope::Broadcast),
         // 配置改动（宿主设置界面写入后回投；payload 带 plugin/key/value）
-        "config_changed",
+        ("config_changed", HookScope::Addressed),
     ]
+    .into_iter()
+    .map(|(name, scope)| (name.to_string(), scope))
+    .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

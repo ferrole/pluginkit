@@ -114,8 +114,9 @@ impl PluginHost {
     }
 
     /// 宿主设置界面写入一个配置值（脚本侧 config_set 同一条校验路径：
-    /// 键必须在 [[config]] 声明、类型/界/枚举校验通过）。调用方负责写入
-    /// 后 fire `config_changed` hook 让插件实时感知。
+    /// 键必须在 [[config]] 声明、类型/界/枚举校验通过）。`config_changed`
+    /// 是定向事件：写入后用
+    /// `call_hook_to(plugin_id, "config_changed", …)` 回投，让插件实时感知。
     pub fn config_set_value(
         &self,
         plugin_id: &str,

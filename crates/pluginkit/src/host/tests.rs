@@ -99,7 +99,9 @@ fn peek() { storage_get("last") }
     h.load_source(CONFIG_MANIFEST, script).unwrap();
     h.config_set_value("cfg-demo", "mode", serde_json::json!("fit"))
         .unwrap();
-    let outcomes = h.call_hook(
+    // config_changed 是定向事件：只投给配置被改动的那个插件
+    let outcomes = h.call_hook_to(
+        "cfg-demo",
         "config_changed",
         serde_json::json!({"key": "mode", "value": "fit"}),
     );

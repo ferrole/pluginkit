@@ -16,8 +16,8 @@ use crate::error::PluginError;
 use crate::manifest::PluginManifest;
 use crate::plugin::UiDelegate;
 use crate::plugin::{
-    HostHandles, LoadedPlugin, LogLevel, LogRing, PluginState, lock, lock_read, lock_write,
-    push_log,
+    HostHandles, HookScope, LoadedPlugin, LogLevel, LogRing, PluginState, lock, lock_read,
+    lock_write, push_log,
 };
 use crate::policy::{BreakerConfig, SandboxPolicy};
 use crate::registry::Registry;
@@ -143,12 +143,7 @@ impl PluginHost {
                 tasks: Arc::new(crate::tasks::TaskCenter::new()),
                 handlers: Arc::new(RwLock::new(crate::handlers::HandlerTable::default())),
                 ui: RwLock::new(None),
-                known_events: RwLock::new(
-                    crate::plugin::default_known_events()
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect(),
-                ),
+                known_events: RwLock::new(crate::plugin::default_known_events()),
                 files_root: RwLock::new(None),
                 file_export: RwLock::new(None),
                 engine_hooks: RwLock::new(Vec::new()),
@@ -184,22 +179,30 @@ impl PluginHost {
         self.require_signed.load(Ordering::Relaxed)
     }
 
-    /// 扩充宿主已知 hook 事件列表（须在加载插件之前调用）。
-    /// 默认已知：`startup` / `ui_event` / `modal_closed`。插件注册未知
-    /// 事件时不拒绝，但会给出警告日志——既不堵死宿主自定义事件，
-    /// 也让拼写错误一眼可见。
+    /// 扩充宿主已知 hook 事件列表（须在加载插件之前调用）。新事件按广播
+    /// 投递；定向事件用 [`Self::declare_hook_event`] 登记。插件注册未知
+    /// 事件时不拒绝，但会给出警告日志。
     pub fn set_known_hook_events(&self, events: Vec<String>) {
         let mut known = lock_write(&self.handles.known_events);
         for e in events {
-            if !known.contains(&e) {
-                known.push(e);
-            }
+            known.entry(e).or_insert(HookScope::Broadcast);
         }
     }
 
     /// 扩充宿主已知 hook 事件（便利版：&str 列表）。
     pub fn add_known_hook_events(&self, events: &[&str]) {
         self.set_known_hook_events(events.iter().map(|s| s.to_string()).collect());
+    }
+
+    /// 登记一个 hook 事件的投递范围（须在加载插件之前调用）。登记后它
+    /// 即为已知事件；重复登记覆盖范围。
+    pub fn declare_hook_event(&self, event: &str, scope: HookScope) {
+        lock_write(&self.handles.known_events).insert(event.to_string(), scope);
+    }
+
+    /// 某事件的投递范围；宿主没登记过的事件返回 None。
+    pub fn hook_scope(&self, event: &str) -> Option<HookScope> {
+        lock_read(&self.handles.known_events).get(event).copied()
     }
 
     /// 注册 UI 回调桥（宿主启动时一次；须在加载插件**之前**——
@@ -425,13 +428,47 @@ impl PluginHost {
         self.call_in_slot(&slot, plugin_id, fn_name, args)
     }
 
-    /// 事件钩子分发：按注册顺序调所有订阅者，单插件失败不影响其他。
+    /// 事件钩子广播：按注册顺序调所有订阅者，单插件失败不影响其他。
+    /// 定向事件（[`HookScope::Addressed`]，如 `ui_event`）不能经这里投递：
+    /// 返回空并告警，改用 [`Self::call_hook_to`]。
     pub fn call_hook(&self, event: &str, payload: serde_json::Value) -> Vec<HookOutcome> {
+        if self.hook_scope(event) == Some(HookScope::Addressed) {
+            tracing::warn!(
+                target: "pluginkit",
+                event,
+                "定向事件不能广播，已拒绝；改用 call_hook_to(plugin_id, …)"
+            );
+            return Vec::new();
+        }
+        self.call_hook_inner(event, payload, None)
+    }
+
+    /// 事件钩子定向投递：只调 `plugin_id` 为 `event` 登记的钩子，别的插件
+    /// 收不到。只属于一个插件的事件（`ui_event`、`modal_closed`、
+    /// `toast_action`、`config_changed`）走这里。插件未加载或未启用时
+    /// 返回空。
+    pub fn call_hook_to(
+        &self,
+        plugin_id: &str,
+        event: &str,
+        payload: serde_json::Value,
+    ) -> Vec<HookOutcome> {
+        self.call_hook_inner(event, payload, Some(plugin_id))
+    }
+
+    /// `target` 为 None 时投给全部订阅者，否则只投给该插件。
+    fn call_hook_inner(
+        &self,
+        event: &str,
+        payload: serde_json::Value,
+        target: Option<&str>,
+    ) -> Vec<HookOutcome> {
         let targets: Vec<(String, String)> = {
             let registry = lock_read(&self.handles.registry);
             registry
                 .hooks_for(event)
                 .into_iter()
+                .filter(|h| target.is_none_or(|t| h.plugin_id == t))
                 .map(|h| (h.plugin_id.clone(), h.fn_name.clone()))
                 .collect()
         };

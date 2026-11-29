@@ -143,7 +143,7 @@ fn not_array() { ui_toast_actions("info", "非数组", #{label: "x", id: "y"}) }
 
 #[test]
 fn toast_action_hook_payload_roundtrip() {
-    // 回投契约：宿主点击按钮 → call_hook("toast_action", {plugin_id, id, label})
+    // 回投契约：宿主点击按钮 → call_hook_to(plugin_id, "toast_action", {plugin_id, id, label})
     // → 插件 register_hook("toast_action", …) 收到 map。同时验证
     // "toast_action" 已是默认已知事件（注册不告警）。
     let h = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
@@ -163,7 +163,8 @@ fn on_toast_action(ev) { storage_set("last", `${ev.id}:${ev.label}:${ev.plugin_i
             log.message
         );
     }
-    h.call_hook(
+    h.call_hook_to(
+        "demo",
         "toast_action",
         serde_json::json!({ "plugin_id": "demo", "id": "retry", "label": "重试" }),
     );

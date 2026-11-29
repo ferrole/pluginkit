@@ -8,6 +8,8 @@
 //! - 权限 = 引擎构建期 gating：manifest 没申请的权限，对应宿主函数不存在；
 //! - 沙箱：资源限额 + 墙钟时间片 + 模块封锁 + eval 禁用；
 //! - 熔断：滑动窗口内运行错误达阈值自动禁用插件，宿主永不因脚本崩溃。
+//! - hook 事件分广播与定向（[`HookScope`]）：`ui_event` 这类只属于一个
+//!   插件的事件经 [`PluginHost::call_hook_to`] 投给归属插件，不广播。
 //! - 宿主扩展（均在加载插件之前登记）：`host_call` 处理器（同步 JSON
 //!   查询）、`TaskRunner`（后台任务）、[`EngineHook`]（注册原生函数）、
 //!   自定义权限与扩展点种类（`register_permission` /
@@ -72,6 +74,7 @@ pub use host_api::{EngineCtx, EngineHook, api_surface};
 pub use host_descriptor::{HOST_DESCRIPTOR_FILE, HostDescriptor};
 pub use manifest::{ConfigItem, ConfigType, PLUGIN_API_VERSION, PluginManifest};
 pub use net::HttpTaskRunner;
+pub use plugin::HookScope;
 pub use plugin::UiDelegate;
 pub use plugin::script_err;
 pub use plugin::{LogEntry, LogLevel, PluginState, ToastAction};
