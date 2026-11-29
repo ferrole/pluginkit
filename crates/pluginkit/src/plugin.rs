@@ -242,10 +242,94 @@ pub enum PluginState {
     },
 }
 
+/// 一个插件函数的调用统计（[`crate::PluginHost::call_stats`]）。时长是
+/// 脚本执行的墙钟时间，不含排队等执行锁的时间。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallStats {
+    /// 执行过脚本的调用次数。
+    pub calls: u64,
+    /// 其中出错的次数（调用返回了任何 [`PluginError`]）。
+    pub errors: u64,
+    /// 其中计入熔断的运行错误（[`PluginError::is_runtime_failure`]）次数。
+    pub failures: u64,
+    /// 累计执行时间。
+    pub total_time: Duration,
+    /// 单次最长执行时间。
+    pub max_time: Duration,
+}
+
+impl CallStats {
+    /// 平均执行时间；没调用过返回 None。
+    pub fn avg_time(&self) -> Option<Duration> {
+        (self.calls != 0).then(|| {
+            Duration::from_nanos((self.total_time.as_nanos() / self.calls as u128) as u64)
+        })
+    }
+}
+
+/// 插件的调用统计，按函数名分组：宿主调用的函数，加上跑过的生命周期
+/// 钩子（`plugin_init` 等）。
+#[derive(Debug, Clone, Default)]
+pub struct PluginStats {
+    pub functions: BTreeMap<String, CallStats>,
+}
+
+impl PluginStats {
+    /// 各函数的合计。
+    pub fn total(&self) -> CallStats {
+        self.functions.values().fold(CallStats::default(), |mut sum, s| {
+            sum.calls += s.calls;
+            sum.errors += s.errors;
+            sum.failures += s.failures;
+            sum.total_time += s.total_time;
+            sum.max_time = sum.max_time.max(s.max_time);
+            sum
+        })
+    }
+}
+
+/// 调用统计表。锁是叶子：持有它时不取别的锁，所以查询不排在一次进行中
+/// 的脚本调用后面（执行锁 → 统计表，单向）。
+#[derive(Default)]
+pub(crate) struct StatsTable(Mutex<BTreeMap<String, CallStats>>);
+
+impl StatsTable {
+    pub(crate) fn snapshot(&self) -> PluginStats {
+        PluginStats {
+            functions: lock(&self.0).clone(),
+        }
+    }
+
+    /// 脚本执行完了一次。
+    fn record(&self, fn_name: &str, elapsed: Duration, err: Option<&PluginError>) {
+        let mut table = lock(&self.0);
+        let stats = table.entry(fn_name.to_string()).or_default();
+        stats.calls += 1;
+        stats.total_time += elapsed;
+        stats.max_time = stats.max_time.max(elapsed);
+        if let Some(err) = err {
+            stats.errors += 1;
+            stats.failures += u64::from(err.is_runtime_failure());
+        }
+    }
+
+    /// 脚本本身跑完了、宿主在它之后报错（内存状态超限）：这次调用按
+    /// 运行错误计。
+    pub(crate) fn mark_failure(&self, fn_name: &str) {
+        let mut table = lock(&self.0);
+        let stats = table.entry(fn_name.to_string()).or_default();
+        stats.errors += 1;
+        stats.failures += 1;
+    }
+}
+
 /// 插件的执行态：一次只属于一个线程（宿主持插件执行锁期间独占），
 /// 调用之间由宿主保管。manifest / 状态等元数据不在这里——它们要能在
 /// 脚本调用进行中被别的线程查询，见 `host::PluginSlot`。
 pub(crate) struct LoadedPlugin {
+    /// 调用统计。与 `host::PluginSlot::stats` 是同一个表：装载时
+    /// `plugin_init` 在登记项建好之前就跑，也要记上。
+    pub(crate) stats: Arc<StatsTable>,
     pub(crate) engine: Engine,
     /// source 模式：入口脚本 AST。grain 模式下为空 AST。
     pub(crate) ast: rhai::AST,
@@ -286,7 +370,8 @@ pub(crate) struct SiteBreaker {
 }
 
 impl LoadedPlugin {
-    /// 调用插件内某个函数；返回值转 JSON。宿主唯一执行入口。
+    /// 调用插件内某个函数；返回值转 JSON。宿主唯一执行入口，所以
+    /// tracing span 和调用统计都记在这里。
     /// `manifest` 是该插件的清单，`handles` 供缺权限诊断查宿主登记的权限。
     pub(crate) fn call(
         &mut self,
@@ -296,6 +381,15 @@ impl LoadedPlugin {
         fn_name: &str,
         args: &[serde_json::Value],
     ) -> Result<serde_json::Value, PluginError> {
+        let span = tracing::span!(
+            target: "pluginkit",
+            tracing::Level::DEBUG,
+            "pluginkit.call",
+            plugin = manifest.id,
+            function = fn_name,
+        );
+        let _enter = span.enter();
+        let started = Instant::now();
         self.timer.arm(timeout);
         let dargs: Vec<Dynamic> = args.iter().map(json_to_dynamic).collect();
         let result = if let Some(program) = &self.program {
@@ -306,7 +400,7 @@ impl LoadedPlugin {
             self.engine
                 .call_fn(&mut self.scope, &self.ast, fn_name, dargs)
         };
-        match result {
+        let result = match result {
             Ok(d) => Ok(dynamic_to_json(&d)),
             Err(e) => {
                 let mut err = PluginError::from_eval(e, timeout.map(|t| t.as_millis() as u64));
@@ -333,7 +427,17 @@ impl LoadedPlugin {
                 }
                 Err(err)
             }
-        }
+        };
+        let elapsed = started.elapsed();
+        self.stats
+            .record(fn_name, elapsed, result.as_ref().err());
+        tracing::debug!(
+            target: "pluginkit",
+            code = result.as_ref().err().map_or("ok", PluginError::code),
+            elapsed_us = elapsed.as_micros() as u64,
+            "调用结束"
+        );
+        result
     }
 
     /// 入口产物是否定义了某个顶层函数。source 模式查 AST；grain 模式查

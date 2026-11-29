@@ -113,6 +113,36 @@ impl PluginError {
         }
     }
 
+    /// 稳定的机器可读错误码（日志、指标标签用），不要去匹配 Display 文案。
+    /// 取值：`manifest`、`api_version`、`compile`、`runtime`、`timeout`、
+    /// `limit.operations` / `limit.data` / `limit.resource` / `limit.state`、
+    /// `permission`、`signature`、`fn_missing`、`not_loaded`、`tripped`、
+    /// `io`、`storage`。`At` 包装取内层的码。
+    pub fn code(&self) -> &'static str {
+        match self {
+            PluginError::Manifest(_) => "manifest",
+            PluginError::ApiVersion { .. } => "api_version",
+            PluginError::Compile(_) => "compile",
+            PluginError::Runtime(_) => "runtime",
+            PluginError::Timeout { .. } => "timeout",
+            PluginError::Limit { kind, .. } => match *kind {
+                "operations" => "limit.operations",
+                "data" => "limit.data",
+                "resource" => "limit.resource",
+                "state" => "limit.state",
+                _ => "limit",
+            },
+            PluginError::Permission(_) => "permission",
+            PluginError::Signature { .. } => "signature",
+            PluginError::FnMissing(_) => "fn_missing",
+            PluginError::NotLoaded(_) => "not_loaded",
+            PluginError::Tripped { .. } => "tripped",
+            PluginError::Io(_) => "io",
+            PluginError::Storage(_) => "storage",
+            PluginError::At { msg, .. } => msg.code(),
+        }
+    }
+
     /// 熔断计数只认运行期错误；编译期错误在加载时就已经拦截。
     pub fn is_runtime_failure(&self) -> bool {
         matches!(

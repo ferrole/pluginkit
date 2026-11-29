@@ -212,6 +212,7 @@ impl PluginHost {
         };
 
         let mut plugin = LoadedPlugin {
+            stats: Arc::new(crate::plugin::StatsTable::default()),
             engine,
             ast,
             program,
@@ -227,6 +228,7 @@ impl PluginHost {
             recovered_at: None,
         };
 
+        let stats = Arc::clone(&plugin.stats);
         // 顶层语句先执行（全局 let 生效），再跑版本迁移钩子，最后
         // plugin_init。中途失败 = 这个插件不上架，它到此为止登记的扩展点
         // 一并撤掉。
@@ -260,6 +262,7 @@ impl PluginHost {
                 dir,
                 state: RwLock::new(PluginState::Active),
                 exec: Mutex::new(plugin),
+                stats,
             }),
         );
         self.push_event(HostEvent::Loaded {

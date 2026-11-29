@@ -133,6 +133,8 @@ fn on_task_done(result) {
 | `call_hook_to`、`declare_hook_event` | 定向投递 hook 事件；登记事件的投递范围（广播或定向） |
 | `registry_snapshot`、`panels`、`pages`、`menus` 等 | 读取插件的登记内容 |
 | `drain_events`、`take_logs`、`poll_tasks` | 取走装载事件、插件日志、后台任务结果 |
+| `set_event_wake_fn` | 事件队列的唤醒回调：有事件入队就通知，没有帧循环的宿主不必轮询 `drain_events` |
+| `call_stats` | 插件的调用统计，按函数给出调用次数、出错次数、累计和最长耗时 |
 | `set_host_handler`、`add_engine_hook` | 登记宿主能力：同步的 JSON 处理器，脚本用 `host_call` 调；Rhai 引擎钩子，用来注册原生函数 |
 | `register_permission`、`register_extension_kind` | 声明宿主自己的权限和扩展点种类 |
 | `set_task_runner`、`add_task_runner`、`set_task_wake_fn` | 登记后台任务执行器；没有帧循环的宿主用唤醒回调 |
@@ -208,6 +210,14 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
   type = "x_game_canvas"
   permission = "chrome"
   ```
+- 观测：每次脚本调用在 `tracing` 里是一个 DEBUG 级的 span（`pluginkit.call`，字段 `plugin`、`function`），结束时有一条带 `code`（`ok` 或错误码）和 `elapsed_us` 的事件。`PluginError::code()` 给出同样的错误码，日志和指标按它分组，不要匹配错误文案。要数字就用 `host.call_stats(id)`，按函数名取 `CallStats`。
+
+  ```rust,ignore
+  let stats = host.call_stats("http-demo").expect("插件已加载");
+  let render = &stats.functions["render"];
+  println!("渲染 {} 次，平均 {:?}", render.calls, render.avg_time());
+  ```
+
 - 存储默认在内存里。要持久化就用 `PluginHost::with_redb_storage`（写入即提交）或 `with_json_storage`（按插件分文件）；`with_storage` 接任何 `StorageStore` 实现。
 
 ## 生命周期钩子

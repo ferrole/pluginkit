@@ -19,6 +19,10 @@
 //!   校验读的是同一份。
 //! - 任务回投：有帧循环的宿主每帧 `poll_tasks`；没有的设 [`TaskWakeFn`]，
 //!   结果入队即被通知。
+//! - 可观测性：每次脚本调用一个 tracing span（`pluginkit.call`，DEBUG），
+//!   [`PluginHost::call_stats`] 按函数给出调用次数、错误数和耗时，
+//!   [`PluginError::code`] 是稳定的机器可读错误码；装载事件入队即经
+//!   [`HostWakeFn`] 通知。
 //!
 //! 线程模型：`PluginHost` 是 `Send + Sync`，全部方法 `&self`，可经 `Arc`
 //! 跨线程共享。插件间并行、插件内串行（每插件一把执行锁）。rhai 是同步
@@ -69,7 +73,7 @@ pub use capabilities::HostPermission;
 pub use error::PluginError;
 pub use files::{FileExportFn, FileStore};
 pub use handlers::HostHandlerFn;
-pub use host::{HookOutcome, HostEvent, PluginHost};
+pub use host::{HookOutcome, HostEvent, HostWakeFn, PluginHost};
 pub use host_api::{EngineCtx, EngineHook, api_surface};
 pub use host_descriptor::{
     HOST_DESCRIPTOR_FILE, HostDescriptor, HostHandler, HookEvent, TaskKind, UiNodeDecl,
@@ -82,7 +86,7 @@ pub use net::HttpTaskRunner;
 pub use plugin::HookScope;
 pub use plugin::UiDelegate;
 pub use plugin::script_err;
-pub use plugin::{LogEntry, LogLevel, PluginState, ToastAction};
+pub use plugin::{CallStats, LogEntry, LogLevel, PluginState, PluginStats, ToastAction};
 pub use policy::{
     BreakerConfig, BreakerPolicy, DefaultBreakerPolicy, ExponentialRecovery, SandboxPolicy,
 };

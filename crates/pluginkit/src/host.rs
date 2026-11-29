@@ -16,8 +16,8 @@ use crate::error::PluginError;
 use crate::manifest::PluginManifest;
 use crate::plugin::UiDelegate;
 use crate::plugin::{
-    HostHandles, HookScope, LoadedPlugin, LogLevel, LogRing, PluginState, lock, lock_read,
-    lock_write, push_log,
+    HostHandles, HookScope, LoadedPlugin, LogLevel, LogRing, PluginState, PluginStats, StatsTable,
+    lock, lock_read, lock_write, push_log,
 };
 use crate::policy::{BreakerConfig, SandboxPolicy};
 use crate::registry::Registry;
@@ -62,6 +62,9 @@ pub enum HostEvent {
     },
 }
 
+/// 事件队列的唤醒回调（见 [`PluginHost::set_event_wake_fn`]）。
+pub type HostWakeFn = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Debug)]
 pub struct HookOutcome {
     pub plugin_id: String,
@@ -86,6 +89,8 @@ pub(crate) struct PluginSlot {
     pub(crate) dir: Option<PathBuf>,
     state: RwLock<PluginState>,
     exec: Mutex<LoadedPlugin>,
+    /// 调用统计（[`PluginHost::call_stats`]）。在执行锁外，调用进行中也读得到。
+    stats: Arc<StatsTable>,
 }
 
 pub struct PluginHost {
@@ -97,6 +102,7 @@ pub struct PluginHost {
     pub(crate) handles: Arc<HostHandles>,
     pub(crate) plugins: RwLock<BTreeMap<String, Arc<PluginSlot>>>,
     events: Mutex<Vec<HostEvent>>,
+    event_wake: RwLock<Option<HostWakeFn>>,
     /// `poll_tasks` 泵互斥：进度→完成的回投顺序在多线程并发泵下依然成立。
     pump: Mutex<()>,
     /// 有插件处于熔断等待恢复：置位时 `poll_tasks` 才去逐个检查冷却，
@@ -192,6 +198,7 @@ impl PluginHost {
             breaker,
             plugins: RwLock::new(BTreeMap::new()),
             events: Mutex::new(Vec::new()),
+            event_wake: RwLock::new(None),
             pump: Mutex::new(()),
             recovery_pending: AtomicBool::new(false),
         }
@@ -839,7 +846,7 @@ impl PluginHost {
             }
         }
         let result = exec.call(&self.handles, &slot.manifest, timeout, fn_name, args);
-        let result = self.enforce_state_budget(slot, plugin_id, &mut exec, result);
+        let result = self.enforce_state_budget(slot, plugin_id, &mut exec, fn_name, result);
         match &result {
             Ok(_) => {
                 self.note_success(&mut exec);
@@ -863,12 +870,14 @@ impl PluginHost {
         slot: &PluginSlot,
         plugin_id: &str,
         exec: &mut LoadedPlugin,
+        fn_name: &str,
         result: Result<serde_json::Value, PluginError>,
     ) -> Result<serde_json::Value, PluginError> {
         let limit = self.policy.max_state_bytes;
         if limit == 0 || !exec.state_exceeds(limit) {
             return result;
         }
+        exec.stats.mark_failure(fn_name);
         push_log(
             &self.handles,
             plugin_id,
@@ -1098,6 +1107,14 @@ impl PluginHost {
 
     fn push_event(&self, event: HostEvent) {
         lock(&self.events).push(event);
+        self.wake_events();
+    }
+
+    fn wake_events(&self) {
+        let wake = lock_read(&self.event_wake).clone();
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1219,6 +1236,29 @@ impl PluginHost {
 
     pub fn drain_events(&self) -> Vec<HostEvent> {
         std::mem::take(&mut *lock(&self.events))
+    }
+
+    /// 事件队列的唤醒回调：设了之后每入队一个 [`HostEvent`] 就调一次，
+    /// 宿主不必定时轮询 [`Self::drain_events`]。`None` 取消。装上时队列里
+    /// 已有积压就补发一次。
+    ///
+    /// 回调在产生事件的线程上同步调用，这时可能正持着该插件的执行锁
+    /// （熔断事件在记录错误时发出）。只做「通知宿主去取」的事：往宿主的
+    /// 调度器发个信号，由宿主的线程去 `drain_events`。回调里不要再调
+    /// 插件。它和 `drain_events` 的结果不是一一对应：别的线程可能已经
+    /// 取走了——醒来后空取是正常。
+    pub fn set_event_wake_fn(&self, wake: Option<HostWakeFn>) {
+        *lock_write(&self.event_wake) = wake;
+        if !lock(&self.events).is_empty() {
+            self.wake_events();
+        }
+    }
+
+    /// 插件的调用统计，按函数名分组（宿主调用的函数和跑过的生命周期
+    /// 钩子）。未启用、被熔断挡掉而没执行脚本的调用不计。装载和热重载
+    /// 之后从头计，`enable` 和换授权集不清零。插件未加载返回 None。
+    pub fn call_stats(&self, plugin_id: &str) -> Option<PluginStats> {
+        self.slot(plugin_id).map(|s| s.stats.snapshot())
     }
 
     // ------------------------------------------------------------------
