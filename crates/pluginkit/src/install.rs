@@ -101,8 +101,9 @@ impl PluginHost {
         *lock_write(&self.install_limits) = limits;
     }
 
-    /// 从 zip 安装插件并装载。zip 布局：`plugin.toml` 在包根，
-    /// 或所有文件都在同一个顶层目录下（macOS/Windows 打包工具常见形态）。
+    /// 从 zip 安装插件并装载。zip 布局：清单（`plugin.toml` 或
+    /// `plugin.kdl`，只能有一个）在包根，或所有文件都在同一个顶层目录下
+    /// （macOS/Windows 打包工具常见形态）。
     ///
     /// 验签跟随策略：`require_signed` 开启时在 staging 目录验签，没有效
     /// 签名直接拒绝（最终目录分毫不动）；关闭时不验。安装包必须带签名
@@ -182,13 +183,16 @@ impl PluginHost {
                 .to_string();
             names.push(name);
         }
-        let (root_prefix, manifest) = match names.iter().find(|n| n.as_str() == "plugin.toml") {
-            Some(_) => (
-                PathBuf::new(),
-                read_manifest_from(&mut archive, "plugin.toml")?,
-            ),
-            None => {
-                // 找唯一顶层目录里的 plugin.toml，并要求所有条目都在该目录下
+        let (root_prefix, manifest_path, manifest_src) =
+            match zip_manifest_name(&names, "")? {
+                Some(path) => (
+                    PathBuf::new(),
+                    path.clone(),
+                    read_manifest_from(&mut archive, &path)?,
+                ),
+                None => {
+                // 找唯一顶层目录里的清单（plugin.toml / plugin.kdl），并要求
+                // 所有条目都在该目录下
                 let top = names
                     .iter()
                     .filter_map(|n| {
@@ -200,20 +204,31 @@ impl PluginHost {
                     .collect::<std::collections::HashSet<_>>();
                 if top.len() != 1 {
                     return Err(PluginError::Manifest(
-                        "zip 需包含根级 plugin.toml，或所有文件在同一顶层目录".into(),
+                        "zip 需包含根级清单（plugin.toml 或 plugin.kdl），或所有文件在同一顶层目录".into(),
                     ));
                 }
                 let top_dir = top.into_iter().next().unwrap();
-                let manifest_path = format!("{top_dir}/plugin.toml");
-                if !names.iter().any(|n| n == &manifest_path) {
-                    return Err(PluginError::Manifest("zip 内找不到 plugin.toml".into()));
+                match zip_manifest_name(&names, &format!("{top_dir}/"))? {
+                    Some(path) => (
+                        PathBuf::from(&top_dir),
+                        path.clone(),
+                        read_manifest_from(&mut archive, &path)?,
+                    ),
+                    None => {
+                        return Err(PluginError::Manifest(
+                            "zip 内找不到清单（plugin.toml 或 plugin.kdl）".into(),
+                        ));
+                    }
                 }
-                (
-                    PathBuf::from(&top_dir),
-                    read_manifest_from(&mut archive, &manifest_path)?,
-                )
             }
         };
+        let manifest = PluginManifest::parse_named(
+            Path::new(&manifest_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default(),
+            &manifest_src,
+        )?;
         manifest.validate()?;
 
         // staging 目录：解压 → 校验 → rename
@@ -408,17 +423,37 @@ impl PluginHost {
     }
 }
 
+/// zip 里指定前缀下的清单条目（`<前缀>plugin.toml` 或 `<前缀>plugin.kdl`）。
+/// 都没有返回 `None`，两个都在报错。
+fn zip_manifest_name(names: &[String], prefix: &str) -> Result<Option<String>, PluginError> {
+    let found: Vec<String> = crate::MANIFEST_FILES
+        .iter()
+        .map(|file| format!("{prefix}{file}"))
+        .filter(|candidate| names.contains(candidate))
+        .collect();
+    match found.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(one.clone())),
+        _ => Err(PluginError::Manifest(format!(
+            "zip 里 {} 和 {} 都有，只能有一个",
+            crate::MANIFEST_FILE,
+            crate::MANIFEST_KDL_FILE
+        ))),
+    }
+}
+
+/// 从 zip 里读出清单文本（按文件名选写法的解析由调用方做）。
 fn read_manifest_from(
     archive: &mut zip::ZipArchive<std::fs::File>,
     path: &str,
-) -> Result<PluginManifest, PluginError> {
+) -> Result<String, PluginError> {
     let mut zf = archive
         .by_name(path)
         .map_err(|e| PluginError::Manifest(format!("读 {path} 失败: {e}")))?;
     let mut src = String::new();
     zf.read_to_string(&mut src)
         .map_err(|e| PluginError::Manifest(format!("读 {path} 失败: {e}")))?;
-    PluginManifest::parse(&src)
+    Ok(src)
 }
 
 fn now_pid() -> u128 {

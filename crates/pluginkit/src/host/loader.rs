@@ -14,22 +14,13 @@ impl PluginHost {
     // 加载
     // ------------------------------------------------------------------
 
-    /// 从目录加载插件（读 `plugin.toml` + 入口产物）。策略开启
-    /// `require_signed` 时先验 ed25519 签名（[`crate::sign`]）——而且
-    /// 排在读目录里任何东西之前：验不过的目录，连它的 manifest 报错都
-    /// 不该被信任。
+    /// 从目录加载插件（读清单 `plugin.toml` / `plugin.kdl` + 入口产物）。
+    /// 策略开启 `require_signed` 时先验 ed25519 签名（[`crate::sign`]）——
+    /// 而且排在读目录里任何东西之前：验不过的目录，连它的 manifest 报错
+    /// 都不该被信任。
     pub fn load_dir(&self, dir: &Path) -> Result<String, PluginError> {
         self.enforce_signature(dir)?;
-        let manifest_path = dir.join("plugin.toml");
-        let manifest_src =
-            std::fs::read_to_string(&manifest_path).map_err(|e| PluginError::At {
-                path: manifest_path.clone(),
-                msg: Box::new(e.into()),
-            })?;
-        let manifest = PluginManifest::parse(&manifest_src).map_err(|e| PluginError::At {
-            path: manifest_path,
-            msg: Box::new(e),
-        })?;
+        let (_, manifest) = crate::manifest::read_dir_manifest(dir)?;
         self.load_dir_unchecked(manifest, dir)
     }
 
@@ -44,6 +35,17 @@ impl PluginHost {
         self.load_manifest_with_artifact(manifest, None, PluginArtifact::Source(script.into()))
     }
 
+    /// [`Self::load_source`] 的 KDL 写法：清单字符串按 `plugin.kdl` 解析。
+    /// 同样仅限 source 模式，签名也管不到。
+    pub fn load_source_kdl(
+        &self,
+        manifest_src: &str,
+        script: &str,
+    ) -> Result<String, PluginError> {
+        let manifest = PluginManifest::parse_kdl(manifest_src)?;
+        self.load_manifest_with_artifact(manifest, None, PluginArtifact::Source(script.into()))
+    }
+
     /// 从 manifest + 目录装载（`load_dir` 去掉「读盘上 manifest」一步的
     /// 公开形态）。策略开启 `require_signed` 时同样验签——本入口若不验
     /// 就是绕过验签的后门；且传入的 `manifest` 必须与磁盘上被签名的
@@ -55,18 +57,7 @@ impl PluginHost {
     ) -> Result<String, PluginError> {
         if self.require_signed() {
             self.require_valid_signature(dir)?;
-            let manifest_path = dir.join("plugin.toml");
-            let on_disk = std::fs::read_to_string(&manifest_path)
-                .map_err(|e| PluginError::At {
-                    path: manifest_path.clone(),
-                    msg: Box::new(e.into()),
-                })
-                .and_then(|src| {
-                    PluginManifest::parse(&src).map_err(|e| PluginError::At {
-                        path: manifest_path.clone(),
-                        msg: Box::new(e),
-                    })
-                })?;
+            let (manifest_path, on_disk) = crate::manifest::read_dir_manifest(dir)?;
             if on_disk != manifest {
                 return Err(PluginError::At {
                     path: manifest_path,
@@ -379,16 +370,7 @@ impl PluginHost {
     /// 否则热重载就是绕过验签的通道。
     pub fn reload_from_dir(&self, dir: &Path) -> Result<String, PluginError> {
         self.enforce_signature(dir)?;
-        let manifest_path = dir.join("plugin.toml");
-        let manifest_src =
-            std::fs::read_to_string(&manifest_path).map_err(|e| PluginError::At {
-                path: manifest_path.clone(),
-                msg: Box::new(e.into()),
-            })?;
-        let manifest = PluginManifest::parse(&manifest_src).map_err(|e| PluginError::At {
-            path: manifest_path,
-            msg: Box::new(e),
-        })?;
+        let (_, manifest) = crate::manifest::read_dir_manifest(dir)?;
         // 预检：先验证磁盘上的新产物可加载，再动现有插件（避免"卸旧
         // 成功、装新失败"两头空）。
         match manifest.distribution {

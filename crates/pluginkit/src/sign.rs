@@ -68,19 +68,18 @@ pub fn read_fn_table(dir: &Path, entry: &str) -> Result<Vec<FnEntry>, PluginErro
     })
 }
 
-/// 待签字节：plugin.toml + 入口文件 + 函数表（如存在）。
-/// 域分离（DOMAIN + 文件名）+ u64 小端长度前缀。
+/// 待签字节：清单文件（`plugin.toml` 或 `plugin.kdl`）+ 入口文件 + 函数表
+/// （如存在）。域分离（DOMAIN + 文件名）+ u64 小端长度前缀。
 pub fn signing_payload(dir: &Path) -> Result<Vec<u8>, PluginError> {
-    let manifest = crate::PluginManifest::parse(
-        &std::fs::read_to_string(dir.join("plugin.toml")).map_err(|e| PluginError::At {
-            path: dir.join("plugin.toml"),
-            msg: Box::new(e.into()),
-        })?,
-    )?;
+    let (manifest_path, manifest) = crate::manifest::read_dir_manifest(dir)?;
+    let manifest_name = manifest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
     let mut files: Vec<(&str, Vec<u8>)> = vec![(
-        "plugin.toml",
-        std::fs::read(dir.join("plugin.toml")).map_err(|e| PluginError::At {
-            path: dir.join("plugin.toml"),
+        manifest_name,
+        std::fs::read(&manifest_path).map_err(|e| PluginError::At {
+            path: manifest_path.clone(),
             msg: Box::new(e.into()),
         })?,
     )];

@@ -1,4 +1,7 @@
-//! 插件清单 `plugin.toml`。
+//! 插件清单：`plugin.toml`，或 KDL 写法的 `plugin.kdl`（字段同名同义，
+//! 见 [`PluginManifest::parse_kdl`]）。
+
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +9,81 @@ use crate::error::PluginError;
 
 /// 宿主插件 API 版本。插件 manifest 的 `api_version` 必须与之相等才能加载。
 pub const PLUGIN_API_VERSION: u32 = 1;
+
+/// 清单文件名（TOML 写法）。
+pub const MANIFEST_FILE: &str = "plugin.toml";
+/// 清单文件名（KDL 写法）。
+pub const MANIFEST_KDL_FILE: &str = "plugin.kdl";
+/// 全部清单文件名。同一份清单的两种写法，一个插件目录（或安装包）里只能
+/// 有其中一个。
+pub const MANIFEST_FILES: [&str; 2] = [MANIFEST_FILE, MANIFEST_KDL_FILE];
+
+/// 清单的书写格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestFormat {
+    Toml,
+    Kdl,
+}
+
+impl ManifestFormat {
+    /// 按文件名判断（`plugin.toml` / `plugin.kdl`），不是清单文件名返回
+    /// `None`。
+    pub fn of(file_name: &str) -> Option<Self> {
+        match file_name {
+            MANIFEST_FILE => Some(Self::Toml),
+            MANIFEST_KDL_FILE => Some(Self::Kdl),
+            _ => None,
+        }
+    }
+
+    /// 这种格式的清单文件名。
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Toml => MANIFEST_FILE,
+            Self::Kdl => MANIFEST_KDL_FILE,
+        }
+    }
+}
+
+/// 插件目录里的清单文件：`plugin.toml` 或 `plugin.kdl`。两个都在、或都
+/// 不在，都报错。
+pub fn manifest_path(dir: &Path) -> Result<PathBuf, PluginError> {
+    let present: Vec<&str> = MANIFEST_FILES
+        .iter()
+        .copied()
+        .filter(|name| dir.join(name).is_file())
+        .collect();
+    let [name] = present.as_slice()[..] else {
+        return Err(match present.as_slice() {
+            [] => PluginError::At {
+                path: dir.join(MANIFEST_FILE),
+                msg: Box::new(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
+            },
+            _ => PluginError::At {
+                path: dir.to_path_buf(),
+                msg: Box::new(PluginError::Manifest(format!(
+                    "{MANIFEST_FILE} 和 {MANIFEST_KDL_FILE} 只能有一个"
+                ))),
+            },
+        });
+    };
+    Ok(dir.join(name))
+}
+
+/// 读插件目录里的清单并解析，错误带文件路径。
+pub fn read_dir_manifest(dir: &Path) -> Result<(PathBuf, PluginManifest), PluginError> {
+    let path = manifest_path(dir)?;
+    let src = std::fs::read_to_string(&path).map_err(|e| PluginError::At {
+        path: path.clone(),
+        msg: Box::new(e.into()),
+    })?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let manifest = PluginManifest::parse_named(name, &src).map_err(|e| PluginError::At {
+        path: path.clone(),
+        msg: Box::new(e),
+    })?;
+    Ok((path, manifest))
+}
 
 /// 插件分发形态（manifest `distribution` 字段）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +369,23 @@ impl PluginManifest {
         Ok(m)
     }
 
+    /// 解析 `plugin.kdl`。字段与 TOML 写法同名同义：`a = b` 写成 `a b`，
+    /// 数组逐个写（`permissions "ui" "net"`），`[[config]]` 的每一项是一个
+    /// `config { … }` 块。校验与 TOML 写法相同。
+    pub fn parse_kdl(src: &str) -> Result<Self, PluginError> {
+        let m = crate::manifest_kdl::parse(src)?;
+        m.validate()?;
+        Ok(m)
+    }
+
+    /// 按文件名选写法解析：`plugin.kdl` 按 KDL，其余按 TOML。
+    pub fn parse_named(file_name: &str, src: &str) -> Result<Self, PluginError> {
+        match ManifestFormat::of(file_name) {
+            Some(ManifestFormat::Kdl) => Self::parse_kdl(src),
+            _ => Self::parse(src),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), PluginError> {
         if !valid_id(&self.id) {
             return Err(PluginError::Manifest(format!(
@@ -537,5 +632,98 @@ default = "我的游戏"
         // 申请 config 权限但没声明任何配置项
         let err = PluginManifest::parse(head).unwrap_err();
         assert!(err.to_string().contains("config 权限"), "{err}");
+    }
+
+    const KDL: &str = r#"// 中文注释
+id "launcher"
+name "启动器"
+permissions "config"
+
+config {
+    key "columns"
+    type "int"
+    default 6
+    min 1
+    max 12
+    options "a" "b"
+}
+"#;
+
+    #[test]
+    fn parse_kdl_reads_the_same_fields_as_toml() {
+        let kdl = PluginManifest::parse_kdl(KDL).unwrap();
+        let toml = PluginManifest::parse(
+            r#"
+id = "launcher"
+name = "启动器"
+permissions = ["config"]
+
+[[config]]
+key = "columns"
+type = "int"
+default = 6
+min = 1
+max = 12
+options = ["a", "b"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(kdl, toml);
+        // 按文件名选写法
+        assert_eq!(PluginManifest::parse_named("plugin.kdl", KDL).unwrap(), kdl);
+        assert_eq!(
+            PluginManifest::parse_named("plugin.toml", "id = \"a\"\nname = \"x\"\n").unwrap().id,
+            "a"
+        );
+        // 缺省字段与 TOML 一致
+        assert_eq!(kdl.version, "0.1.0");
+        assert_eq!(kdl.entry, "main.rhai");
+        assert_eq!(kdl.api_version, PLUGIN_API_VERSION);
+        // 写出再读回，清单不变
+        assert_eq!(
+            PluginManifest::parse_kdl(&crate::manifest_kdl::write(&kdl)).unwrap(),
+            kdl
+        );
+    }
+
+    #[test]
+    fn kdl_float_default_accepts_an_integer_literal() {
+        let m = PluginManifest::parse_kdl(
+            r#"id "a"
+name "x"
+distribution "grain"
+permissions "ui" "net"
+config {
+    key "zoom"
+    type "float"
+    default 1
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(m.permissions, ["ui", "net"]);
+        assert_eq!(m.distribution, Distribution::Grain);
+        assert_eq!(m.config[0].default, toml::Value::Integer(1));
+    }
+
+    #[test]
+    fn reject_bad_kdl() {
+        let err = |src: &str| PluginManifest::parse_kdl(src).unwrap_err().to_string();
+        // 语法错误带行号
+        assert!(err("// 中文注释\nid \"a\"\nname =\n").contains("第 3 行"), "{}", err("// 中文注释\nid \"a\"\nname =\n"));
+        assert!(err("id \"a\"\nname \"x\"\npermissons \"ui\"\n").contains("未知字段"));
+        assert!(err("id \"a\"\nid \"b\"\nname \"x\"\n").contains("写了两次"));
+        assert!(err("id \"a\"\nname \"x\"\napi_version \"1\"\n").contains("需要非负整数"));
+        assert!(err("id \"a\"\nname \"x\"\npermissions \"ui\" 1\n").contains("字符串"));
+        assert!(err("id \"a\"\nname\n").contains("缺值"));
+        assert!(err("id \"a\"\nname \"x\" \"y\"\n").contains("只能有一个值"));
+        let config = |body: &str| format!("id \"a\"\nname \"x\"\npermissions \"config\"\nconfig {{\n{body}\n}}\n");
+        assert!(err(&config("    key \"n\"\n    type \"int\"\n    default 20\n    min 1\n    max 12")).contains("max"));
+        assert!(err(&config("    key \"n\"\n    type \"text\"\n    default 1")).contains("type"));
+        assert!(err(&config("    key \"n\"\n    default #null")).contains("default"));
+        assert!(err(&config("    key \"n\"\n    default \"v\"\n    extra 1")).contains("未知字段"));
+        // 语义校验与 TOML 写法共用
+        assert!(err("id \"Bad\"\nname \"x\"\n").contains("非法插件 id"));
+        assert!(err("id \"a\"\nname \"x\"\npermissions \"config\"\n").contains("config 权限"));
     }
 }

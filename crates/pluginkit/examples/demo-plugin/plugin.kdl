@@ -1,0 +1,12 @@
+// 清单的 KDL 写法（字段说明见 ../../README.md）；写成 plugin.toml 也行，两个文件只能有其中一个。
+id "http-demo"
+name "HTTP 抓取演示"
+version "0.1.0"
+api_version 1
+entry "main.rhai"
+author "anyemu"
+description "演示 net/tasks 能力：task_run(\"http\") 后台抓取 + on_task_done 回投 + 策略白名单拒绝"
+permissions "tasks" "net" "storage" "ui"
+// 网络出站声明：安装/启用时宿主把这份清单展示给用户确认。
+// 非空时脚本只能发起匹配的请求（提交点强制校验）。
+net_urls "http://127.0.0.1:*/api/*"

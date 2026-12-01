@@ -51,12 +51,12 @@ pluginkit-gpui = { version = "0.1", features = ["tray"] }
 use pluginkit::{BreakerConfig, PluginHost, SandboxPolicy};
 
 let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
-host.load_source(
-    r#"id = "hello"
-       name = "Hello"
-       version = "0.1.0"
-       api_version = 1
-       permissions = ["commands"]"#,
+host.load_source_kdl(
+    r#"id "hello"
+       name "Hello"
+       version "0.1.0"
+       api_version 1
+       permissions "commands""#,
     r#"fn plugin_init() { register_command("hi", "say_hi"); }
        fn say_hi() { "你好"; }"#,
 ).unwrap();

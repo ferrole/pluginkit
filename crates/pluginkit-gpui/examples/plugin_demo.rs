@@ -93,7 +93,10 @@ fn load_all(host: &mut PluginHost) -> Vec<(String, PathBuf)> {
     };
     for e in entries.flatten() {
         let dir = e.path();
-        if !dir.join("plugin.toml").exists() {
+        if !pluginkit::MANIFEST_FILES
+            .iter()
+            .any(|name| dir.join(name).exists())
+        {
             continue;
         }
         match host.load_dir(&dir) {
@@ -569,8 +572,7 @@ impl AppView {
 
 /// 读插件目录的入口脚本。
 fn read_entry(dir: &Path) -> Option<String> {
-    let src = std::fs::read_to_string(dir.join("plugin.toml")).ok()?;
-    let manifest = pluginkit::PluginManifest::parse(&src).ok()?;
+    let (_, manifest) = pluginkit::manifest::read_dir_manifest(dir).ok()?;
     std::fs::read_to_string(dir.join(&manifest.entry)).ok()
 }
 

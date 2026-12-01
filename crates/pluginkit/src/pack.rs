@@ -1,6 +1,7 @@
 //! grain 分发包打包：源码插件目录 → 带签名的 grain 分发 zip。
 //!
-//! 产物布局（不含源码）：`plugin.toml`（注入 `distribution = "grain"`）、
+//! 产物布局（不含源码）：清单（`plugin.toml` 或 `plugin.kdl`，沿用源目录的
+//! 写法；注入 `distribution = "grain"`）、
 //! `<entry>.rgrn` 字节码、`<entry>.fns.json` 函数表、`plugin.sig` 签名。
 //! zip 布局与 [`crate::install`] 的 `install_zip` 对齐（manifest 在包根）。
 //!
@@ -41,12 +42,11 @@ pub fn pack_grain_zip(
     out_zip: &Path,
     seed_hex: Option<&str>,
 ) -> Result<PackResult, PluginError> {
-    let manifest_src =
-        std::fs::read_to_string(src_dir.join("plugin.toml")).map_err(|e| PluginError::At {
-            path: src_dir.join("plugin.toml"),
-            msg: Box::new(e.into()),
-        })?;
-    let mut manifest = PluginManifest::parse(&manifest_src)?;
+    let (manifest_path, mut manifest) = crate::manifest::read_dir_manifest(src_dir)?;
+    let manifest_name = manifest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
     if manifest.distribution == Distribution::Grain {
         return Err(PluginError::Manifest(
             "源目录已是 grain 分发形态（distribution = \"grain\"），pack 需要源码目录".into(),
@@ -87,13 +87,21 @@ pub fn pack_grain_zip(
     // staging：组出标准插件目录（manifest 注入 distribution），在其上
     // 签名——payload 与宿主解压后验签的目录形态逐字节一致。
     let staging = staging_dir(&manifest.id)?;
-    let staged = stage_plugin(&staging, &mut manifest, &artifact, &fn_table, seed_hex);
+    let staged = stage_plugin(
+        &staging,
+        &mut manifest,
+        manifest_name,
+        &artifact,
+        &fn_table,
+        seed_hex,
+    );
     let packed = staged.and_then(|pubkey| {
-        let files = write_zip(&staging, out_zip, &manifest)?;
+        let files = write_zip(&staging, out_zip, &manifest, manifest_name)?;
         self_check(
             out_zip,
             &staging,
             &manifest,
+            manifest_name,
             seed_hex.is_some(),
             pubkey.as_deref().unwrap_or(""),
         )?;
@@ -132,14 +140,19 @@ fn staging_dir(id: &str) -> Result<PathBuf, PluginError> {
 fn stage_plugin(
     staging: &Path,
     manifest: &mut PluginManifest,
+    manifest_name: &str,
     artifact: &[u8],
     fn_table: &[sign::FnEntry],
     seed_hex: Option<&str>,
 ) -> Result<Option<String>, PluginError> {
     manifest.distribution = Distribution::Grain;
-    let dist_manifest = toml::to_string_pretty(&*manifest)
-        .map_err(|e| PluginError::Manifest(format!("manifest 序列化失败: {e}")))?;
-    std::fs::write(staging.join("plugin.toml"), dist_manifest)?;
+    // 清单沿用源目录的写法：KDL 进、KDL 出
+    let dist_manifest = match crate::ManifestFormat::of(manifest_name) {
+        Some(crate::ManifestFormat::Kdl) => crate::manifest_kdl::write(manifest),
+        _ => toml::to_string_pretty(&*manifest)
+            .map_err(|e| PluginError::Manifest(format!("manifest 序列化失败: {e}")))?,
+    };
+    std::fs::write(staging.join(manifest_name), dist_manifest)?;
     let artifact_name = format!("{}.rgrn", manifest.entry);
     std::fs::write(staging.join(&artifact_name), artifact)?;
     std::fs::write(
@@ -160,6 +173,7 @@ fn write_zip(
     staging: &Path,
     out_zip: &Path,
     manifest: &PluginManifest,
+    manifest_name: &str,
 ) -> Result<Vec<(String, u64)>, PluginError> {
     if let Some(parent) = out_zip.parent()
         && !parent.as_os_str().is_empty()
@@ -167,7 +181,7 @@ fn write_zip(
         std::fs::create_dir_all(parent)?;
     }
     let mut names = vec![
-        "plugin.toml".to_string(),
+        manifest_name.to_string(),
         format!("{}.rgrn", manifest.entry),
         format!("{}.fns.json", manifest.entry),
     ];
@@ -196,6 +210,7 @@ fn self_check(
     out_zip: &Path,
     staging: &Path,
     manifest: &PluginManifest,
+    manifest_name: &str,
     signed: bool,
     pubkey_hex: &str,
 ) -> Result<(), PluginError> {
@@ -204,7 +219,7 @@ fn self_check(
         zip::ZipArchive::new(file).map_err(std::convert::Into::<std::io::Error>::into)?;
     for name in [
         format!("{}.rgrn", manifest.entry),
-        "plugin.toml".to_string(),
+        manifest_name.to_string(),
     ] {
         let mut zf = archive
             .by_name(&name)
@@ -215,7 +230,7 @@ fn self_check(
             rhai::grain::Program::read(&bytes)
                 .map_err(|e| PluginError::Compile(format!("打包自检失败（{name}）: {e}")))?;
         } else {
-            PluginManifest::parse(&String::from_utf8_lossy(&bytes))?;
+            PluginManifest::parse_named(manifest_name, &String::from_utf8_lossy(&bytes))?;
         }
     }
     if signed {

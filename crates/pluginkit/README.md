@@ -19,7 +19,7 @@ The full documentation below is in Chinese.
 
 ## 概览
 
-pluginkit 不依赖任何 GUI 框架。`PluginHost` 是入口，插件的加载、卸载、热重载和启停，扩展点注册表，权限与沙箱策略，错误熔断，存储，后台任务都从它走。一个插件就是一个目录：`plugin.toml` 清单加一个 Rhai 入口脚本。宿主只做三件事：建 `PluginHost`，登记自己要开放的能力，加载插件。
+pluginkit 不依赖任何 GUI 框架。`PluginHost` 是入口，插件的加载、卸载、热重载和启停，扩展点注册表，权限与沙箱策略，错误熔断，存储，后台任务都从它走。一个插件就是一个目录：`plugin.kdl`（或兼容写法 `plugin.toml`）清单加一个 Rhai 入口脚本。宿主只做三件事：建 `PluginHost`，登记自己要开放的能力，加载插件。
 
 ## 最小示例
 
@@ -29,12 +29,12 @@ pluginkit 不依赖任何 GUI 框架。`PluginHost` 是入口，插件的加载�
 use pluginkit::{BreakerConfig, PluginHost, SandboxPolicy};
 
 let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
-host.load_source(
-    r#"id = "hello"
-       name = "Hello"
-       version = "0.1.0"
-       api_version = 1
-       permissions = ["commands"]"#,
+host.load_source_kdl(
+    r#"id "hello"
+       name "Hello"
+       version "0.1.0"
+       api_version 1
+       permissions "commands""#,
     r#"fn plugin_init() { register_command("hi", "say_hi"); }
        fn say_hi() { "你好"; }"#,
 ).unwrap();
@@ -43,18 +43,27 @@ let v = host.call_command("hi", &[]).unwrap();
 assert_eq!(v, serde_json::json!("你好"));
 ```
 
-## 插件清单 plugin.toml
+## 插件清单 plugin.kdl
 
-```toml
-id = "http-demo"                   # 唯一标识
-name = "HTTP 抓取演示"
-version = "0.1.0"
-api_version = 1
-entry = "main.rhai"
-permissions = ["tasks", "net", "storage", "ui"]
-net_urls = ["http://127.0.0.1:*/api/*"]
-author = "pluginkit"
-description = "演示后台抓取任务和结果回投"
+```kdl
+id "http-demo"                   // 唯一标识
+name "HTTP 抓取演示"
+version "0.1.0"
+api_version 1
+entry "main.rhai"
+permissions "tasks" "net" "storage" "ui"
+net_urls "http://127.0.0.1:*/api/*"
+author "pluginkit"
+description "演示后台抓取任务和结果回投"
+
+config {
+    key "columns"
+    type "int"
+    default 6
+    min 1
+    max 12
+    label "每行磁贴数"
+}
 ```
 
 | 字段 | 说明 |
@@ -66,8 +75,30 @@ description = "演示后台抓取任务和结果回投"
 | `distribution` | `source`（缺省）或 `grain`，见下文 |
 | `permissions` | 申请的权限，见下一节 |
 | `net_urls` | 网络出站声明（glob）。非空时脚本只能访问匹配的地址，同时仍受宿主出站策略约束 |
-| `config` | `[[config]]` 配置项：`key`、`type`（`bool` / `int` / `float` / `string` / `enum`）、`default`，可选 `label`、`description`、`min`、`max`、`options`。申请了 `config` 权限就要至少声明一项 |
+| `config` | `config { … }` 配置项，块内字段：`key`、`type`（`bool` / `int` / `float` / `string` / `enum`）、`default`，可选 `label`、`description`、`min`、`max`、`options`。申请了 `config` 权限就要至少声明一项 |
 | `author`、`description` | 展示用，可以省略 |
+
+清单也可以写成 TOML，文件名换成 `plugin.toml`。两种写法字段同名同义，一个插件目录里只能有其中一个：
+
+```toml
+id = "http-demo"                   # 唯一标识
+name = "HTTP 抓取演示"
+version = "0.1.0"
+api_version = 1
+entry = "main.rhai"
+permissions = ["tasks", "net", "storage", "ui"]
+net_urls = ["http://127.0.0.1:*/api/*"]
+author = "pluginkit"
+description = "演示后台抓取任务和结果回投"
+
+[[config]]
+key = "columns"
+type = "int"
+default = 6
+min = 1
+max = 12
+label = "每行磁贴数"
+```
 
 ## 脚本能用什么
 
@@ -126,7 +157,7 @@ fn on_task_done(result) {
 
 | 方法 | 作用 |
 | --- | --- |
-| `load_dir`、`load_source`、`load_manifest` | 从目录加载；从内存里的清单和脚本加载；从已解析的清单和目录加载 |
+| `load_dir`、`load_source`、`load_source_kdl`、`load_manifest` | 从目录加载；从内存里的清单和脚本加载，清单是 TOML 字符串用 `load_source`，KDL 字符串用 `load_source_kdl`；从已解析的清单和目录加载 |
 | `unload`、`disable`、`enable`、`reload_from_dir`、`reload_script` | 卸载、停用、启用、热重载 |
 | `call_command`、`call_plugin_fn`、`call_hook` | 调用命令、调用插件函数、广播 hook 事件 |
 | `call_plugin_fn_with` | 同上，但用调用方给的墙钟时间片：渲染这类跑在帧里的调用可以给更短的预算 |
@@ -180,7 +211,7 @@ let host = PluginHost::new(policy.clone(), BreakerConfig::default());
 host.set_ui_delegate(Arc::new(PrintUi));
 host.set_task_runner(Arc::new(HttpTaskRunner::new(policy.net_http.clone())));
 
-// 一个目录一个插件：plugin.toml + main.rhai
+// 一个目录一个插件：plugin.kdl + main.rhai
 let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect("加载插件");
 ```
 
@@ -271,15 +302,15 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 - **数据通道**：宿主可以在契约里给 `x_*` 控件（`[[ui_nodes]]` 的 `permission`）和任务类型（`[[tasks]]` 的 `permission`）声明所需权限。任务类型在 `task_run` 提交点校验，没有权限同步报错；`x_*` 控件由渲染方校验，pluginkit-gpui 没权限时画占位。
 - **钩子事件**：`ui_event`、`modal_closed`、`toast_action`、`config_changed` 是定向事件，只投给归属插件（`call_hook_to`），`call_hook` 对它们拒绝投递。宿主自己登记的事件默认是广播，用 `declare_hook_event` 可以改成定向。
 - **标识符撞名**：命令名和面板、modal、页面等的 id 全局唯一。被**其他插件**占用时登记照样成功，id 自动改成 `<id>@<插件 id>`，`register_*` 返回最终 id 并打告警日志；同一插件重复登记同一个 id 才报错。脚本引用自己的登记（如 `ui_open_modal`）要用返回值，不要写死名字。
-- **签名**：`plugin.sig` 是 ed25519 签名，覆盖 `plugin.toml`、入口脚本和函数表。宿主把公钥写进 `SandboxPolicy.trusted_signing_keys` 并开启 `require_signed` 之后，`load_dir` 和 `install_zip` 都拒绝被改动过的插件；`install_zip_signed` 无条件验签。
+- **签名**：`plugin.sig` 是 ed25519 签名，覆盖清单（`plugin.kdl` 或 `plugin.toml`）、入口脚本和函数表。宿主把公钥写进 `SandboxPolicy.trusted_signing_keys` 并开启 `require_signed` 之后，`load_dir` 和 `install_zip` 都拒绝被改动过的插件；`install_zip_signed` 无条件验签。
 - **安装**：zip 先解压到 staging 目录，验签、清单和入口产物都过了才原子换入最终目录，被拒的包不留任何东西。解压限额由 `set_install_limits` 设，按实际写盘的字节数计。首次安装的插件装载失败时目录保留，下次启动重试；覆盖安装的新版本装载失败时回滚：旧目录、运行中的旧版本、插件存储（新版本的 `plugin_migrate` 可能改过）都恢复成安装前的样子，错误是 `PluginError::UpdateFailed`。不回滚的是新版本往文件沙箱写的东西。装载时机要自己安排的宿主用 `install_zip_with` 把 `load` 关掉，只校验、落盘。
 
 ## grain 分发
 
-清单写 `distribution = "grain"` 时，入口换成 Rhai grain 字节码 `<entry>.rgrn`，包里不再有源码，另外要有 `<entry>.fns.json` 函数表。grain 模式不支持热重载。这些产物由 `pluginkit-build` 生成：
+清单写 `distribution "grain"` 时，入口换成 Rhai grain 字节码 `<entry>.rgrn`，包里不再有源码，另外要有 `<entry>.fns.json` 函数表。grain 模式不支持热重载。这些产物由 `pluginkit-build` 生成：
 
 ```sh
-pluginkit-build new my-plugin && pluginkit-build check my-plugin   # 脚手架 + 加载前体检
+pluginkit-build new my-plugin && pluginkit-build check my-plugin   # 脚手架（plugin.kdl）+ 加载前体检
 pluginkit-build grain my-plugin        # 源码编译成字节码，并生成函数表
 pluginkit-build keygen                 # 生成签发密钥
 pluginkit-build sign my-plugin --key-file <seed 文件>   # 写 plugin.sig

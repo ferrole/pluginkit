@@ -17,6 +17,8 @@
 //!   （`PluginHost::with_storage`）。宿主自己的权限写在宿主描述文件
 //!   `pluginkit-host.toml`（[`HostDescriptor`]）里：运行期登记、静态工具
 //!   校验读的是同一份。
+//! - 清单：一个插件目录里放 `plugin.kdl`（[`PluginManifest::parse_kdl`]），
+//!   或兼容写法 `plugin.toml`，字段同名同义，只能有其中一个。
 //! - 任务回投：有帧循环的宿主每帧 `poll_tasks`；没有的设 [`TaskWakeFn`]，
 //!   结果入队即被通知。
 //! - 可观测性：每次脚本调用一个 tracing span（`pluginkit.call`，DEBUG），
@@ -33,12 +35,12 @@
 //! use pluginkit::{PluginHost, SandboxPolicy, BreakerConfig};
 //!
 //! let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
-//! host.load_source(
-//!     r#"id = "hello"
-//!        name = "Hello"
-//!        version = "0.1.0"
-//!        api_version = 1
-//!        permissions = ["commands"]"#,
+//! host.load_source_kdl(
+//!     r#"id "hello"
+//!        name "Hello"
+//!        version "0.1.0"
+//!        api_version 1
+//!        permissions "commands""#,
 //!     r#"fn plugin_init() { register_command("hi", "say_hi"); }
 //!        fn say_hi() { "你好"; }"#,
 //! ).unwrap();
@@ -59,6 +61,7 @@ pub mod host_descriptor;
 pub mod install;
 pub mod json;
 pub mod manifest;
+mod manifest_kdl;
 pub mod net;
 pub mod pack;
 pub mod plugin;
@@ -83,7 +86,8 @@ pub use host_descriptor::{
 };
 pub use plugin::builtin_hook_events;
 pub use manifest::{
-    ConfigItem, ConfigType, PLUGIN_API_VERSION, PermissionDiff, PluginManifest, permission_diff,
+    ConfigItem, ConfigType, MANIFEST_FILES, MANIFEST_KDL_FILE, MANIFEST_FILE, ManifestFormat,
+    PLUGIN_API_VERSION, PermissionDiff, PluginManifest, permission_diff,
 };
 pub use net::HttpTaskRunner;
 pub use plugin::HookScope;

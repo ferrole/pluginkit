@@ -8,11 +8,13 @@
 //!   一步出带签名的 grain 分发 zip（不含源码；见 pluginkit::pack）。
 //! - `keygen`：生成 ed25519 密钥对（hex 输出）。
 //! - `sign <plugin_dir> --key-file <seed 文件> | --key <hex_seed>`：按
-//!   pluginkit::sign 的域分离规则对 plugin.toml + 入口 + 函数表签名，写
+//!   pluginkit::sign 的域分离规则对清单（plugin.toml / plugin.kdl）+ 入口 +
+//!   函数表签名，写
 //!   `plugin.sig`（签名 + 签发公钥）。推荐 `--key-file`：seed 不进命令行
 //!   参数（`ps` 可见），也不留在 shell 历史里。
-//! - `new <dir> [--id <id>] [--name <name>] [--force]`：脚手架（最小
-//!   plugin.toml + main.rhai）；目录已存在 / 同级 id 冲突不覆盖。
+//! - `new <dir> [--id <id>] [--name <name>] [--force] [--toml]`：脚手架（最小
+//!   plugin.kdl + main.rhai；`--toml` 生成兼容写法 plugin.toml）；目录已
+//!   存在 / 同级 id 冲突不覆盖。
 //! - `install <zip> --root <plugins_root> [--trusted-key <公钥 hex>] [--signed]`：
 //!   校验、落盘，不装载（宿主启动时用自己的策略装载）。`--signed` 强制
 //!   验签；覆盖安装时打印新旧清单的权限差异。
@@ -62,8 +64,8 @@ fn main() {
 
 fn print_usage() {
     eprintln!("用法:");
-    eprintln!("  pluginkit-build new <dir> [--id <id>] [--name <name>] [--force]");
-    eprintln!("      生成插件脚手架（plugin.toml + 最小 main.rhai）。");
+    eprintln!("  pluginkit-build new <dir> [--id <id>] [--name <name>] [--force] [--toml]");
+    eprintln!("      生成插件脚手架（plugin.kdl + 最小 main.rhai；--toml 生成兼容写法 plugin.toml）。");
     eprintln!("      示例: pluginkit-build new my-plugin && pluginkit-build check my-plugin");
     eprintln!(
         "  pluginkit-build check <plugin_dir> [--host <pluginkit-host.toml>] [--known-permission <p1,p2,…>]"
@@ -73,7 +75,7 @@ fn print_usage() {
     eprintln!("      或 --host 指定；--known-permission（可重复给）临时补登记。");
     eprintln!("      示例输出:");
     eprintln!("        check: docs/plugin-system/plugins/cover-scraper");
-    eprintln!("        ✓ plugin.toml 解析（id=cover-scraper v0.1.0，api_version=1，source 模式）");
+    eprintln!("        ✓ plugin.kdl 解析（id=cover-scraper v0.1.0，api_version=1，source 模式）");
     eprintln!("        ✓ 权限拼写（9 项全部已知）");
     eprintln!("        ✓ 入口 main.rhai 存在（16733 字节）");
     eprintln!("        ✓ 脚本编译通过（热重载预检同限额，28 个顶层 fn）");
@@ -115,9 +117,8 @@ fn resolve_seed(opts: &[(String, String)]) -> Result<Option<[u8; 32]>, String> {
 
 fn cmd_grain(dir: Option<&str>) -> Result<(), String> {
     let dir = Path::new(dir.ok_or("缺少 plugin_dir 参数")?);
-    let manifest_src = std::fs::read_to_string(dir.join("plugin.toml"))
-        .map_err(|e| format!("读 plugin.toml 失败: {e}"))?;
-    let manifest = PluginManifest::parse(&manifest_src).map_err(|e| e.to_string())?;
+    let (manifest_path, manifest) =
+        pluginkit::manifest::read_dir_manifest(dir).map_err(|e| e.to_string())?;
     let script_path = dir.join(&manifest.entry);
     let script =
         std::fs::read_to_string(&script_path).map_err(|e| format!("读入口脚本失败: {e}"))?;
@@ -168,7 +169,7 @@ fn cmd_grain(dir: Option<&str>) -> Result<(), String> {
         artifact_path.display(),
         bytes.len(),
         fn_count,
-        dir.join("plugin.toml").display(),
+        manifest_path.display(),
         artifact_path.display(),
         fns_path.display(),
     );
@@ -229,9 +230,8 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         .map(|(_, v)| std::path::PathBuf::from(v));
 
     // 缺省输出：<src>/dist/<id>-<version>-grain.zip
-    let manifest_src = std::fs::read_to_string(src.join("plugin.toml"))
-        .map_err(|e| format!("读 plugin.toml 失败: {e}"))?;
-    let manifest = PluginManifest::parse(&manifest_src).map_err(|e| e.to_string())?;
+    let (_, manifest) =
+        pluginkit::manifest::read_dir_manifest(src).map_err(|e| format!("读清单失败: {e}"))?;
     let out = out.unwrap_or_else(|| {
         src.join("dist")
             .join(format!("{}-{}-grain.zip", manifest.id, manifest.version))
@@ -283,8 +283,9 @@ fn trusted_keys(opts: &[(String, String)]) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// `plugins_root` 下带 `plugin.toml` 的一级目录和它的清单，按目录名排序。
-/// 点开头的目录（staging、被换下的旧版本）和读不出清单的目录跳过。
+/// `plugins_root` 下带清单（`plugin.toml` / `plugin.kdl`）的一级目录和它
+/// 的清单，按目录名排序。点开头的目录（staging、被换下的旧版本）和读不出
+/// 清单的目录跳过。
 fn installed(root: &Path) -> Vec<(PathBuf, PluginManifest)> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
         .map(|entries| {
@@ -300,8 +301,8 @@ fn installed(root: &Path) -> Vec<(PathBuf, PluginManifest)> {
     dirs.retain(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
     dirs.into_iter()
         .filter_map(|dir| {
-            let src = std::fs::read_to_string(dir.join("plugin.toml")).ok()?;
-            Some((dir, PluginManifest::parse(&src).ok()?))
+            let (_, manifest) = pluginkit::manifest::read_dir_manifest(&dir).ok()?;
+            Some((dir, manifest))
         })
         .collect()
 }
@@ -348,7 +349,7 @@ fn install(args: &[String]) -> Result<Vec<String>, String> {
         .into_iter()
         .find(|(_, m)| m.id == id)
         .map(|(_, m)| m)
-        .ok_or("落盘后读不到 plugin.toml")?;
+        .ok_or("落盘后读不到清单")?;
 
     let mut out = vec![format!("已安装 {id} v{}（未装载）", new.version)];
     match before.iter().find(|(_, m)| m.id == id) {
@@ -432,8 +433,34 @@ fn cmd_sign(args: &[String]) -> Result<(), String> {
 // new：脚手架
 // ---------------------------------------------------------------------------
 
-/// plugin.toml 模板。`@ID@` / `@NAME@` 由生成时替换（rhai/toml 里含
-/// 花括号，不用 format! 免转义）。
+/// plugin.kdl 模板（脚手架的缺省写法）。`@ID@` / `@NAME@` 由生成时替换
+/// （理由同下面的 TOML 模板）。
+const TEMPLATE_KDL: &str = r#"// 插件清单（pluginkit-build new 生成）。
+// 字段说明见 pluginkit 的 README；写成 plugin.toml 也行，两个文件只能有其中一个。
+id "@ID@"
+name "@NAME@"
+version "0.1.0"
+api_version 1
+// 入口脚本（相对本目录）。distribution 缺省 source（.rhai 源码交付）；
+// 源码不出作者机器的 grain 字节码分发见 `pluginkit-build grain` / `pack`。
+entry "main.rhai"
+
+// 申请的权限集。宿主函数按权限「条件注册」：没申请 = 函数不存在，
+// 脚本调用会得到 Function not found——按需申请，最小权限原则。
+// 本模板给的是最小可用集，其余可选：menu/tray/panel/modal/page/hooks/storage/tasks/net/library：
+// - "commands"：注册全局命令（register_command），宿主经 call_command 路由；
+// - "ui"：主动弹 toast / 请求重渲染（ui_toast / ui_refresh）。
+permissions "commands" "ui"
+
+// 申请了 "net" 才需要：出站 URL 白名单（glob），安装/启用界面展示给用户确认。
+// net_urls "https://api.example.com/*"
+
+author ""
+description "@ID@（pluginkit-build new 脚手架）"
+"#;
+
+/// plugin.toml 模板（`pluginkit-build new --toml`）。`@ID@` / `@NAME@` 由
+/// 生成时替换（rhai/toml 里含花括号，不用 format! 免转义）。
 const TEMPLATE_TOML: &str = r#"# AnyEmu 插件清单（pluginkit-build new 生成）。
 # 字段与加载语义见 docs/plugin-system/design/architecture.md。
 id = "@ID@"
@@ -518,8 +545,8 @@ fn is_legal_id(id: &str) -> bool {
 }
 
 /// 同级目录 id 冲突检查：脚手架常落在插件根目录（如 docs/plugin-system/
-/// plugins/），与已有插件撞 id 会导致宿主按 id 卸载互相覆盖。宽松提取
-/// 各 plugin.toml 的 id 行（解析失败不视为冲突）。
+/// plugins/），与已有插件撞 id 会导致宿主按 id 卸载互相覆盖。宽松提取各
+/// 清单的 id 行（解析失败不视为冲突）。
 fn sibling_id_conflict(target: &Path, id: &str) -> Option<String> {
     let parent = target.parent()?;
     for entry in (std::fs::read_dir(parent).ok()?).flatten() {
@@ -527,17 +554,11 @@ fn sibling_id_conflict(target: &Path, id: &str) -> Option<String> {
         if path == target || !path.is_dir() {
             continue;
         }
-        let Ok(src) = std::fs::read_to_string(path.join("plugin.toml")) else {
-            continue;
-        };
-        for line in src.lines() {
-            let Some(rest) = line.trim().strip_prefix("id") else {
+        for file in pluginkit::MANIFEST_FILES {
+            let Ok(src) = std::fs::read_to_string(path.join(file)) else {
                 continue;
             };
-            let Some(rest) = rest.trim_start().strip_prefix('=') else {
-                continue;
-            };
-            if rest.trim().trim_matches('"') == id {
+            if src.lines().any(|line| manifest_line_id(line) == Some(id)) {
                 return Some(path.display().to_string());
             }
         }
@@ -545,8 +566,15 @@ fn sibling_id_conflict(target: &Path, id: &str) -> Option<String> {
     None
 }
 
+/// 清单文本里 `id` 行的值：`id = "x"`、`id "x"`、`id="x"` 都认。
+fn manifest_line_id(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix("id")?.trim_start();
+    let rest = rest.strip_prefix('=').map_or(rest, str::trim_start);
+    rest.strip_prefix('"')?.split('"').next()
+}
+
 fn cmd_new(args: &[String]) -> Result<(), String> {
-    let (positional, opts) = parse_opts_with(args, &["force"]);
+    let (positional, opts) = parse_opts_with(args, &["force", "toml"]);
     let dir_arg = positional.as_deref().ok_or("缺少 <dir> 参数")?;
     let dir = Path::new(dir_arg);
     let force = opts.iter().any(|(k, _)| k == "force");
@@ -599,13 +627,19 @@ fn cmd_new(args: &[String]) -> Result<(), String> {
     }
 
     std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败: {e}"))?;
-    let toml = TEMPLATE_TOML.replace("@ID@", &id).replace("@NAME@", &name);
-    std::fs::write(dir.join("plugin.toml"), toml)
-        .map_err(|e| format!("写 plugin.toml 失败: {e}"))?;
+    // 缺省生成 KDL 清单；--toml 用兼容写法
+    let (manifest_name, template) = if opts.iter().any(|(k, _)| k == "toml") {
+        (pluginkit::MANIFEST_FILE, TEMPLATE_TOML)
+    } else {
+        (pluginkit::MANIFEST_KDL_FILE, TEMPLATE_KDL)
+    };
+    let manifest = template.replace("@ID@", &id).replace("@NAME@", &name);
+    std::fs::write(dir.join(manifest_name), manifest)
+        .map_err(|e| format!("写 {manifest_name} 失败: {e}"))?;
     std::fs::write(dir.join("main.rhai"), TEMPLATE_RHAI)
         .map_err(|e| format!("写 main.rhai 失败: {e}"))?;
     println!("OK: 脚手架已生成 → {}", dir.display());
-    println!("  plugin.toml（id={id}）+ main.rhai（最小命令示例）");
+    println!("  {manifest_name}（id={id}）+ main.rhai（最小命令示例）");
     println!("下一步:");
     println!("  pluginkit-build check {dir_arg}   # 装载前体检");
     println!("  pluginkit-build grain {dir_arg}   # grain 分发（可选）");
@@ -1135,17 +1169,10 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     let mut rep = CheckReport::default();
 
     // -- manifest 解析（后续所有项的输入，失败即收尾）--
-    let manifest_src = match std::fs::read_to_string(dir.join("plugin.toml")) {
-        Ok(s) => s,
+    let (manifest_path, manifest) = match pluginkit::manifest::read_dir_manifest(dir) {
+        Ok(read) => read,
         Err(e) => {
-            rep.fail(&format!("plugin.toml 读取失败: {e}"));
-            return Err(rep.summary());
-        }
-    };
-    let manifest = match PluginManifest::parse(&manifest_src) {
-        Ok(m) => m,
-        Err(e) => {
-            rep.fail(&format!("plugin.toml 解析失败: {e}"));
+            rep.fail(&format!("清单读取/解析失败: {e}"));
             return Err(rep.summary());
         }
     };
@@ -1154,7 +1181,11 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         pluginkit::manifest::Distribution::Grain => "grain",
     };
     rep.ok(&format!(
-        "plugin.toml 解析（id={} v{}，api_version={}，{dist} 模式）",
+        "{} 解析（id={} v{}，api_version={}，{dist} 模式）",
+        manifest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(pluginkit::MANIFEST_FILE),
         manifest.id, manifest.version, manifest.api_version
     ));
 
@@ -1583,6 +1614,38 @@ opts_schema = { type = "object", properties = { size = { type = "integer" } } }
         assert_eq!(edit_distance("storage", "storage"), 0);
         assert_eq!(edit_distance("", "ab"), 2);
         assert!(edit_distance("install", "platform") > 1);
+    }
+
+    #[test]
+    fn manifest_line_id_reads_both_syntaxes() {
+        assert_eq!(manifest_line_id("id = \"cli-demo\""), Some("cli-demo"));
+        assert_eq!(manifest_line_id("id \"cli-demo\" # 注释"), Some("cli-demo"));
+        assert_eq!(manifest_line_id("id=\"cli-demo\""), Some("cli-demo"));
+        assert_eq!(manifest_line_id("description \"my id\""), None);
+        assert_eq!(manifest_line_id("idx = \"a\""), None);
+    }
+
+    #[test]
+    fn new_scaffolds_kdl_by_default_and_toml_on_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let arg = |dir: &Path| dir.to_string_lossy().into_owned();
+
+        let kdl = tmp.path().join("kdl-plugin");
+        cmd_new(&[arg(&kdl)]).unwrap();
+        let (_, manifest) = pluginkit::manifest::read_dir_manifest(&kdl).unwrap();
+        assert_eq!(manifest.id, "kdl-plugin");
+        assert_eq!(manifest.name, "kdl-plugin");
+        assert!(kdl.join("main.rhai").is_file());
+        assert!(!kdl.join(pluginkit::MANIFEST_FILE).exists());
+
+        let toml = tmp.path().join("toml-plugin");
+        cmd_new(&[arg(&toml), "--toml".into()]).unwrap();
+        assert!(toml.join(pluginkit::MANIFEST_FILE).is_file());
+        assert!(!toml.join(pluginkit::MANIFEST_KDL_FILE).exists());
+        assert_eq!(
+            pluginkit::manifest::read_dir_manifest(&toml).unwrap().1.id,
+            "toml-plugin"
+        );
     }
 
     #[test]

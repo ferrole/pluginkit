@@ -111,7 +111,7 @@ impl UiEventTarget for AppView {
     }
 }
 
-// 建桥：一个目录一个插件，plugin.toml + main.rhai
+// 建桥：一个目录一个插件，plugin.kdl + main.rhai
 let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
 host.load_dir(std::path::Path::new("examples/plugins/demo-tools")).expect("加载插件");
 let mut bridge = UiBridge::new(host, Theme::default());

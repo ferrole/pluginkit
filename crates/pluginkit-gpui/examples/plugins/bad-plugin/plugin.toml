@@ -1,8 +1,0 @@
-id = "bad-plugin"
-name = "坏插件"
-version = "0.1.0"
-api_version = 1
-entry = "main.rhai"
-permissions = ["panel", "commands", "hooks"]
-author = "pluginkit"
-description = "故意出错：验证面板错误占位与命令熔断"
