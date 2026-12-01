@@ -1,6 +1,7 @@
 [package]
 name = "pluginkit-gpui"
-version.workspace = true
+# 不跟 workspace 版本：0.1.1 只是这个 crate 的依赖升级，pluginkit 核心没变。
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -27,7 +28,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
-gpui-kit = "0.9"
+gpui-kit = "0.12"
 # tray 桥依赖（feature = "tray" 门控；默认不编，见 [features] 注释）
 tray-icon = { version = "0.26", optional = true }
 
@@ -38,4 +39,4 @@ notify = "9"
 # 联动 gpui_platform 会拖进 gpui-fast 0.1.14（镜像源尚无），这里直接给
 # 门面背后的 gpui-pre 开 test-support，TestAppContext/VisualTestContext
 # 经 gpui_kit 的 glob 重导出（gpui_kit::*）使用。
-gpui-pre = { version = "0.3.12", features = ["test-support"] }
+gpui-pre = { version = "0.3.15", features = ["test-support"] }
