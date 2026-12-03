@@ -10,8 +10,8 @@
 
 ```toml
 [dependencies]
-pluginkit = "0.1"       # engine core
-pluginkit-gpui = "0.1"  # optional: GPUI binding
+pluginkit = "0.2"       # engine core
+pluginkit-gpui = "0.2"  # optional: GPUI binding
 ```
 
 The full documentation below is in Chinese.
@@ -33,14 +33,14 @@ pluginkit 是一套给 Rust 应用用的插件系统。插件用 Rhai 脚本写�
 
 ```toml
 [dependencies]
-pluginkit = "0.1"        # 引擎核心，不带界面依赖
-pluginkit-gpui = "0.1"   # 需要界面时再加
+pluginkit = "0.2"        # 引擎核心，不带界面依赖
+pluginkit-gpui = "0.2"   # 需要界面时再加
 ```
 
 只要引擎、不要界面，只加第一行。`pluginkit` 默认开启 `http`（`HttpTaskRunner` / `rhai-httpx`），不需要时可以关闭：
 
 ```toml
-pluginkit = { version = "0.1", default-features = false }
+pluginkit = { version = "0.2", default-features = false }
 ```
 
 其它 Rhai 包（例如 `rhai-scraper`）由宿主自己加依赖，加载插件前调 `host.add_package(...)` 或 `host.add_package_gated("权限", ...)` 注册。
@@ -48,7 +48,7 @@ pluginkit = { version = "0.1", default-features = false }
 需要系统托盘时打开 `pluginkit-gpui` 的 `tray` feature：
 
 ```toml
-pluginkit-gpui = { version = "0.1", features = ["tray"] }
+pluginkit-gpui = { version = "0.2", features = ["tray"] }
 ```
 
 ## 最小示例

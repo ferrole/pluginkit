@@ -9,8 +9,8 @@
 
 ```toml
 [dependencies]
-pluginkit = "0.1"
-pluginkit-gpui = "0.1"  # add features = ["tray"] for the system-tray bridge
+pluginkit = "0.2"
+pluginkit-gpui = "0.2"  # add features = ["tray"] for the system-tray bridge
 ```
 
 The full documentation below is in Chinese.
