@@ -89,7 +89,8 @@ pub use manifest::{
     ConfigItem, ConfigType, MANIFEST_FILES, MANIFEST_KDL_FILE, MANIFEST_FILE, ManifestFormat,
     PLUGIN_API_VERSION, PermissionDiff, PluginManifest, permission_diff,
 };
-pub use net::HttpTaskRunner;
+#[cfg(feature = "http")]
+pub use net::{HttpTaskRunner, HttpxPolicy};
 pub use plugin::HookScope;
 pub use plugin::UiDelegate;
 pub use plugin::script_err;

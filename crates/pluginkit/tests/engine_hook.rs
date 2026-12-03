@@ -109,3 +109,38 @@ fn hooks_registered_after_load_do_not_retrofit() {
     h.reload_script("demo", script).unwrap();
     assert_eq!(h.call_plugin_fn("demo", "q", &[]).unwrap(), json!(1));
 }
+
+rhai::def_package! {
+    /// 测试用外部 Rhai Package
+    DemoPackage(module) {
+        module.set_native_fn("pkg_double", |x: INT| Ok(x * 2));
+    }
+}
+
+#[test]
+fn add_package_registers_for_all_plugins() {
+    let h = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
+    h.add_package(DemoPackage::new());
+    h.load_source(&manifest("a", ""), "fn run(x) { pkg_double(x) }")
+        .unwrap();
+    assert_eq!(
+        h.call_plugin_fn("a", "run", &[json!(21)]).unwrap(),
+        json!(42)
+    );
+}
+
+#[test]
+fn add_package_gated_respects_permission() {
+    let h = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
+    h.add_package_gated("extra", DemoPackage::new());
+    let script = "fn run(x) { pkg_double(x) }";
+    h.load_source(&manifest("ok", "\"extra\""), script).unwrap();
+    h.load_source(&manifest("no", ""), script).unwrap();
+
+    assert_eq!(
+        h.call_plugin_fn("ok", "run", &[json!(5)]).unwrap(),
+        json!(10)
+    );
+    let err = h.call_plugin_fn("no", "run", &[json!(5)]).unwrap_err();
+    assert!(err.to_string().contains("pkg_double"), "{err}");
+}

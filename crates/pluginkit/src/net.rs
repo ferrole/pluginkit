@@ -1,7 +1,8 @@
-//! HTTP 任务执行器：`task_run("http", …)` 的宿主侧实现。
+//! HTTP 任务执行器：`task_run("http", …)` 的宿主侧实现与 `net_urls` 校验。
 //!
-//! 包装 [`rhai_httpx::HttpxPackage`]，在后台线程（[`TaskRunner`] 约定）
-//! 按插件沙箱策略 [`SandboxPolicy::net_http`] 执行 HTTP 请求。任务发起在
+//! 启用 `http` feature（默认开启）时提供 `HttpTaskRunner`：包装
+//! `rhai_httpx::HttpxPackage`，在后台线程（[`crate::tasks::TaskRunner`] 约定）
+//! 按宿主配置的 `HttpxPolicy` 执行 HTTP 请求。任务发起在
 //! 脚本所在线程只提交不阻塞；结果经 `on_task_done(task_id, #{ok, value|error})`
 //! 回投。
 //!
@@ -33,12 +34,17 @@
 //!   「path + query」整体。
 //!
 //! 分层职责：声明（插件向用户的承诺，提交点校验）∩ 出站策略
-//! （[`SandboxPolicy::net_http`]，宿主的全局底线：白名单/超时/大小限额，
+//! （`HttpxPolicy`，宿主的全局底线：白名单/超时/大小限额，
 //! runner 侧强制）。重定向后的跳转不受声明约束、仍受宿主策略约束——
 //! 宿主策略收敛时（如只放行白名单主机）这条残余面是安全的。
 
+#[cfg(feature = "http")]
+pub use rhai_httpx::HttpxPolicy;
+
+#[cfg(feature = "http")]
 use serde_json::{Value, json};
 
+#[cfg(feature = "http")]
 use crate::tasks::TaskRunner;
 
 /// 权限门控由 [`crate::host_api`] 的 task_run 注册点做（看 manifest 是否
@@ -61,31 +67,94 @@ pub fn validate_url_pattern(pat: &str) -> Result<(), String> {
     Ok(())
 }
 
+struct ParsedHttpUrl {
+    scheme: String,
+    host_port: String,
+    path_query: String,
+}
+
+fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
+    let (scheme_raw, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("URL {url:?} 无法解析: 缺少 ://"))?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("只允许 http/https，得到 {scheme:?}"));
+    }
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (authority, path_query) = match rest.find(['/', '?']) {
+        Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_string()),
+        Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
+        None => (rest, "/".to_string()),
+    };
+    let host_port_raw = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if host_port_raw.is_empty()
+        || host_port_raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return Err(format!("URL {url:?} 无法解析: host 非法"));
+    }
+    let (host, port_str) = if host_port_raw.starts_with('[') {
+        let end = host_port_raw
+            .find(']')
+            .ok_or_else(|| format!("URL {url:?} 无法解析: IPv6 缺少 ]"))?;
+        let host = &host_port_raw[..=end];
+        let tail = &host_port_raw[end + 1..];
+        if tail.is_empty() {
+            (host, None)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            (host, Some(p))
+        } else {
+            return Err(format!("URL {url:?} 无法解析: 端口格式非法"));
+        }
+    } else if let Some((h, p)) = host_port_raw.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (host_port_raw, None)
+    };
+    if host.is_empty() || (!host.starts_with('[') && host.contains(':')) {
+        return Err(format!("URL {url:?} 无法解析: host 非法"));
+    }
+    let port = match port_str {
+        None | Some("") => None,
+        Some(p) => {
+            let n = p
+                .parse::<u16>()
+                .map_err(|_| format!("URL {url:?} 无法解析: 端口 {p:?} 非法"))?;
+            if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
+                None
+            } else {
+                Some(n)
+            }
+        }
+    };
+    let host_port = match port {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    };
+    Ok(ParsedHttpUrl {
+        scheme,
+        host_port,
+        path_query,
+    })
+}
+
 /// URL 是否匹配声明模式清单。空清单 = 不在 URL 层限制（Ok）。
 pub fn url_allowed(patterns: &[String], url: &str) -> Result<(), String> {
     if patterns.is_empty() {
         return Ok(());
     }
-    let parsed = rhai_httpx::Url::parse(url).map_err(|e| format!("URL {url:?} 无法解析: {e}"))?;
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        return Err(format!("只允许 http/https，得到 {scheme:?}"));
-    }
-    let host = parsed.host_str().unwrap_or_default();
-    let host_port = match parsed.port() {
-        Some(p) => format!("{host}:{p}"),
-        None => host.to_string(),
-    };
-    let path_query = match parsed.query() {
-        Some(q) => format!("{}?{q}", parsed.path()),
-        None => parsed.path().to_string(),
-    };
+    let parsed = parse_http_url(url)?;
 
     for pat in patterns {
         let (pscheme, rest) = pat
             .split_once("://")
             .ok_or_else(|| format!("模式 {pat:?} 缺少 ://（manifest 校验应已拦住）"))?;
-        if pscheme != scheme {
+        if pscheme != parsed.scheme {
             continue;
         }
         let (phost, ppath) = match rest.split_once('/') {
@@ -95,12 +164,12 @@ pub fn url_allowed(patterns: &[String], url: &str) -> Result<(), String> {
         };
         if !glob(
             phost.to_ascii_lowercase().as_bytes(),
-            host_port.to_ascii_lowercase().as_bytes(),
+            parsed.host_port.to_ascii_lowercase().as_bytes(),
         ) {
             continue;
         }
         if let Some(pp) = ppath
-            && !glob(pp.as_bytes(), path_query.as_bytes())
+            && !glob(pp.as_bytes(), parsed.path_query.as_bytes())
         {
             continue;
         }
@@ -139,14 +208,23 @@ fn glob(pat: &[u8], text: &[u8]) -> bool {
 
 /// 按策略执行插件 HTTP 任务的后台执行器。
 ///
-/// `policy` 取自 [`SandboxPolicy::net_http`](crate::policy::SandboxPolicy)
-/// （克隆共享，改策略 = 换 runner）。跑在任务后台线程，`Send + Sync`。
+/// 由宿主经 `PluginHost::add_task_runner("http", ...)` 挂载，跑在任务后台线程，`Send + Sync`。
+#[cfg(feature = "http")]
 pub struct HttpTaskRunner {
     pkg: rhai_httpx::HttpxPackage,
 }
 
+#[cfg(feature = "http")]
+impl Default for HttpTaskRunner {
+    fn default() -> Self {
+        // 默认带 250ms 礼貌限速，避免批量抓取触发目标站限流
+        Self::new(HttpxPolicy::default().with_min_interval_ms(250))
+    }
+}
+
+#[cfg(feature = "http")]
 impl HttpTaskRunner {
-    pub fn new(policy: rhai_httpx::HttpxPolicy) -> Self {
+    pub fn new(policy: HttpxPolicy) -> Self {
         Self {
             pkg: rhai_httpx::HttpxPackage::with_policy(policy),
         }
@@ -196,6 +274,7 @@ impl HttpTaskRunner {
 }
 
 /// 重复响应头合并为 `a, b`（与 rhai 包侧的 map 表现一致）。
+#[cfg(feature = "http")]
 fn dedup_headers(headers: &[(String, String)]) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
     for (k, v) in headers {
@@ -210,6 +289,7 @@ fn dedup_headers(headers: &[(String, String)]) -> serde_json::Map<String, Value>
     out
 }
 
+#[cfg(feature = "http")]
 impl TaskRunner for HttpTaskRunner {
     fn run(&self, kind: &str, payload: &Value) -> Result<Value, Value> {
         match kind {
@@ -238,9 +318,13 @@ impl TaskRunner for HttpTaskRunner {
 mod tests {
     use super::*;
     use crate::policy::SandboxPolicy;
+    #[cfg(feature = "http")]
     use crate::tasks::TaskCenter;
+    use crate::tasks::TaskRunner;
+    use serde_json::{Value, json};
 
     /// 本地裸 HTTP 服务器：每个连接回一段固定响应。
+    #[cfg(feature = "http")]
     fn serve(response: &'static [u8]) -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -255,6 +339,7 @@ mod tests {
         port
     }
 
+    #[cfg(feature = "http")]
     fn host_with(policy: SandboxPolicy) -> crate::host::PluginHost {
         let h = crate::host::PluginHost::new(policy, crate::policy::BreakerConfig::default());
         h.set_task_runner(std::sync::Arc::new(HttpTaskRunner::new(
@@ -263,6 +348,7 @@ mod tests {
         h
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn runner_end_to_end() {
         let port = serve(
@@ -282,6 +368,7 @@ mod tests {
         assert_eq!(v["headers"]["content-type"], "text/plain");
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn runner_policy_blocks() {
         let runner = HttpTaskRunner::new(
@@ -298,6 +385,7 @@ mod tests {
         assert!(err.contains("allowlist"), "{err}");
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn task_flow_via_plugin_host() {
         let port = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
@@ -337,6 +425,7 @@ fn on_task_done(result) {
         assert_eq!(store[&("net-demo".into(), "status".into())], json!("ok"));
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn net_task_kind_requires_net_permission() {
         let port = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
@@ -405,6 +494,7 @@ fn start(url) {
         assert!(url_allowed(&declared, "not-a-url").is_err());
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn declared_urls_enforced_at_submit() {
         let port = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
@@ -457,6 +547,7 @@ fn on_task_done(result) { storage_set("status", if result.ok { result.value.body
 
     /// TaskCenter 直接提交（绕过权限门控）也应能跑通：宿主自行
     /// set_task_runner 的场景。
+    #[cfg(feature = "http")]
     #[test]
     fn task_center_smoke() {
         let tc = TaskCenter::new();
@@ -605,6 +696,7 @@ fn on_task_done(res) { storage_set("got_kind", res.value.kind); }
     }
 
     /// HttpTaskRunner::net_decl：http kind 声明 payload url，其他 kind None。
+    #[cfg(feature = "http")]
     #[test]
     fn http_runner_net_decl() {
         let runner = HttpTaskRunner::new(rhai_httpx::HttpxPolicy::default());

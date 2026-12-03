@@ -12,7 +12,7 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use pluginkit::net::HttpTaskRunner;
+use pluginkit::net::{HttpTaskRunner, HttpxPolicy};
 use pluginkit::plugin::UiDelegate;
 use pluginkit::{BreakerConfig, PluginHost, SandboxPolicy};
 
@@ -55,20 +55,13 @@ impl UiDelegate for PrintUi {
 }
 
 fn main() {
-    // 宿主策略：出站白名单只放本机假 API（SandboxPolicy.net_http）。
-    let policy = SandboxPolicy {
-        net_http: pluginkit::policy::SandboxPolicy::default()
-            .net_http
-            .with_allowed_hosts(["127.0.0.1"]),
-        ..SandboxPolicy::default()
-    };
-
-    let host = PluginHost::new(policy.clone(), BreakerConfig::default());
+    let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
     host.set_ui_delegate(std::sync::Arc::new(PrintUi));
-    // 任务执行器装上 HTTP 抓取（策略与宿主同源：同一份 net_http）
-    host.set_task_runner(std::sync::Arc::new(HttpTaskRunner::new(
-        policy.net_http.clone(),
-    )));
+    // 任务执行器装上 HTTP 抓取：出站白名单只放本机假 API
+    let http_policy = HttpxPolicy::default()
+        .with_min_interval_ms(250)
+        .with_allowed_hosts(["127.0.0.1"]);
+    host.set_task_runner(std::sync::Arc::new(HttpTaskRunner::new(http_policy)));
 
     let plugin_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/demo-plugin");
     let plugin_id = host.load_dir(&plugin_dir).expect("加载 demo 插件");

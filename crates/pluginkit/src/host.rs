@@ -573,6 +573,31 @@ impl PluginHost {
         lock_write(&self.handles.engine_hooks).push(hook);
     }
 
+    /// 注册一个外部 Rhai [`rhai::packages::Package`]（例如 `rhai_scraper::ScraperPackage`），
+    /// 对所有插件引擎生效。底层经 [`Self::add_engine_hook`] 注册；**须在加载插件之前**调用。
+    pub fn add_package<P>(&self, package: P)
+    where
+        P: rhai::packages::Package + Send + Sync + 'static,
+    {
+        self.add_engine_hook(Arc::new(move |engine, _ctx| {
+            package.register_into_engine(engine);
+        }));
+    }
+
+    /// 按权限门控注册外部 Rhai [`rhai::packages::Package`]：仅对声明并获授
+    /// `permission` 的插件引擎注册。**须在加载插件之前**调用。
+    pub fn add_package_gated<P>(&self, permission: impl Into<String>, package: P)
+    where
+        P: rhai::packages::Package + Send + Sync + 'static,
+    {
+        let permission = permission.into();
+        self.add_engine_hook(Arc::new(move |engine, ctx| {
+            if ctx.permissions.contains(&permission) {
+                package.register_into_engine(engine);
+            }
+        }));
+    }
+
     /// 宿主轮询：先回投进度事件（on_task_progress），再取回完成的
     /// 任务逐个回投插件 `on_task_done(task_id, 结果)`。
     /// 返回本轮 outcomes（宿主可据此展示状态）。单插件出错不影响其他。

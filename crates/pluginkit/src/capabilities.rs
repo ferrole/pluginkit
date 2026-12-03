@@ -119,7 +119,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability {
         permission: "net",
         functions: &[],
-        description: "网络出站：task_run(\"http\", …) 及 runner 声明为网络类的全部后台任务（net_decl 统一门；宿主需装任务执行器，出站走 SandboxPolicy.net_http 策略：白名单/超时/大小限额 + manifest net_urls 声明）",
+        description: "网络出站：task_run(\"http\", …) 及 runner 声明为网络类的全部后台任务（net_decl 统一门；宿主需装任务执行器，如 HttpTaskRunner + HttpxPolicy：白名单/超时/大小限额 + manifest net_urls 声明）",
     },
     Capability {
         permission: "library",

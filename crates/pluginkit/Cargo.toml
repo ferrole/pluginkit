@@ -15,13 +15,15 @@ keywords = ["plugin", "plugins", "rhai", "scripting", "sandbox"]
 # 线程模型：PluginHost 是 Send + Sync（&self + 内部可变），可经 Arc 跨线程
 # 共享；插件间并行、插件内串行（每插件一把执行锁）。rhai 是同步解释器，
 # 单次调用时长由限额/时间片兜底。
+[features]
+default = ["http"]
+# HTTP 任务执行器（HttpTaskRunner）与 HttpxPolicy
+http = ["dep:rhai-httpx"]
+
 [dependencies]
 base64 = "0.22"
 # stdlib re_* 四件套（RE2 线性时间，免疫 ReDoS）
 regex = "1"
-# 同批拆出的两个 Rhai 包，各自是独立的仓库（crates.io 上是 0.1）。这里引用
-# 仓库旁边的 checkout；发布时 cargo 只认 version。
-rhai-scraper = { path = "../../../rhai-scraper", version = "0.1" }
 # metadata: gen_fn_signatures（api_surface / 文档生成）；grain: 字节码 VM（闭源分发模式）；
 # sync: Dynamic/Scope 可跨线程，且注册的原生函数必须 Send + Sync（编译期把关）
 rhai = { version = "1", features = ["metadata", "grain", "sync"] }
@@ -36,8 +38,8 @@ toml = "1"
 # 清单的 KDL 写法（plugin.kdl）；只用文档模型，span 用来给错误定位行号
 kdl = { version = "6", default-features = false, features = ["span"] }
 zip = { version = "9.6.0", default-features = false, features = ["deflate"] }
-# HTTP 任务执行器（HttpTaskRunner）用的策略 HTTP 客户端
-rhai-httpx = { path = "../../../rhai-httpx", version = "0.1" }
+# HTTP 任务执行器（HttpTaskRunner）用的策略 HTTP 客户端（feature = "http" 门控）
+rhai-httpx = { version = "0.1", optional = true }
 # 存储可选持久化后端（RedbStore；默认仍是 MemoryStore，见 storage.rs）
 redb = "5"
 # stdlib sha256_hex（纯内存哈希，stdlib 无 IO 不做文件版）
@@ -45,3 +47,7 @@ sha2 = "0.11"
 
 [dev-dependencies]
 tempfile = "3"
+
+[[example]]
+name = "http_demo"
+required-features = ["http"]

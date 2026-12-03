@@ -1089,9 +1089,6 @@ pub(crate) fn build_engine(
 
     // ---- 各能力域注册 ----
     register_core(&mut engine, permissions, handles, plugin_id);
-    // HTML CSS 选择器（rhai-scraper）：纯计算、无 IO 无权限面，常驻注册。
-    use rhai::packages::Package;
-    rhai_scraper::ScraperPackage.register_into_engine(&mut engine);
     register_commands(&mut engine, permissions, handles, plugin_id);
     register_menus(&mut engine, permissions, handles, plugin_id);
     register_tray(&mut engine, permissions, handles, plugin_id);

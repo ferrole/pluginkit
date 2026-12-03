@@ -26,7 +26,7 @@ pluginkit 是一套给 Rust 应用用的插件系统。插件用 Rhai 脚本写�
 
 | crate | 作用 | 依赖 |
 | --- | --- | --- |
-| [`pluginkit`](crates/pluginkit) | 引擎核心：加载/卸载/热重载、扩展点注册表、权限与沙箱、错误熔断、存储、后台任务、grain 分发与 ed25519 签名，以及命令行工具 `pluginkit-build` | [rhai-httpx](https://crates.io/crates/rhai-httpx)、[rhai-scraper](https://crates.io/crates/rhai-scraper) |
+| [`pluginkit`](crates/pluginkit) | 引擎核心：加载/卸载/热重载、扩展点注册表、权限与沙箱、错误熔断、存储、后台任务、grain 分发与 ed25519 签名，以及命令行工具 `pluginkit-build` | 可选 feature：`http`（[rhai-httpx](https://crates.io/crates/rhai-httpx)，默认开启）；其它 Rhai 包（如 [rhai-scraper](https://crates.io/crates/rhai-scraper)）由宿主经 `add_package` / `add_package_gated` 按需注册 |
 | [`pluginkit-gpui`](crates/pluginkit-gpui) | GPUI 绑定：把插件产出的 UI 描述树渲染成 gpui 元素，把交互事件回投给插件；附带停靠布局、菜单、托盘和日志视图 | `pluginkit`、[gpui-kit](https://crates.io/crates/gpui-kit) 0.9 |
 
 ## 从 crates.io 使用
@@ -37,7 +37,15 @@ pluginkit = "0.1"        # 引擎核心，不带界面依赖
 pluginkit-gpui = "0.1"   # 需要界面时再加
 ```
 
-只要引擎、不要界面，只加第一行。需要系统托盘时打开 `pluginkit-gpui` 的 `tray` feature：
+只要引擎、不要界面，只加第一行。`pluginkit` 默认开启 `http`（`HttpTaskRunner` / `rhai-httpx`），不需要时可以关闭：
+
+```toml
+pluginkit = { version = "0.1", default-features = false }
+```
+
+其它 Rhai 包（例如 `rhai-scraper`）由宿主自己加依赖，加载插件前调 `host.add_package(...)` 或 `host.add_package_gated("权限", ...)` 注册。
+
+需要系统托盘时打开 `pluginkit-gpui` 的 `tray` feature：
 
 ```toml
 pluginkit-gpui = { version = "0.1", features = ["tray"] }

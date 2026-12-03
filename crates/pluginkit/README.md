@@ -11,6 +11,8 @@
 ```toml
 [dependencies]
 pluginkit = "0.1"
+# Optional feature (enabled by default): `http` (HttpTaskRunner via rhai-httpx)
+# pluginkit = { version = "0.1", default-features = false }
 ```
 
 The full documentation below is in Chinese.
@@ -124,7 +126,7 @@ label = "每行磁贴数"
 
 每个 `register_*` 都有对应的 `unregister_*`，归同一个权限，只能撤销本插件的登记。界面和扩展点按登记时返回的 id 撤销，菜单和 hook 按登记时给的参数撤销；没摘到东西返回 `false`，不报错。`unregister_hook(event, fn)` 返回摘掉的条数。想原地更新一个登记，先撤销再登记。
 
-不用申请的常驻函数：`log_info` / `log_warn` / `log_error` / `log_kv` 写日志，`json_parse` / `json_stringify` / `json_get` 处理 JSON，`re_match` / `re_find` / `re_replace` / `re_split` 是正则，另有 `now_ms`、`sha256_hex`、`crc32`、`register_extension`、`unregister_extension`、`unregister_extensions`，以及 [rhai-scraper](https://crates.io/crates/rhai-scraper) 的 HTML CSS 选择器。`host_call` 也常驻，每个具名处理器由宿主按权限登记。
+不用申请的常驻函数：`log_info` / `log_warn` / `log_error` / `log_kv` 写日志，`json_parse` / `json_stringify` / `json_get` 处理 JSON，`re_match` / `re_find` / `re_replace` / `re_split` 是正则，另有 `now_ms`、`sha256_hex`、`crc32`、`register_extension`、`unregister_extension`、`unregister_extensions`。`host_call` 也常驻，每个具名处理器由宿主按权限登记。宿主还可以经 `add_package` / `add_package_gated` 注册外部 Rhai 包（例如 [rhai-scraper](https://crates.io/crates/rhai-scraper)）。
 
 下面是演示插件 `http-demo` 的脚本节选。发起任务后立即返回，结果由宿主回投给 `on_task_done`：
 
@@ -168,7 +170,7 @@ fn on_task_done(result) {
 | `drain_events`、`take_logs`、`poll_tasks` | 取走装载事件、插件日志、后台任务结果 |
 | `set_event_wake_fn` | 事件队列的唤醒回调：有事件入队就通知，没有帧循环的宿主不必轮询 `drain_events` |
 | `call_stats` | 插件的调用统计，按函数给出调用次数、出错次数、累计和最长耗时 |
-| `set_host_handler`、`add_engine_hook` | 登记宿主能力：同步的 JSON 处理器，脚本用 `host_call` 调；Rhai 引擎钩子，用来注册原生函数 |
+| `set_host_handler`、`add_engine_hook`、`add_package`、`add_package_gated` | 登记宿主能力：同步的 JSON 处理器，脚本用 `host_call` 调；Rhai 引擎钩子或外部 Rhai `Package`（可按权限门控） |
 | `register_permission`、`register_extension_kind`、`register_extension_kind_with` | 声明宿主自己的权限和扩展点种类；后者可以要求多个权限、给 `opts` 声明 schema |
 | `set_task_runner`、`add_task_runner`、`set_task_wake_fn` | 登记后台任务执行器；没有帧循环的宿主用唤醒回调 |
 | `set_task_executor` | 换任务的后台执行器：默认一任务一线程，可换成线程池或 async 运行时 |
@@ -185,7 +187,7 @@ fn on_task_done(result) {
 ```rust,ignore
 use std::sync::Arc;
 use std::time::Duration;
-use pluginkit::net::HttpTaskRunner;
+use pluginkit::net::{HttpTaskRunner, HttpxPolicy};
 use pluginkit::{BreakerConfig, PluginHost, SandboxPolicy, UiDelegate};
 
 // 宿主的界面回调：这里只把 toast 打印到终端。
@@ -204,12 +206,14 @@ let policy = SandboxPolicy {
     max_array_size: 1_000,
     max_call_levels: 16,
     call_timeout: Some(Duration::from_millis(100)),
-    net_http: SandboxPolicy::default().net_http.with_allowed_hosts(["127.0.0.1"]),
     ..SandboxPolicy::default()
 };
-let host = PluginHost::new(policy.clone(), BreakerConfig::default());
+let host = PluginHost::new(policy, BreakerConfig::default());
 host.set_ui_delegate(Arc::new(PrintUi));
-host.set_task_runner(Arc::new(HttpTaskRunner::new(policy.net_http.clone())));
+let http_policy = HttpxPolicy::default()
+    .with_min_interval_ms(250)
+    .with_allowed_hosts(["127.0.0.1"]);
+host.set_task_runner(Arc::new(HttpTaskRunner::new(http_policy)));
 
 // 一个目录一个插件：plugin.kdl + main.rhai
 let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect("加载插件");
@@ -218,6 +222,7 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
 能跑的完整版本见仓库里的 `http_demo` 示例。另外几种扩展方式：
 
 - `set_host_handler(名字, 权限, 处理器)` 登记同步查询，脚本侧写 `host_call(名字, payload)`，进出都是 JSON，不需要额外依赖。
+- `add_package(pkg)` / `add_package_gated(权限, pkg)` 注册外部 Rhai `Package`（如 `rhai_scraper::ScraperPackage`），无需手写钩子闭包。
 - `add_engine_hook` 注册原生函数。钩子签名是 `Fn(&mut rhai::Engine, &EngineCtx)`，`ctx.permissions` 是该插件申请的权限集，照它门控。这条路要求宿主直接依赖 `rhai`，pluginkit 不导出它。
 - 宿主的契约写在 `pluginkit-host.toml` 里，用 `install_host_descriptor` 登记进宿主。权限和 hook 事件的投递范围登记后生效；任务类型、`host_call` 处理器和 `x_*` 节点记下名字，脚本用到而宿主没接时，报错能分清是没声明还是声明了没接。`pluginkit-build check` 从插件目录向上找到这个文件，校验脚本里的 `task_run` 类型、`host_call` 处理器、hook 事件名和 `x_*` 节点：
 
@@ -296,7 +301,7 @@ let plugin_id = host.load_dir(std::path::Path::new("plugins/http-demo")).expect(
   - 不带归属的调用（`call_plugin_fn`）出错按整个插件计，达到阈值自动禁用插件。
   - 哪些错误计入、熔断后要不要自动恢复由 `BreakerPolicy` 决定（`set_breaker_policy`）。内置的 `ExponentialRecovery` 在冷却后自动恢复，冷却随连续熔断次数翻倍，健康运行满一个窗口后清零。策略的 `isolate` 返回 `false` 可以让某些归属改回按整个插件计。
   - 内存状态超限一律按整个插件计。手动禁用的插件不参与自动恢复。
-- **网络**：脚本要先有 `net` 权限；清单的 `net_urls` 非空时只能访问匹配的地址；最后还要过宿主的 `net_http` 出站策略。
+- **网络**：脚本要先有 `net` 权限；清单的 `net_urls` 非空时只能访问匹配的地址；最后还要过宿主传给 `HttpTaskRunner` 的 `HttpxPolicy` 出站策略。
 - **文件**：`files` 函数只在宿主调用 `set_files_root` 之后才注册。
 - **图片**：描述树的 `image` 节点只能引用插件自己的文件沙箱和宿主用 `set_image_roots` 放行的目录，`resolve_image` 做这个判断：相对路径按沙箱解析，绝对路径要落在上述目录内，符号链接按指向的真实位置判定。
 - **数据通道**：宿主可以在契约里给 `x_*` 控件（`[[ui_nodes]]` 的 `permission`）和任务类型（`[[tasks]]` 的 `permission`）声明所需权限。任务类型在 `task_run` 提交点校验，没有权限同步报错；`x_*` 控件由渲染方校验，pluginkit-gpui 没权限时画占位。

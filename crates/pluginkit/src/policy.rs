@@ -54,10 +54,6 @@ pub struct SandboxPolicy {
     /// 没有上限时循环 task_run 就是循环建线程。默认值只兜住失控插件；
     /// 批量抓取类插件 pending 数长期偏高时由宿主调高。
     pub max_pending_tasks_per_plugin: usize,
-    /// HTTP 任务的出站策略（[`crate::net::HttpTaskRunner`] 用）。
-    /// 申请了 `net` 权限的插件经 `task_run("http", …)` 走出这道策略；
-    /// 默认不限主机但限额完备，嵌入方可收紧白名单。
-    pub net_http: rhai_httpx::HttpxPolicy,
     /// 强制 ed25519 验签：开启后，所有从磁盘目录装载的入口
     /// （`load_dir` / `load_manifest` / `reload_from_dir`，以及 `install_zip`
     /// 的 staging 验签）对无签名（缺 plugin.sig）或验签失败的插件一律
@@ -92,9 +88,6 @@ impl Default for SandboxPolicy {
             max_file_bytes: 20 * 1024 * 1024,
             max_files_total_bytes: 200 * 1024 * 1024,
             max_pending_tasks_per_plugin: 1_024,
-            // 插件 HTTP 任务全局礼貌限速：批量抓取（缩略图墙、刮削器）
-            // 无间隔会触发目标站限流（实测 lexaloffle 突发后 20s+/请求）。
-            net_http: rhai_httpx::HttpxPolicy::default().with_min_interval_ms(250),
             // 默认不强制签名：开发期源码插件目录无 plugin.sig 是常态。
             // 分发渠道上线（尤其 grain 模式）时由嵌入方开启。
             require_signed: false,

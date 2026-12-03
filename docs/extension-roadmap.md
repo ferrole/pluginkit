@@ -191,8 +191,7 @@
 
 ## 八、工程问题
 
-- `rhai-scraper` 和 `rhai-httpx` 是仓库外的 path 依赖（[Cargo.toml](../crates/pluginkit/Cargo.toml)），新 clone 编不过。
-- `pluginkit` 没有 feature，`redb`、`zip`、`rhai-httpx`、`rhai-scraper` 都是必选依赖。
+- `rhai-scraper` 已从 `pluginkit` 移出（由宿主经 `add_package` / `add_package_gated` 主动注册），`rhai-httpx` 已改为可选 `http` feature（默认开启）；`redb`、`zip` 仍是必选依赖。
 - MSRV 1.98 是被 GPUI 抬上去的，只要核心的宿主被迫跟随。
 - 核心 crate 里还有 anyemu 的残留：`library` 和 `chrome` 权限、游戏相关的默认事件名、CLI 脚手架模板的标题。
 

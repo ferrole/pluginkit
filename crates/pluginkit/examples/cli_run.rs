@@ -297,11 +297,17 @@ fn main() {
     };
     eprintln!("已加载插件 {plugin_id}（来自 {}）", args.plugin_dir);
 
-    // --net：换真实 HTTP 执行器（策略随宿主，含 net_urls 白名单门）
+    // --net：换真实 HTTP 执行器（含 net_urls 白名单门）
     if args.net {
-        host.set_task_runner(std::sync::Arc::new(pluginkit::HttpTaskRunner::new(
-            policy.net_http.clone(),
-        )));
+        #[cfg(feature = "http")]
+        {
+            host.set_task_runner(std::sync::Arc::new(pluginkit::HttpTaskRunner::default()));
+        }
+        #[cfg(not(feature = "http"))]
+        {
+            eprintln!("--net 需要开启 pluginkit 的 http feature");
+            std::process::exit(1);
+        }
     }
 
     let mut report = Report::default();
