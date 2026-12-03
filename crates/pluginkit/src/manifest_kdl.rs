@@ -12,6 +12,9 @@
 //!
 //! 这里只管 KDL 文档与 [`PluginManifest`] 的互转，语义校验仍走
 //! [`PluginManifest::validate`]，两种写法报同样的错。
+//!
+//! 宿主认领的顶层节点（[`PluginManifest::parse_kdl_with_sections`]）原样
+//! 存进 [`PluginManifest::sections`]，[`write`] 再原样写回。
 
 use std::fmt::Display;
 
@@ -19,9 +22,25 @@ use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 use serde::de::DeserializeOwned;
 
 use crate::error::PluginError;
-use crate::manifest::{ConfigItem, ConfigType, Distribution, PluginManifest};
+use crate::manifest::{ConfigItem, ConfigType, Distribution, ManifestSection, PluginManifest};
 
-pub(crate) fn parse(src: &str) -> Result<PluginManifest, PluginError> {
+/// 内置的顶层字段名。宿主认领的清单段不能与之重名。
+pub(crate) const BUILTIN_FIELDS: [&str; 11] = [
+    "id",
+    "name",
+    "version",
+    "api_version",
+    "entry",
+    "distribution",
+    "permissions",
+    "net_urls",
+    "config",
+    "author",
+    "description",
+];
+
+/// `sections`：宿主认领的顶层节点名，这些节点不解释、原文保存。
+pub(crate) fn parse(src: &str, sections: &[String]) -> Result<PluginManifest, PluginError> {
     let doc: KdlDocument = src.parse().map_err(|e| syntax_error(src, &e))?;
     let mut m = PluginManifest::default();
     let mut seen = std::collections::HashSet::new();
@@ -42,6 +61,14 @@ pub(crate) fn parse(src: &str) -> Result<PluginManifest, PluginError> {
             "config" => m.config.push(config_item(node, src)?),
             "author" => m.author = string(node, src, "")?,
             "description" => m.description = string(node, src, "")?,
+            other if sections.iter().any(|s| s == other) => {
+                // span 从节点名起到子节点块的 `}` 止：前导注释、行尾注释和换行都不在内
+                let span = node.span();
+                m.sections.push(ManifestSection {
+                    name: other.to_string(),
+                    source: src[span.offset()..span.offset() + span.len()].to_string(),
+                });
+            }
             other => return Err(at(src, node, format!("未知字段 {other:?}"))),
         }
     }
@@ -96,6 +123,13 @@ pub(crate) fn write(m: &PluginManifest) -> String {
     }
     field(&mut out, "", "author", quoted(&m.author));
     field(&mut out, "", "description", quoted(&m.description));
+    // 宿主清单段原样写回，排在内置字段之后
+    for section in &m.sections {
+        out.push_str(&section.source);
+        if !section.source.ends_with('\n') {
+            out.push('\n');
+        }
+    }
     out
 }
 

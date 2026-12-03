@@ -184,6 +184,9 @@ pub(crate) struct HostHandles {
     pub grants: RwLock<HashMap<String, std::collections::HashSet<String>>>,
     /// 宿主安装过的描述文件（`PluginHost::install_host_descriptor`）。
     pub descriptor: RwLock<Option<Arc<crate::HostDescriptor>>>,
+    /// 宿主认领的清单段名（`HostDescriptor::install`）：装载、安装、验签
+    /// 解析 `plugin.kdl` 时按它放行顶层节点。
+    pub manifest_sections: RwLock<Vec<String>>,
     /// 熔断策略（`PluginHost::set_breaker_policy`）。调用前先克隆 Arc 再
     /// 放锁：策略是宿主代码，不持锁跑。
     pub breaker_policy: RwLock<Arc<dyn crate::policy::BreakerPolicy>>,

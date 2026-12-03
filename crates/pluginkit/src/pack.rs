@@ -42,7 +42,19 @@ pub fn pack_grain_zip(
     out_zip: &Path,
     seed_hex: Option<&str>,
 ) -> Result<PackResult, PluginError> {
-    let (manifest_path, mut manifest) = crate::manifest::read_dir_manifest(src_dir)?;
+    pack_grain_zip_with_sections(src_dir, out_zip, seed_hex, &[])
+}
+
+/// [`pack_grain_zip`]：`sections` 是宿主认领的清单段名，KDL 清单里的这些
+/// 顶层节点原样进包。
+pub fn pack_grain_zip_with_sections(
+    src_dir: &Path,
+    out_zip: &Path,
+    seed_hex: Option<&str>,
+    sections: &[String],
+) -> Result<PackResult, PluginError> {
+    let (manifest_path, mut manifest) =
+        crate::manifest::read_dir_manifest_with_sections(src_dir, sections)?;
     let manifest_name = manifest_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -94,6 +106,7 @@ pub fn pack_grain_zip(
         &artifact,
         &fn_table,
         seed_hex,
+        sections,
     );
     let packed = staged.and_then(|pubkey| {
         let files = write_zip(&staging, out_zip, &manifest, manifest_name)?;
@@ -102,6 +115,7 @@ pub fn pack_grain_zip(
             &staging,
             &manifest,
             manifest_name,
+            sections,
             seed_hex.is_some(),
             pubkey.as_deref().unwrap_or(""),
         )?;
@@ -144,6 +158,7 @@ fn stage_plugin(
     artifact: &[u8],
     fn_table: &[sign::FnEntry],
     seed_hex: Option<&str>,
+    sections: &[String],
 ) -> Result<Option<String>, PluginError> {
     manifest.distribution = Distribution::Grain;
     // 清单沿用源目录的写法：KDL 进、KDL 出
@@ -163,7 +178,7 @@ fn stage_plugin(
     // 签名文件格式（签名 + 签发公钥）只在 sign_dir 定义，与 sign 子命令同源。
     let pubkey_hex = seed_hex.map(|seed| -> Result<String, PluginError> {
         let seed = sign::parse_key32(seed.trim()).map_err(PluginError::Manifest)?;
-        sign::sign_dir(staging, &seed)
+        sign::sign_dir_with_sections(staging, &seed, sections)
     });
     pubkey_hex.transpose()
 }
@@ -211,6 +226,7 @@ fn self_check(
     staging: &Path,
     manifest: &PluginManifest,
     manifest_name: &str,
+    sections: &[String],
     signed: bool,
     pubkey_hex: &str,
 ) -> Result<(), PluginError> {
@@ -230,7 +246,11 @@ fn self_check(
             rhai::grain::Program::read(&bytes)
                 .map_err(|e| PluginError::Compile(format!("打包自检失败（{name}）: {e}")))?;
         } else {
-            PluginManifest::parse_named(manifest_name, &String::from_utf8_lossy(&bytes))?;
+            PluginManifest::parse_named_with_sections(
+                manifest_name,
+                &String::from_utf8_lossy(&bytes),
+                sections,
+            )?;
         }
     }
     if signed {
@@ -242,7 +262,7 @@ fn self_check(
         let sig_hex = String::from_utf8_lossy(&sig_bytes);
         std::fs::write(staging.join(sign::SIG_FILE), sig_hex.trim())?;
         debug_assert_eq!(
-            sign::verify_dir(staging, &[pubkey_hex.to_string()]),
+            sign::verify_dir_with_sections(staging, &[pubkey_hex.to_string()], sections),
             sign::SignatureStatus::Valid,
             "打包自检：包内签名必须验过"
         );

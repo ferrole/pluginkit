@@ -1210,6 +1210,7 @@ pub fn api_surface(policy: &SandboxPolicy) -> BTreeMap<String, Vec<String>> {
         )])),
         grants: RwLock::new(HashMap::new()),
         descriptor: RwLock::new(None),
+        manifest_sections: RwLock::new(Vec::new()),
         breaker_policy: RwLock::new(Arc::new(crate::policy::DefaultBreakerPolicy)),
     });
     // host_call / register_extension / ui_* 是条件注册：给 dummy handler、

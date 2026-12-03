@@ -191,6 +191,7 @@ impl PluginHost {
                 extension_kinds: RwLock::new(HashMap::new()),
                 grants: RwLock::new(HashMap::new()),
                 descriptor: RwLock::new(None),
+                manifest_sections: RwLock::new(Vec::new()),
                 breaker_policy: RwLock::new(Arc::new(
                     crate::policy::DefaultBreakerPolicy,
                 )),
@@ -358,6 +359,12 @@ impl PluginHost {
     /// 已安装的宿主描述文件。
     pub fn host_descriptor(&self) -> Option<Arc<crate::HostDescriptor>> {
         lock_read(&self.handles.descriptor).clone()
+    }
+
+    /// 宿主认领的清单段名：装载、安装、验签解析 `plugin.kdl` 时，这些顶层
+    /// 节点原样保存在 [`crate::PluginManifest::section`]。
+    pub fn manifest_sections(&self) -> Vec<String> {
+        lock_read(&self.handles.manifest_sections).clone()
     }
 
     /// 权限是否已知：内置表或宿主登记过的。

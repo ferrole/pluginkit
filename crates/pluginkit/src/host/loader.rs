@@ -20,7 +20,8 @@ impl PluginHost {
     /// 都不该被信任。
     pub fn load_dir(&self, dir: &Path) -> Result<String, PluginError> {
         self.enforce_signature(dir)?;
-        let (_, manifest) = crate::manifest::read_dir_manifest(dir)?;
+        let (_, manifest) =
+            crate::manifest::read_dir_manifest_with_sections(dir, &self.manifest_sections())?;
         self.load_dir_unchecked(manifest, dir)
     }
 
@@ -42,7 +43,7 @@ impl PluginHost {
         manifest_src: &str,
         script: &str,
     ) -> Result<String, PluginError> {
-        let manifest = PluginManifest::parse_kdl(manifest_src)?;
+        let manifest = PluginManifest::parse_kdl_with_sections(manifest_src, &self.manifest_sections())?;
         self.load_manifest_with_artifact(manifest, None, PluginArtifact::Source(script.into()))
     }
 
@@ -57,7 +58,8 @@ impl PluginHost {
     ) -> Result<String, PluginError> {
         if self.require_signed() {
             self.require_valid_signature(dir)?;
-            let (manifest_path, on_disk) = crate::manifest::read_dir_manifest(dir)?;
+            let (manifest_path, on_disk) =
+                crate::manifest::read_dir_manifest_with_sections(dir, &self.manifest_sections())?;
             if on_disk != manifest {
                 return Err(PluginError::At {
                     path: manifest_path,
@@ -370,7 +372,8 @@ impl PluginHost {
     /// 否则热重载就是绕过验签的通道。
     pub fn reload_from_dir(&self, dir: &Path) -> Result<String, PluginError> {
         self.enforce_signature(dir)?;
-        let (_, manifest) = crate::manifest::read_dir_manifest(dir)?;
+        let (_, manifest) =
+            crate::manifest::read_dir_manifest_with_sections(dir, &self.manifest_sections())?;
         // 预检：先验证磁盘上的新产物可加载，再动现有插件（避免"卸旧
         // 成功、装新失败"两头空）。
         match manifest.distribution {
@@ -449,7 +452,11 @@ impl PluginHost {
     /// 目录的签名状态（按 `policy.trusted_signing_keys` 验）。只读目录、
     /// 不触发加载，也与 `require_signed` 无关——宿主界面展示 / 诊断用。
     pub fn signature_status(&self, dir: &Path) -> crate::sign::SignatureStatus {
-        crate::sign::verify_dir(dir, &self.policy.trusted_signing_keys)
+        crate::sign::verify_dir_with_sections(
+            dir,
+            &self.policy.trusted_signing_keys,
+            &self.manifest_sections(),
+        )
     }
 
     /// `require_signed` 的验签闸门：策略关闭时直接放行。所有从磁盘目录

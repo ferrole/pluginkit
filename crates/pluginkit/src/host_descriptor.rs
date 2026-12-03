@@ -40,6 +40,9 @@
 //! [extension_kinds.opts_schema.properties]
 //! pattern = { type = "string" }
 //! priority = { type = "integer", enum = [0, 1, 2] }
+//!
+//! [[manifest_sections]]         # 宿主认领的 plugin.kdl 顶层节点，内容由宿主自己解释
+//! name = "site"
 //! ```
 
 use std::collections::HashSet;
@@ -145,6 +148,14 @@ impl ExtensionKindDecl {
     }
 }
 
+/// 宿主描述文件里认领的一个清单段：`plugin.kdl` 顶层的 `name` 节点由宿主
+/// 自己解释，pluginkit 只原样保存它的源码（[`crate::ManifestSection`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestSectionDecl {
+    pub name: String,
+}
+
 /// 宿主描述文件的内容。未知字段报错：`[[permission]]` 这类拼错的节名不会
 /// 悄悄变成「零条权限」。
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -164,6 +175,9 @@ pub struct HostDescriptor {
     /// 宿主自定义扩展点种类。
     #[serde(default)]
     pub extension_kinds: Vec<ExtensionKindDecl>,
+    /// 宿主认领的清单段（`plugin.kdl` 顶层节点名）。
+    #[serde(default)]
+    pub manifest_sections: Vec<ManifestSectionDecl>,
 }
 
 impl HostDescriptor {
@@ -244,7 +258,30 @@ impl HostDescriptor {
                 return Err(format!("扩展点种类 {:?} 的 {e}", kind.name));
             }
         }
+        let mut section_seen = HashSet::new();
+        for section in &descriptor.manifest_sections {
+            if section.name.trim().is_empty() {
+                return Err("[[manifest_sections]] 里的 name 不能为空".into());
+            }
+            if crate::manifest_kdl::BUILTIN_FIELDS.contains(&section.name.as_str()) {
+                return Err(format!(
+                    "清单段 {:?} 与 plugin.kdl 的内置字段重名",
+                    section.name
+                ));
+            }
+            if !section_seen.insert(section.name.as_str()) {
+                return Err(format!("清单段 {:?} 声明了两次", section.name));
+            }
+        }
         Ok(descriptor)
+    }
+
+    /// 认领的清单段名（传给 [`crate::PluginManifest::parse_kdl_with_sections`]）。
+    pub fn manifest_section_names(&self) -> Vec<String> {
+        self.manifest_sections
+            .iter()
+            .map(|s| s.name.clone())
+            .collect()
     }
 
     /// 把描述文件登记进宿主（装载插件之前调用）：
@@ -252,7 +289,8 @@ impl HostDescriptor {
     /// - hook 事件：登记投递范围；
     /// - 任务类型、处理器名：只记名字，脚本用到而宿主没接时报错能说清
     ///   是「没声明」还是「声明了没接」；声明了权限的任务类型，提交点校验；
-    /// - `x_*` 节点的权限：留给渲染方校验（pluginkit-gpui 在渲染时查）。
+    /// - `x_*` 节点的权限：留给渲染方校验（pluginkit-gpui 在渲染时查）；
+    /// - 清单段名：装载、安装、验签解析 `plugin.kdl` 时认领这些顶层节点。
     pub fn install(&self, host: &PluginHost) {
         for permission in &self.permissions {
             let functions: Vec<&str> = permission.functions.iter().map(String::as_str).collect();
@@ -280,6 +318,8 @@ impl HostDescriptor {
         for kind in &self.extension_kinds {
             host.install_extension_kind(kind.kind());
         }
+        // 清单段名：宿主装载/安装时据此认领 plugin.kdl 的顶层节点
+        *crate::plugin::lock_write(&host.handles.manifest_sections) = self.manifest_section_names();
     }
 
     /// 从插件目录向上找最近的宿主描述文件（插件目录自身不算）。这只是
@@ -357,11 +397,21 @@ permission = "library"
 [[ui_nodes]]
 type = "x_game_canvas"
 permission = "chrome"
+
+[[manifest_sections]]            # 宿主认领的 plugin.kdl 顶层节点
+name = "site"
 "#;
 
     #[test]
     fn parse_reads_the_full_contract() {
         let d = HostDescriptor::parse(FULL).unwrap();
+        assert_eq!(
+            d.manifest_sections,
+            [ManifestSectionDecl {
+                name: "site".into()
+            }]
+        );
+        assert_eq!(d.manifest_section_names(), ["site"]);
         assert_eq!(
         d.tasks,
         [
@@ -417,6 +467,17 @@ permission = "chrome"
         assert!(err("[[ui_nodes]]\ntype = \"button\"\n").contains("不是 x_ 前缀"));
         assert!(err("[[ui_nodes]]\ntype = \"\"\n").contains("不能为空"));
         assert!(err("[[ui_nodes]]\ntype = \"x_a\"\n[[ui_nodes]]\ntype = \"x_a\"\n").contains("声明了两次"));
+        assert!(err("[[manifest_sections]]\nname = \"\"\n").contains("name 不能为空"));
+        assert!(err("[[manifest_sections]]\nname = \"config\"\n").contains("内置字段重名"));
+        assert!(
+            err("[[manifest_sections]]\nname = \"site\"\n[[manifest_sections]]\nname = \"site\"\n")
+                .contains("\"site\" 声明了两次")
+        );
+        assert!(err("[[manifest_section]]\nname = \"site\"\n").contains("不是合法的宿主描述文件"));
+        assert!(
+            err("[[manifest_sections]]\nname = \"site\"\nnames = \"x\"\n")
+                .contains("不是合法的宿主描述文件")
+        );
         assert!(HostDescriptor::parse(FULL).is_ok(), "示例布局本身要合法");
         assert_eq!(HostDescriptor::parse("").unwrap(), HostDescriptor::default());
     }
@@ -495,8 +556,11 @@ fn declared_handler() { host_call("library_selected", #{}); }
             crate::BreakerConfig::default(),
         );
         assert!(!host.permission_known("math"));
+        assert!(host.manifest_sections().is_empty());
         HostDescriptor::parse(SAMPLE).unwrap().install(&host);
-        assert!(host.permission_known("math"));
+        assert!(host.manifest_sections().is_empty());
+        HostDescriptor::parse(FULL).unwrap().install(&host);
+        assert_eq!(host.manifest_sections(), ["site"]);
         assert!(host.permission_known("platform"));
         // 已登记的条目原样可读（名字随条目返回）
         let registered = host.host_permissions();

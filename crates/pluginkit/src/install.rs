@@ -222,12 +222,13 @@ impl PluginHost {
                 }
             }
         };
-        let manifest = PluginManifest::parse_named(
+        let manifest = PluginManifest::parse_named_with_sections(
             Path::new(&manifest_path)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or_default(),
             &manifest_src,
+            &self.manifest_sections(),
         )?;
         manifest.validate()?;
 

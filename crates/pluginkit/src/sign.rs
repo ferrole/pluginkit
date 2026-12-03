@@ -69,9 +69,20 @@ pub fn read_fn_table(dir: &Path, entry: &str) -> Result<Vec<FnEntry>, PluginErro
 }
 
 /// 待签字节：清单文件（`plugin.toml` 或 `plugin.kdl`）+ 入口文件 + 函数表
-/// （如存在）。域分离（DOMAIN + 文件名）+ u64 小端长度前缀。
+/// （如存在）。域分离（DOMAIN + 文件名）+ u64 小端长度前缀。不认领宿主
+/// 清单段，[`signing_payload_with_sections`] 才认。
 pub fn signing_payload(dir: &Path) -> Result<Vec<u8>, PluginError> {
-    let (manifest_path, manifest) = crate::manifest::read_dir_manifest(dir)?;
+    signing_payload_with_sections(dir, &[])
+}
+
+/// [`signing_payload`]：`sections` 是宿主认领的顶层节点名，清单里带这些
+/// 节点时才解析得开。
+pub fn signing_payload_with_sections(
+    dir: &Path,
+    sections: &[String],
+) -> Result<Vec<u8>, PluginError> {
+    let (manifest_path, manifest) =
+        crate::manifest::read_dir_manifest_with_sections(dir, sections)?;
     let manifest_name = manifest_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -120,8 +131,17 @@ pub fn signing_payload(dir: &Path) -> Result<Vec<u8>, PluginError> {
 /// 签发端的唯一写出入口：文件格式只在这里定义，与 [`verify_dir`] 的读端
 /// 对齐。`seed` 即 `pluginkit-build keygen` 打印的签发密钥（32 字节）。
 pub fn sign_dir(dir: &Path, seed: &[u8; KEY_LEN]) -> Result<String, PluginError> {
+    sign_dir_with_sections(dir, seed, &[])
+}
+
+/// [`sign_dir`]：`sections` 是宿主认领的清单段名（见 [`signing_payload_with_sections`]）。
+pub fn sign_dir_with_sections(
+    dir: &Path,
+    seed: &[u8; KEY_LEN],
+    sections: &[String],
+) -> Result<String, PluginError> {
     let sk = ed25519_dalek::SigningKey::from_bytes(seed);
-    let sig = ed25519_dalek::Signer::sign(&sk, &signing_payload(dir)?);
+    let sig = ed25519_dalek::Signer::sign(&sk, &signing_payload_with_sections(dir, sections)?);
     let pubkey = to_hex(&sk.verifying_key().to_bytes());
     std::fs::write(
         dir.join(SIG_FILE),
@@ -161,6 +181,15 @@ impl std::fmt::Display for SignatureStatus {
 /// `plugin.sig` 是外部输入（安装包 / 磁盘），这里的每条失败路径都返回
 /// `Invalid` / `Untrusted` / `Missing`，不 panic。
 pub fn verify_dir(dir: &Path, trusted_keys_hex: &[String]) -> SignatureStatus {
+    verify_dir_with_sections(dir, trusted_keys_hex, &[])
+}
+
+/// [`verify_dir`]：`sections` 是宿主认领的清单段名（见 [`signing_payload_with_sections`]）。
+pub fn verify_dir_with_sections(
+    dir: &Path,
+    trusted_keys_hex: &[String],
+    sections: &[String],
+) -> SignatureStatus {
     let sig_text = match std::fs::read_to_string(dir.join(SIG_FILE)) {
         Ok(text) => text,
         // 只有「确实没有这个文件」才算未签名；读不出来（不是 UTF-8 文本、
@@ -176,7 +205,7 @@ pub fn verify_dir(dir: &Path, trusted_keys_hex: &[String]) -> SignatureStatus {
         Ok(p) => p,
         Err(detail) => return SignatureStatus::Invalid(detail),
     };
-    let payload = match signing_payload(dir) {
+    let payload = match signing_payload_with_sections(dir, sections) {
         Ok(p) => p,
         Err(e) => return SignatureStatus::Invalid(format!("待签文件读取失败: {e}")),
     };

@@ -236,3 +236,121 @@ fn pack_from_a_kdl_manifest_ships_kdl_and_installs_signed() {
         serde_json::json!("你好")
     );
 }
+
+const SITE: &str = "site \"main\" {
+    kind \"视频\"
+    fields {
+        title \"标题\"
+    }
+}";
+const KDL_WITH_SITE: &str = "id \"kdl-demo\"\nname \"KDL Demo\"\nversion \"0.2.0\"\napi_version 1\npermissions \"commands\" \"config\"\n\nconfig {\n    key \"columns\"\n    type \"int\"\n    default 6\n    min 1\n    max 12\n}\n\nsite \"main\" {\n    kind \"视频\"\n    fields {\n        title \"标题\"\n    }\n}\n";
+
+/// 宿主描述里认领的清单段：签发、验签、装载、打包、安装一条链都带着它。
+#[test]
+fn host_manifest_section_survives_sign_load_pack_and_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (seed, pubkey) = key_pair();
+    let sections = vec!["site".to_string()];
+    let descriptor =
+        pluginkit::HostDescriptor::parse("[[manifest_sections]]\nname = \"site\"\n").unwrap();
+    assert_eq!(descriptor.manifest_section_names(), sections);
+
+    let src = write_plugin(&tmp.path().join("src"), "plugin.kdl", KDL_WITH_SITE);
+    // 不认领的入口：清单解析不过
+    let err = PluginManifest::parse_kdl(KDL_WITH_SITE)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("未知字段 \"site\"") && err.contains("第 15 行"),
+        "{err}"
+    );
+    assert!(pluginkit::pack::pack_grain_zip(&src, &tmp.path().join("plain.zip"), None).is_err());
+
+    // 签发与验签：带段名才读得开清单
+    let signed = write_plugin(&tmp.path().join("signed"), "plugin.kdl", KDL_WITH_SITE);
+    assert!(sign::sign_dir(&signed, &seed).is_err());
+    sign::sign_dir_with_sections(&signed, &seed, &sections).unwrap();
+    assert_eq!(
+        sign::verify_dir_with_sections(&signed, std::slice::from_ref(&pubkey), &sections),
+        SignatureStatus::Valid
+    );
+
+    // 宿主：描述文件登记后，装载认领段；段原文与清单里一字不差
+    let host = PluginHost::new(
+        policy(true, std::slice::from_ref(&pubkey)),
+        BreakerConfig::default(),
+    );
+    assert!(
+        host.load_dir(&signed).is_err(),
+        "没登记描述文件：段仍是未知字段"
+    );
+    host.install_host_descriptor(&descriptor);
+    assert_eq!(host.manifest_sections(), ["site"]);
+    assert_eq!(host.load_dir(&signed).unwrap(), "kdl-demo");
+    let manifest = host.manifest_of("kdl-demo").unwrap();
+    assert_eq!(manifest.section("site"), Some(SITE));
+    assert!(KDL_WITH_SITE.contains(&format!("\n{SITE}\n")));
+    // 内存装载同一个入口
+    host.load_source_kdl(
+        &format!("id \"mem\"\nname \"Mem\"\n{SITE}\n"),
+        "fn plugin_init() {}",
+    )
+    .unwrap();
+    assert_eq!(host.manifest_of("mem").unwrap().section("site"), Some(SITE));
+
+    // 签发后改段里的一个字：验签失败，拒绝加载
+    let tampered = write_plugin(&tmp.path().join("tampered"), "plugin.kdl", KDL_WITH_SITE);
+    std::fs::copy(signed.join(SIG_FILE), tampered.join(SIG_FILE)).unwrap();
+    std::fs::write(
+        tampered.join("plugin.kdl"),
+        KDL_WITH_SITE.replace("视频", "游戏"),
+    )
+    .unwrap();
+    assert_eq!(
+        host.signature_status(&tampered),
+        SignatureStatus::Invalid(
+            "签名与内容不符（plugin.toml / 入口 / 函数表在签发后被改动）".into()
+        )
+    );
+    assert!(host.load_dir(&tampered).is_err());
+
+    // 打包：段原样进包，签名盖住它，强制验签安装后宿主读到的还是那段原文
+    let out_zip = tmp.path().join("kdl-demo.zip");
+    pluginkit::pack::pack_grain_zip_with_sections(
+        &src,
+        &out_zip,
+        Some(&sign::to_hex(&seed)),
+        &sections,
+    )
+    .unwrap();
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&out_zip).unwrap()).unwrap();
+    let mut manifest_src = String::new();
+    archive
+        .by_name("plugin.kdl")
+        .unwrap()
+        .read_to_string(&mut manifest_src)
+        .unwrap();
+    assert!(
+        manifest_src.ends_with(&format!("{SITE}\n")),
+        "{manifest_src}"
+    );
+    let packed = PluginManifest::parse_kdl_with_sections(&manifest_src, &sections).unwrap();
+    assert_eq!(packed.section("site"), Some(SITE));
+    assert_eq!(
+        packed.distribution,
+        pluginkit::manifest::Distribution::Grain
+    );
+    let root = tmp.path().join("plugins");
+    assert_eq!(
+        host.install_zip_signed(&out_zip, &root).unwrap(),
+        "kdl-demo"
+    );
+    assert_eq!(
+        host.manifest_of("kdl-demo").unwrap().section("site"),
+        Some(SITE)
+    );
+    assert_eq!(
+        host.call_command("hi", &[]).unwrap(),
+        serde_json::json!("你好")
+    );
+}

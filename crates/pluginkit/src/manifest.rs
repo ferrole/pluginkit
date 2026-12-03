@@ -70,18 +70,31 @@ pub fn manifest_path(dir: &Path) -> Result<PathBuf, PluginError> {
     Ok(dir.join(name))
 }
 
-/// 读插件目录里的清单并解析，错误带文件路径。
+/// 读插件目录里的清单并解析，错误带文件路径。不认领任何宿主清单段，
+/// [`read_dir_manifest_with_sections`] 才认。
 pub fn read_dir_manifest(dir: &Path) -> Result<(PathBuf, PluginManifest), PluginError> {
+    read_dir_manifest_with_sections(dir, &[])
+}
+
+/// [`read_dir_manifest`]：`sections` 是宿主认领的顶层节点名
+/// （[`PluginManifest::parse_kdl_with_sections`]）。
+pub fn read_dir_manifest_with_sections(
+    dir: &Path,
+    sections: &[String],
+) -> Result<(PathBuf, PluginManifest), PluginError> {
     let path = manifest_path(dir)?;
     let src = std::fs::read_to_string(&path).map_err(|e| PluginError::At {
         path: path.clone(),
         msg: Box::new(e.into()),
     })?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let manifest = PluginManifest::parse_named(name, &src).map_err(|e| PluginError::At {
-        path: path.clone(),
-        msg: Box::new(e),
-    })?;
+    let manifest =
+        PluginManifest::parse_named_with_sections(name, &src, sections).map_err(|e| {
+            PluginError::At {
+                path: path.clone(),
+                msg: Box::new(e),
+            }
+        })?;
     Ok((path, manifest))
 }
 
@@ -304,6 +317,18 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
+/// 宿主自定义的清单段：`plugin.kdl` 顶层一个由宿主认领的节点
+/// （名字见 [`crate::HostDescriptor::manifest_sections`]）。pluginkit 不解释
+/// 内容，只原样保存节点的源码，宿主用自己的 KDL 解析器读。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestSection {
+    /// 节点名，如 `site`。
+    pub name: String,
+    /// 节点的源码原文：从节点名到子节点块的 `}`，不含前导注释和后面的换行。
+    pub source: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginManifest {
@@ -341,6 +366,10 @@ pub struct PluginManifest {
     pub author: String,
     #[serde(default)]
     pub description: String,
+    /// 宿主认领的顶层节点（按出现顺序）。只有 KDL 写法能携带；`plugin.toml`
+    /// 写了 `[[sections]]` 会被拒绝。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<ManifestSection>,
 }
 
 impl Default for PluginManifest {
@@ -357,6 +386,7 @@ impl Default for PluginManifest {
             config: Vec::new(),
             author: String::new(),
             description: String::new(),
+            sections: Vec::new(),
         }
     }
 }
@@ -365,23 +395,45 @@ impl PluginManifest {
     pub fn parse(src: &str) -> Result<Self, PluginError> {
         let m: PluginManifest =
             toml::from_str(src).map_err(|e| PluginError::Manifest(format!("plugin.toml: {e}")))?;
+        if !m.sections.is_empty() {
+            return Err(PluginError::Manifest(
+                "plugin.toml 不支持宿主自定义段（[[sections]]），请改用 plugin.kdl".into(),
+            ));
+        }
         m.validate()?;
         Ok(m)
     }
 
     /// 解析 `plugin.kdl`。字段与 TOML 写法同名同义：`a = b` 写成 `a b`，
     /// 数组逐个写（`permissions "ui" "net"`），`[[config]]` 的每一项是一个
-    /// `config { … }` 块。校验与 TOML 写法相同。
+    /// `config { … }` 块。校验与 TOML 写法相同。顶层出现未知节点一律报错；
+    /// 宿主自己的节点走 [`Self::parse_kdl_with_sections`]。
     pub fn parse_kdl(src: &str) -> Result<Self, PluginError> {
-        let m = crate::manifest_kdl::parse(src)?;
+        Self::parse_kdl_with_sections(src, &[])
+    }
+
+    /// [`Self::parse_kdl`]：`sections` 是宿主认领的顶层节点名，这些节点
+    /// 不解释、原文存进 [`Self::sections`]；没在 `sections` 里的仍是未知字段。
+    pub fn parse_kdl_with_sections(src: &str, sections: &[String]) -> Result<Self, PluginError> {
+        let m = crate::manifest_kdl::parse(src, sections)?;
         m.validate()?;
         Ok(m)
     }
 
-    /// 按文件名选写法解析：`plugin.kdl` 按 KDL，其余按 TOML。
+    /// 按文件名选写法解析：`plugin.kdl` 按 KDL，其余按 TOML。不认领宿主
+    /// 清单段。
     pub fn parse_named(file_name: &str, src: &str) -> Result<Self, PluginError> {
+        Self::parse_named_with_sections(file_name, src, &[])
+    }
+
+    /// [`Self::parse_named`]：`sections` 只对 KDL 写法生效，TOML 写法不认领。
+    pub fn parse_named_with_sections(
+        file_name: &str,
+        src: &str,
+        sections: &[String],
+    ) -> Result<Self, PluginError> {
         match ManifestFormat::of(file_name) {
-            Some(ManifestFormat::Kdl) => Self::parse_kdl(src),
+            Some(ManifestFormat::Kdl) => Self::parse_kdl_with_sections(src, sections),
             _ => Self::parse(src),
         }
     }
@@ -440,6 +492,19 @@ impl PluginManifest {
     /// 网络出站声明（安装/启用确认界面直接展示这份清单）。
     pub fn net_urls(&self) -> &[String] {
         &self.net_urls
+    }
+
+    /// 宿主认领的清单段（按清单里的出现顺序）。
+    pub fn sections(&self) -> &[ManifestSection] {
+        &self.sections
+    }
+
+    /// 名为 `name` 的清单段的源码原文；清单里没有这个段返回 `None`。
+    pub fn section(&self, name: &str) -> Option<&str> {
+        self.sections
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.source.as_str())
     }
 
     pub fn permission_set(&self) -> std::collections::HashSet<String> {
@@ -725,5 +790,84 @@ config {
         // 语义校验与 TOML 写法共用
         assert!(err("id \"Bad\"\nname \"x\"\n").contains("非法插件 id"));
         assert!(err("id \"a\"\nname \"x\"\npermissions \"config\"\n").contains("config 权限"));
+    }
+
+    const SITE: &str = "// 中文注释\nid \"a\"\nname \"x\"\n\nsite \"main\" {\n    kind \"视频\"\n    fields {\n        title \"标题\"\n    }\n}\n\ndescription \"d\"\n";
+
+    #[test]
+    fn host_sections_are_captured_verbatim() {
+        let names = vec!["site".to_string()];
+        // 不认领的入口照旧按未知字段拒绝，行号指向宿主的节点
+        let err = PluginManifest::parse_kdl(SITE).unwrap_err().to_string();
+        assert!(
+            err.contains("未知字段 \"site\"") && err.contains("第 5 行"),
+            "{err}"
+        );
+        let m = PluginManifest::parse_kdl_with_sections(SITE, &names).unwrap();
+        assert_eq!(
+            m.section("site"),
+            Some(
+                "site \"main\" {\n    kind \"视频\"\n    fields {\n        title \"标题\"\n    }\n}"
+            )
+        );
+        assert_eq!(m.section("fields"), None, "子节点不是顶层段");
+        assert_eq!(m.section("id"), None, "内置字段不是段");
+        assert_eq!(m.sections().len(), 1);
+        // 内置字段与宿主的段互不影响
+        assert_eq!(m.description, "d");
+        // 写回再读：段原文一字不差，清单不变
+        let out = crate::manifest_kdl::write(&m);
+        assert_eq!(
+            PluginManifest::parse_kdl_with_sections(&out, &names).unwrap(),
+            m
+        );
+        assert!(
+            out.ends_with(&format!("{}\n", m.section("site").unwrap())),
+            "{out}"
+        );
+        // 没有段的清单，写出时不会多出段
+        let plain = crate::manifest_kdl::write(&PluginManifest::parse_kdl(KDL).unwrap());
+        assert!(PluginManifest::parse_kdl(&plain).is_ok(), "{plain}");
+        // 按文件名选写法的入口同样分认领与不认领
+        assert!(PluginManifest::parse_named("plugin.kdl", SITE).is_err());
+        assert_eq!(
+            PluginManifest::parse_named_with_sections("plugin.kdl", SITE, &names)
+                .unwrap()
+                .section("site"),
+            m.section("site")
+        );
+        // serde 往返
+        let json = serde_json::to_string(&m).unwrap();
+        assert_eq!(serde_json::from_str::<PluginManifest>(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn host_sections_reject_duplicates_and_toml() {
+        let names = vec!["site".to_string()];
+        let err = PluginManifest::parse_kdl_with_sections(
+            "id \"a\"\nname \"x\"\nsite \"1\"\nsite \"2\"\n",
+            &names,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("字段 site 写了两次") && err.contains("第 4 行"),
+            "{err}"
+        );
+        // TOML 写法带不了宿主段
+        let err = PluginManifest::parse(
+            "id = \"a\"\nname = \"x\"\n\n[[sections]]\nname = \"site\"\nsource = \"site {}\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("不支持宿主自定义段"), "{err}");
+        assert!(
+            PluginManifest::parse_named_with_sections(
+                "plugin.toml",
+                "id = \"a\"\nname = \"x\"\n",
+                &names
+            )
+            .is_ok()
+        );
     }
 }

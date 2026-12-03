@@ -102,6 +102,37 @@ max = 12
 label = "每行磁贴数"
 ```
 
+### 宿主自定义的清单段
+
+宿主可以在 `plugin.kdl` 顶层放自己的数据块，pluginkit 不解释它，只原样保存。宿主在描述文件里认领节点名，插件在清单里使用它：
+
+```toml
+# pluginkit-host.toml
+[[manifest_sections]]
+name = "site"
+```
+
+```kdl
+id "http-demo"
+name "HTTP 抓取演示"
+permissions "tasks" "net"
+
+site "main" {                // 宿主认领的顶层节点
+    kind "video"
+    fields {
+        title "标题"
+    }
+}
+```
+
+`install_host_descriptor` 之后，宿主装载、安装、验签解析清单时都认领这个名字，`host.manifest_of(id)` 拿到的清单里 `manifest.section("site")` 是这个节点的源码原文（从节点名到子节点块的 `}`，前导注释和换行不在内），宿主用自己的 KDL 解析器读它，报错带真实的行号。三条规则：
+
+- **只认领的名字**：没在 `[[manifest_sections]]` 里声明的顶层节点照旧报「未知字段」，写错名字不会悄悄放行；同一个名字写两次报「写了两次」；认领的名字不能和内置字段重名。
+- **原样保存**：节点的源码一字不动。`pluginkit-build pack` 出包时 KDL 清单里的段原样写回，签名盖住它。
+- **只有 KDL 写法**：`plugin.toml` 带不了清单段，写了 `[[sections]]` 直接报错。
+
+没有宿主在手时（打包、签发、静态工具），把段名传给带 `_with_sections` 的入口：`PluginManifest::parse_kdl_with_sections`、`parse_named_with_sections`、`read_dir_manifest_with_sections`、`sign_dir_with_sections`、`verify_dir_with_sections`、`pack_grain_zip_with_sections`。不带段名的同名函数一律不认领。
+
 ## 脚本能用什么
 
 每个权限对应一组函数，清单里申请了才存在：
