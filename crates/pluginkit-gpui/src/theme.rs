@@ -73,6 +73,9 @@ pub struct Theme {
     /// 像素数。脚本不给 `padding` 的容器照旧没有内边距，所以调这个档只
     /// 影响明确要了标准留白的插件界面。Card 的内边距（10.0）不在此档。
     pub padding: f32,
+    /// 标准外边距档：`vstack` / `hstack` 写 `"margin": true` 时四边各留的
+    /// 像素数，规则同 `padding`。
+    pub margin: f32,
 }
 
 impl Default for Theme {
@@ -105,6 +108,7 @@ impl Theme {
             gap: 4.0,
             gap_lg: 8.0,
             padding: 8.0,
+            margin: 8.0,
         }
     }
 
@@ -189,6 +193,7 @@ mod tests {
         assert_eq!(t.gap, 4.0); // List / Select 行距
         assert_eq!(t.gap_lg, 8.0); // Grid / Scroll 降级堆叠
         assert_eq!(t.padding, 8.0); // stack 的 padding: true（新档位，无迁移前字面量）
+        assert_eq!(t.margin, 8.0); // stack 的 margin: true（新档位，无迁移前字面量）
         // 字体注入点缺省关闭（跟随宿主默认——与迁移前行为一致）
         assert_eq!(t.font_family, None);
     }
@@ -215,6 +220,7 @@ mod tests {
         assert_eq!(light.gap, dark.gap);
         assert_eq!(light.gap_lg, dark.gap_lg);
         assert_eq!(light.padding, dark.padding);
+        assert_eq!(light.margin, dark.margin);
     }
 
     /// 派生色 compose 与迁移前调用点的手拼结果逐一相等。

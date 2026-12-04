@@ -39,3 +39,12 @@ notify = "9"
 # 门面背后的 gpui-pre 开 test-support，TestAppContext/VisualTestContext
 # 经 gpui_kit 的 glob 重导出（gpui_kit::*）使用。
 gpui-pre = { version = "0.3.15", features = ["test-support"] }
+# 快照测试（tests/snapshots.rs）的离屏渲染：无头渲染器 current_headless_renderer
+# 在 gpui_platform 的 test-support 里，经 gpui_kit::platform 取用；image 只用来存 PNG。
+gpui-pre-platform = { version = "0.3.15", features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# 快照测试要在主线程上创建真实平台，所以不用测试框架；没带 --ignored 时它自己跳过
+[[test]]
+name = "snapshots"
+harness = false

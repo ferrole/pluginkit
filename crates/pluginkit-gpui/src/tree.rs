@@ -95,20 +95,21 @@ impl UiJustify {
     }
 }
 
-/// 容器的内边距（`vstack` / `hstack` 的 `padding`）。
+/// 容器的留白：`vstack` / `hstack` 的内边距（`padding`）或外边距（`margin`）。
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum UiPadding {
-    /// 宿主主题的标准留白（脚本写 `true`，具体多少由宿主的 `Theme::padding` 定）。
+pub enum UiSpacing {
+    /// 宿主主题的标准值（脚本写 `true`；内边距看 `Theme::padding`，外边距看
+    /// `Theme::margin`）。
     Theme,
     /// 脚本给的像素数。
     Px(f32),
 }
 
-impl UiPadding {
-    /// 这一层实际用的内边距（px）；`theme_padding` 是宿主主题的标准留白。
-    pub fn px(&self, theme_padding: f32) -> f32 {
+impl UiSpacing {
+    /// 实际用的像素数；`theme_value` 是宿主主题里对应的标准值。
+    pub fn px(&self, theme_value: f32) -> f32 {
         match self {
-            Self::Theme => theme_padding,
+            Self::Theme => theme_value,
             Self::Px(px) => *px,
         }
     }
@@ -124,7 +125,9 @@ pub enum UiNode {
         /// 主轴（垂直）分布：start/center/end/between，缺省 start（历史行为）。
         justify: Option<UiJustify>,
         /// 四边内边距。None = 没有（历史行为）。
-        padding: Option<UiPadding>,
+        padding: Option<UiSpacing>,
+        /// 四边外边距。None = 没有（历史行为）。
+        margin: Option<UiSpacing>,
         children: Vec<UiNode>,
     },
     HStack {
@@ -136,7 +139,9 @@ pub enum UiNode {
         /// 主轴放不下时换行（flex_wrap）——自然宽 item 的 chips 行用。
         wrap: bool,
         /// 四边内边距。None = 没有（历史行为）。
-        padding: Option<UiPadding>,
+        padding: Option<UiSpacing>,
+        /// 四边外边距。None = 没有（历史行为）。
+        margin: Option<UiSpacing>,
         children: Vec<UiNode>,
     },
     Text {
@@ -469,22 +474,29 @@ fn parse_node(v: &Value, path: &str) -> Result<UiNode, TreeError> {
                     }
                 },
             };
-            let padding = match map.get("padding") {
-                None | Some(Value::Bool(false)) | Some(Value::Null) => None,
-                Some(Value::Bool(true)) => Some(UiPadding::Theme),
-                Some(v) if v.is_number() => {
-                    Some(UiPadding::Px(v.as_f64().unwrap_or_default() as f32))
-                }
-                Some(_) => {
-                    return Err(err("padding 只接受像素数或 true（宿主的标准留白）", path));
+            // padding / margin：像素数，或 true 表示宿主主题的标准值
+            let spacing = |key: &str| -> Result<Option<UiSpacing>, TreeError> {
+                match map.get(key) {
+                    None | Some(Value::Bool(false)) | Some(Value::Null) => Ok(None),
+                    Some(Value::Bool(true)) => Ok(Some(UiSpacing::Theme)),
+                    Some(v) if v.is_number() => {
+                        Ok(Some(UiSpacing::Px(v.as_f64().unwrap_or_default() as f32)))
+                    }
+                    Some(_) => Err(err(
+                        &format!("{key} 只接受像素数或 true（宿主的标准值）"),
+                        path,
+                    )),
                 }
             };
+            let padding = spacing("padding")?;
+            let margin = spacing("margin")?;
             if ty == "vstack" {
                 Ok(UiNode::VStack {
                     gap,
                     align,
                     justify,
                     padding,
+                    margin,
                     children: kids,
                 })
             } else {
@@ -494,6 +506,7 @@ fn parse_node(v: &Value, path: &str) -> Result<UiNode, TreeError> {
                     justify,
                     wrap: map.get("wrap").and_then(Value::as_bool).unwrap_or(false),
                     padding,
+                    margin,
                     children: kids,
                 })
             }
@@ -910,6 +923,7 @@ mod tests {
                 justify: None,
                 wrap: false,
                 padding: None,
+                margin: None,
                 children: vec![
                     UiNode::Button {
                         id: "go".into(),
@@ -1054,7 +1068,7 @@ mod tests {
         assert!(matches!(
             node,
             UiNode::VStack {
-                padding: Some(UiPadding::Px(12.0)),
+                padding: Some(UiSpacing::Px(12.0)),
                 ..
             }
         ));
@@ -1063,7 +1077,7 @@ mod tests {
         assert!(matches!(
             node,
             UiNode::HStack {
-                padding: Some(UiPadding::Theme),
+                padding: Some(UiSpacing::Theme),
                 ..
             }
         ));
@@ -1075,8 +1089,37 @@ mod tests {
         let err =
             parse_tree(&json!({ "type": "vstack", "padding": "12", "children": [] })).unwrap_err();
         assert!(err.message.contains("padding"), "{err:?}");
-        assert_eq!(UiPadding::Theme.px(24.0), 24.0);
-        assert_eq!(UiPadding::Px(3.0).px(24.0), 3.0);
+        assert_eq!(UiSpacing::Theme.px(24.0), 24.0);
+        assert_eq!(UiSpacing::Px(3.0).px(24.0), 3.0);
+
+        // stack.margin：取值规则与 padding 相同。
+        let node = parse_tree(&json!({ "type": "hstack", "margin": 20, "children": [] })).unwrap();
+        assert!(matches!(
+            node,
+            UiNode::HStack {
+                margin: Some(UiSpacing::Px(20.0)),
+                ..
+            }
+        ));
+        let node =
+            parse_tree(&json!({ "type": "vstack", "margin": true, "padding": 4, "children": [] }))
+                .unwrap();
+        assert!(matches!(
+            node,
+            UiNode::VStack {
+                margin: Some(UiSpacing::Theme),
+                padding: Some(UiSpacing::Px(4.0)),
+                ..
+            }
+        ));
+        for raw in [json!(null), json!(false)] {
+            let node =
+                parse_tree(&json!({ "type": "vstack", "margin": raw, "children": [] })).unwrap();
+            assert!(matches!(node, UiNode::VStack { margin: None, .. }));
+        }
+        let err =
+            parse_tree(&json!({ "type": "vstack", "margin": "20", "children": [] })).unwrap_err();
+        assert!(err.message.contains("margin"), "{err:?}");
 
         // v1.5：stack.justify（主轴分布）。
         for (raw, want) in [

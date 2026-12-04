@@ -859,6 +859,7 @@ mod stack_padding {
             };
             div()
                 .size_full()
+                .debug_selector(|| "spacing-root".to_string())
                 .child(render_node(&self.tree, &sink, &self.theme, &mut nav, None))
         }
     }
@@ -868,7 +869,14 @@ mod stack_padding {
     }
 
     /// 画一棵「容器包一个 id 为 probe 的 item」，返回 item 左上角相对容器的偏移。
-    fn offset(kind: &str, padding: Option<Value>, theme: Theme) -> (f32, f32) {
+    fn offset(kind: &str, padding: Option<Value>, theme: Theme) -> (f32, f32, f32) {
+        let attrs: Vec<(&str, Value)> = padding.map(|p| vec![("padding", p)]).unwrap_or_default();
+        offset_with(kind, &attrs, theme)
+    }
+
+    /// 同上，容器的属性由 `attrs` 给。返回（内容离容器左边的距离，离上边的
+    /// 距离，离右边的距离）：右边也要量，撑满宽度的容器加外边距时会往右溢出。
+    fn offset_with(kind: &str, attrs: &[(&str, Value)], theme: Theme) -> (f32, f32, f32) {
         let mut cx = TestAppContext::single();
         let mut node = json!({
             "type": kind,
@@ -877,8 +885,8 @@ mod stack_padding {
                 { "type": "item", "id": "probe", "children": [ { "type": "text", "text": "探针" } ] }
             ]
         });
-        if let Some(padding) = padding {
-            node["padding"] = padding;
+        for (key, value) in attrs {
+            node[*key] = value.clone();
         }
         let handle = cx.add_window(|_, _| ThemedProbe {
             tree: tree_from_json(node),
@@ -888,18 +896,22 @@ mod stack_padding {
         visual.update(|window, cx| {
             let _ = window.draw(cx);
         });
-        let origin = visual
+        let probe = visual
             .debug_bounds("ui-item-probe")
-            .expect("探针 item 应可定位")
-            .origin;
-        (origin.x.into(), origin.y.into())
+            .expect("探针 item 应可定位");
+        let root = visual.debug_bounds("spacing-root").expect("根应可定位");
+        (
+            f32::from(probe.origin.x - root.origin.x),
+            f32::from(probe.origin.y - root.origin.y),
+            f32::from(root.right() - probe.right()),
+        )
     }
 
-    fn assert_offset(actual: (f32, f32), want: f32) {
+    fn assert_offset(actual: (f32, f32, f32), want: f32) {
         let close = |a: f32, b: f32| (a - b).abs() < 0.01;
         assert!(
-            close(actual.0, want) && close(actual.1, want),
-            "四边应各留 {want}px，实际偏移 {actual:?}"
+            close(actual.0, want) && close(actual.1, want) && close(actual.2, want),
+            "左、上、右应各留 {want}px，实际（左, 上, 右）= {actual:?}"
         );
     }
 
@@ -932,6 +944,52 @@ mod stack_padding {
                 None,
                 Theme {
                     padding: 24.0,
+                    ..Theme::default()
+                },
+            ),
+            0.0,
+        );
+    }
+
+    #[test]
+    fn margin_offsets_the_stack_without_overflowing_and_adds_to_padding() {
+        for kind in ["vstack", "hstack"] {
+            // 缺省、false、null：与从前一样没有
+            for margin in [None, Some(json!(false)), Some(json!(null))] {
+                let attrs: Vec<(&str, Value)> =
+                    margin.map(|m| vec![("margin", m)]).unwrap_or_default();
+                assert_offset(offset_with(kind, &attrs, Theme::default()), 0.0);
+            }
+            assert_offset(
+                offset_with(kind, &[("margin", json!(20))], Theme::default()),
+                20.0,
+            );
+        }
+        // 宿主把标准外边距定成 24：写 true 的容器跟着变
+        let roomy = Theme {
+            margin: 24.0,
+            ..Theme::default()
+        };
+        assert_offset(
+            offset_with("vstack", &[("margin", json!(true))], roomy.clone()),
+            24.0,
+        );
+        // 和内边距叠加：内容离容器外沿 = 外边距 + 内边距
+        assert_offset(
+            offset_with(
+                "hstack",
+                &[("margin", json!(true)), ("padding", json!(6))],
+                roomy,
+            ),
+            30.0,
+        );
+        // 没要外边距的容器不受宿主调档影响
+        assert_offset(
+            offset_with(
+                "vstack",
+                &[],
+                Theme {
+                    margin: 24.0,
                     ..Theme::default()
                 },
             ),

@@ -29,7 +29,7 @@ The full documentation below is in Chinese.
 | 宿主私有 | `x_` 前缀的任意类型名，由宿主登记的渲染闭包处理 |
 
 - 可交互的控件必须带 `id`，事件靠它定位。
-- `vstack` / `hstack` 可以带 `padding`：数字是四边各留的像素数，`true` 表示用宿主主题的标准留白（`Theme.padding`，缺省 8）。不写就没有内边距。宿主改 `Theme.padding` 就能统一调整所有要了标准留白的插件界面，脚本自己给数字的以脚本为准。`margin` 没有对应的属性，兄弟之间的间距用 `gap`。
+- `vstack` / `hstack` 可以带 `padding`（内边距）和 `margin`（外边距）：数字是四边各留的像素数，`true` 表示用宿主主题的标准值（`Theme.padding`、`Theme.margin`，缺省都是 8）。不写、`false`、`null` 都是没有，已有的插件界面不变。宿主改这两个档就能统一调整所有要了标准值的插件界面，脚本自己给数字的以脚本为准。容器自己没有背景，单看一个容器时两者观感相同；挨着别的容器时，`padding` 让内容往里缩，`margin` 让整个容器和邻居隔开。
 - 未知的 `type` 算插件错误：面板原位显示错误信息，也写进插件日志，`error_for` 可以取到。
 - 渲染函数在熔断窗口内出错达到阈值（默认 60 秒内 5 次），只有这个面板、modal 或页面熔断：原位显示「已熔断」，不再执行脚本，同插件的其他界面和命令照常。宿主用 `PluginHost::clear_tripped` 让它重试。
 - 控件事件回投给所在面板、modal 或页面**归属的插件**用 `register_hook("ui_event", …)` 登记的函数，别的插件收不到。参数是 `#{ panel, control, kind: #{ kind, value }, data }`：`panel` 是所在面板、modal 或页面的 id，`control` 是控件 id，`kind.kind` 是 `"Click"`、`"Toggle"`、`"Change"` 或 `"Slide"`，后三种在 `kind.value` 里带新值；控件声明了 `data` 属性时原样带回。

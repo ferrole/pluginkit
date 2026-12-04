@@ -19,7 +19,9 @@ use gpui_kit::{
 
 use crate::dock::DockAction;
 use crate::theme::Theme;
-use crate::tree::{ButtonKind, UiAlign, UiEvent, UiEventKind, UiJustify, UiNode, UiObjectFit};
+use crate::tree::{
+    ButtonKind, UiAlign, UiEvent, UiEventKind, UiJustify, UiNode, UiObjectFit, UiSpacing,
+};
 
 /// 实现 `UiEventTarget` 的宿主视图：sink 事件最终落到这个回调。
 /// 实现里通常做：`bridge.dispatch_standard(ev, cx)`（`ui_event` 按界面归属
@@ -353,6 +355,29 @@ pub(crate) fn custom_placeholder(ty: &str, reason: &str, theme: &Theme) -> gpui_
         .into_any_element()
 }
 
+/// 套上脚本声明的内边距；没声明就不设，布局与从前相同。
+fn padded(el: gpui_kit::Div, padding: Option<UiSpacing>, theme: &Theme) -> gpui_kit::Div {
+    match padding {
+        Some(padding) => el.p(px(padding.px(theme.padding))),
+        None => el,
+    }
+}
+
+/// 套上脚本声明的外边距：用一层透明容器的 padding 来留，而不是 `.m()`。
+/// 容器自己是撑满宽度的，再直接加 margin 就成了「100% 宽 + 两侧外边距」，
+/// 右边溢出父容器。容器没有背景和描边，外包一层的观感和外边距相同。没声明
+/// 就不包。
+fn margined(el: gpui_kit::Div, margin: Option<UiSpacing>, theme: &Theme) -> gpui_kit::AnyElement {
+    match margin {
+        Some(margin) => div()
+            .w_full()
+            .p(px(margin.px(theme.margin)))
+            .child(el)
+            .into_any_element(),
+        None => el.into_any_element(),
+    }
+}
+
 /// 容器节点（VStack/HStack/List/Grid）的公共构建。render_node 与
 /// bridge.render_controlled 两棵递归共用，`child` 闭包决定子节点递归
 /// 入口（桥接层要拦 Input/Slider，纯渲染器直接递归自身）。闭包第二参
@@ -371,16 +396,18 @@ pub(crate) fn build_container(
             justify,
             wrap,
             padding,
+            margin,
             ..
         } => {
             // w_full：stack 根按容器宽拉伸——滚动容器里不约束宽度的
             // max-content 布局会横向溢出面板（拖拽 resize 场景必现）。
             // 交叉轴对齐（v1.4）缺省居中（历史行为）；主轴分布（v1.5）
             // 缺省 start（历史行为）。wrap → flex_wrap（自然宽 item）。
-            let mut row = div().flex().flex_row().gap(px(*gap)).w_full();
-            if let Some(padding) = padding {
-                row = row.p(px(padding.px(theme.padding)));
-            }
+            let mut row = padded(
+                div().flex().flex_row().gap(px(*gap)).w_full(),
+                *padding,
+                theme,
+            );
             row = match align {
                 Some(UiAlign::Start) => row.items_start(),
                 Some(UiAlign::End) => row.items_end(),
@@ -398,20 +425,22 @@ pub(crate) fn build_container(
             for c in children {
                 row = row.child(child(c, None));
             }
-            row.into_any_element()
+            margined(row, *margin, theme)
         }
         UiNode::VStack {
             gap,
             align,
             justify,
             padding,
+            margin,
             ..
         } => {
             // 同上：交叉轴（水平）缺省拉伸；主轴（垂直）缺省 start。
-            let mut col = div().flex().flex_col().gap(px(*gap)).w_full();
-            if let Some(padding) = padding {
-                col = col.p(px(padding.px(theme.padding)));
-            }
+            let mut col = padded(
+                div().flex().flex_col().gap(px(*gap)).w_full(),
+                *padding,
+                theme,
+            );
             col = match align {
                 Some(UiAlign::Start) => col.items_start(),
                 Some(UiAlign::Center) => col.items_center(),
@@ -427,7 +456,7 @@ pub(crate) fn build_container(
             for c in children {
                 col = col.child(child(c, None));
             }
-            col.into_any_element()
+            margined(col, *margin, theme)
         }
         UiNode::List { children } => {
             // 行距走 Theme.gap 档（原字面量 4.0）

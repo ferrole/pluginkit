@@ -224,7 +224,8 @@
 | 17 UI 协议独立成 crate | 未开始 | 等确定要支持多前端再动 |
 | 七、较小的几处 | 大部分已做 | 见下文「较小的几处：第二批」；本地化和无障碍元数据未做，要先定方案 |
 | 工具链：pluginkit-build 独立成 crate | 已做 | 见下文「pluginkit-build 拆成独立 crate」；错误类型仍是 `String`，check 的各项结论只有文字 |
-| 容器的内边距 | 已做 | 见下文「容器的内边距」；只有四边同值的 `padding`，没有 `margin` |
+| 容器的留白 | 已做 | 见下文「容器的内边距与外边距」；只有四边同值，没有分边写法 |
+| 无头截图快照 | 已做 | 见下文「无头截图快照」；只出图给人看，不做像素比对 |
 | 宿主界面里的扩展点 | 已做 | 见下文「宿主界面里的扩展点」；贡献只能按登记顺序排，渲染函数无参 |
 | 八、工程问题 | 宿主专属内容已移出 | 见下文「宿主专属内容移出核心」；`redb`、`zip` 仍是必选依赖，MSRV 跟随 GPUI，域分离串未动 |
 
@@ -603,14 +604,24 @@ schema 的取舍：
 
 没做的部分：错误类型仍是 `String`（文字就是命令行打印的那句），没有按子命令分错误种类；`check` 的各项结论只有文字，不带位置（文件、行号）或问题种类，宿主要按种类筛选只能自己匹配文字；`pluginkit-build` 这个 crate 还没有 README。
 
-### 容器的内边距
+### 容器的内边距与外边距
 
-- `vstack` / `hstack` 新增 `padding`：数字是四边各留的像素数；`true` 表示用宿主主题的标准留白；不写、`false`、`null` 都是没有内边距，已有的插件界面不变。
-- 宿主经 `Theme.padding` 配置标准留白（缺省 8），`set_theme` 换主题即生效。它只影响写了 `"padding": true` 的容器，脚本给了数字的以脚本为准。
-- `UiNode::VStack` / `HStack` 多了 `padding: Option<UiPadding>` 字段，`UiPadding::px(主题留白)` 给出实际像素数；渲染在 `render::build_container` 里做，面板、modal、页面和纯渲染器路径共用。没有内边距时不调 `.p()`，布局与从前逐像素相同。
-- 无头窗口测试量了子元素的实际位置：数字按像素偏移，`true` 跟着主题走。
+- `vstack` / `hstack` 新增 `padding` 和 `margin`：数字是四边各留的像素数；`true` 表示用宿主主题的标准值；不写、`false`、`null` 都是没有，已有的插件界面不变。两者可以同时写，叠加。
+- 宿主经 `Theme.padding`、`Theme.margin` 配置标准值（缺省都是 8），`set_theme` 换主题即生效。它们只影响写了 `true` 的容器，脚本给了数字的以脚本为准。
+- `UiNode::VStack` / `HStack` 多了 `padding`、`margin` 两个字段，类型是 `Option<UiSpacing>`，`UiSpacing::px(主题值)` 给出实际像素数；渲染在 `render::build_container` 里做，面板、modal、页面和纯渲染器路径共用。没有声明的那一种不设，布局与从前逐像素相同。
+- `margin` 不是直接 `.m()`：容器是撑满宽度的，再加外边距就成了「100% 宽 + 两侧外边距」，右边溢出父容器（第一版就是这样，数值测试只量了左上角没发现，是无头截图看出来的）。现在外包一层透明容器、用它的 padding 留外边距，宽度自动扣掉两侧留白。
+- 无头窗口测试量了内容离容器左、上、右三边的距离：数字按像素留，`true` 跟着主题走，两者叠加时相加。
 
-没做的部分：只有四边同值，没有分边写法和 `margin`；`card` 的内边距（10）仍是写死的；`list` / `grid` / `scroll` 和面板根节点没有 `padding`；负数和不合理的值不校验（与 `gap` 一致）。
+没做的部分：只有四边同值，没有分边写法；`card` 的内边距（10）仍是写死的；`list` / `grid` / `scroll` 和面板根节点没有 `padding` / `margin`；负数和不合理的值不校验（与 `gap` 一致）。
+
+### 无头截图快照
+
+- `tests/snapshots.rs` 用 GPUI 的离屏渲染器在无头窗口里画出来、存成 PNG，不开可见窗口：`cargo test -p pluginkit-gpui --test snapshots -- --ignored`，图片写到 `$PLUGINKIT_SNAPSHOT_DIR`（缺省在系统临时目录下）。现有的两张是容器的留白和宿主界面里的扩展点。
+- 它关掉了测试框架（`harness = false`）：真实平台必须在主线程上创建，框架会把每个测试放到各自的线程里。没带 `--ignored` 时它自己跳过，平时的 `cargo test` 不出图。
+- 做法、用的接口都和 gpui-kit 自己的渲染测试一致：`HeadlessAppContext::with_platform` 加 `platform::current_headless_renderer`。为此给 `pluginkit-gpui` 加了两个 dev-dependency：`gpui-pre-platform`（开 `test-support`，无头渲染器在里面）和 `image`（只开 `png`，存图用）；两个都已在 `Cargo.lock` 里，没有引入新版本。
+- 只出图给人看，不做像素比对。
+
+没做的部分：没有基线图和像素差异比对；快照只在 macOS 的 Metal 上跑过。
 
 ### 宿主界面里的扩展点
 
