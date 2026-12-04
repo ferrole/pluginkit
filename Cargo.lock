@@ -6016,7 +6016,7 @@ dependencies = [
 
 [[package]]
 name = "pluginkit"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -6038,7 +6038,7 @@ dependencies = [
 
 [[package]]
 name = "pluginkit-gpui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",

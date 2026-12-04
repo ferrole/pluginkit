@@ -19,7 +19,7 @@ categories = ["gui"]
 tray = ["dep:tray-icon"]
 
 [dependencies]
-pluginkit = { path = "../pluginkit", version = "0.2.0" }
+pluginkit = { path = "../pluginkit", version = "0.2.1" }
 anyhow = "1"
 # 日志面板时间列（本地时区 HH:MM:SS）
 chrono = "0.4"
