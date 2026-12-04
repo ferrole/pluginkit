@@ -78,16 +78,26 @@ impl<V: UiEventTarget> Sink<V> {
         data: Option<serde_json::Value>,
         cx: &mut App,
     ) {
-        let ev = UiEvent {
+        let Some(view) = self.view.upgrade() else {
+            return; // 面板所在窗口已关闭
+        };
+        let ev = self.event(control, kind, data);
+        view.update(cx, |target, cx| target.on_ui_event(ev, cx));
+    }
+
+    /// 在宿主视图自己的更新里回投事件用：那里不能再 update 同一个视图（GPUI 报重复租用）。
+    pub fn event(
+        &self,
+        control: impl Into<String>,
+        kind: UiEventKind,
+        data: Option<serde_json::Value>,
+    ) -> UiEvent {
+        UiEvent {
             panel: self.panel.clone(),
             control: control.into(),
             kind,
             data,
-        };
-        let Some(view) = self.view.upgrade() else {
-            return; // 面板所在窗口已关闭
-        };
-        view.update(cx, |target, cx| target.on_ui_event(ev, cx));
+        }
     }
 }
 

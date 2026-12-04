@@ -213,12 +213,11 @@ impl LogsView {
             slot @ None => {
                 let entity = cx.new(|cx| InputState::new(window, cx).placeholder("搜索…"));
                 let sub = cx.subscribe(&entity, {
-                    let view = view.clone();
                     let this = self.clone();
                     move |_this, entity, event: &InputEvent, cx| {
                         if matches!(event, InputEvent::Change) {
                             *this.inner.search.borrow_mut() = entity.read(cx).value().to_string();
-                            view.update(cx, |_, cx| cx.notify());
+                            cx.notify();
                         }
                     }
                 });

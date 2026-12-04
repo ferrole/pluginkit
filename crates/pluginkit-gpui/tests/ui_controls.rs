@@ -17,8 +17,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    Context, InteractiveElement, IntoElement, Modifiers, ParentElement, Render, Styled,
-    TestAppContext, VisualContext, VisualTestContext, Window, div, point, px,
+    Context, InteractiveElement, IntoElement, Modifiers, MouseButton, ParentElement, Render,
+    Styled, TestAppContext, VisualContext, VisualTestContext, Window, div, point, px,
 };
 use pluginkit::{BreakerConfig, PluginHost, SandboxPolicy};
 use pluginkit_gpui::NavActivate;
@@ -617,6 +617,81 @@ fn tabs_click_switches_locally_and_emits_change() {
     assert!(
         visual.debug_bounds("ui-item-only-overview").is_none(),
         "切走后原 tab 的内容不应再渲染（树初值不应冲回激活态）"
+    );
+}
+
+/// 输入类控件的值变化经订阅回投。订阅回调跑在宿主视图自己的更新里，
+/// 回投不能再 update 同一个视图——GPUI 报重复租用，宿主进程直接崩。
+#[test]
+fn typing_in_input_and_text_area_emits_change() {
+    let mut cx = TestAppContext::single();
+    cx.update(gpui_kit::init);
+    let events: EventLog = Rc::new(RefCell::new(Vec::new()));
+    let (mut visual, _nav_log) = bridge_probe_window(
+        &mut cx,
+        r#"#{ type: "vstack", gap: 8, children: [
+            #{ type: "input", id: "name", placeholder: "名称" },
+            #{ type: "text_area", id: "notes", rows: 3, placeholder: "备注" },
+        ] }"#,
+        events.clone(),
+    );
+    visual.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    for (selector, typed) in [("ui-input-main-name", "a"), ("ui-textarea-main-notes", "b")] {
+        let bounds = visual.debug_bounds(selector).expect("输入控件应可定位");
+        visual.simulate_click(bounds.center(), Modifiers::none());
+        visual.simulate_input(typed);
+    }
+
+    let got = events.borrow();
+    let seen: Vec<(&str, &UiEventKind)> =
+        got.iter().map(|e| (e.control.as_str(), &e.kind)).collect();
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [("name", UiEventKind::Change(a)), ("notes", UiEventKind::Change(b))] if a == "a" && b == "b"
+        ),
+        "输入一个字符各应回投一次 Change：{got:?}"
+    );
+    assert!(
+        got.iter().all(|e| e.panel == "main" && e.data.is_none()),
+        "{got:?}"
+    );
+}
+
+/// 滑杆拖动回投 Slide，同上走订阅路径。
+#[test]
+fn dragging_slider_emits_slide() {
+    let mut cx = TestAppContext::single();
+    cx.update(gpui_kit::init);
+    let events: EventLog = Rc::new(RefCell::new(Vec::new()));
+    let (mut visual, _nav_log) = bridge_probe_window(
+        &mut cx,
+        r#"#{ type: "slider", id: "volume", value: 20, min: 0, max: 100 }"#,
+        events.clone(),
+    );
+    visual.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    let bounds = visual
+        .debug_bounds("ui-slider-main-volume")
+        .expect("滑杆应可定位");
+    let y = bounds.center().y;
+    let start = point(bounds.left() + px(4.0), y);
+    visual.simulate_mouse_move(start, None, Modifiers::none());
+    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_move(bounds.center(), MouseButton::Left, Modifiers::none());
+    visual.simulate_mouse_up(bounds.center(), MouseButton::Left, Modifiers::none());
+
+    let got = events.borrow();
+    assert!(!got.is_empty(), "拖动滑杆应回投 Slide：{got:?}");
+    assert!(
+        got.iter().all(|e| {
+            e.control == "volume"
+                && matches!(&e.kind, UiEventKind::Slide(v) if (0.0..=100.0).contains(v))
+        }),
+        "{got:?}"
     );
 }
 

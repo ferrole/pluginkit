@@ -228,6 +228,7 @@
 | 无头截图快照 | 已做 | 见下文「无头截图快照」；只出图给人看，不做像素比对 |
 | 宿主界面里的扩展点 | 已做 | 见下文「宿主界面里的扩展点」；贡献只能按登记顺序排，渲染函数无参 |
 | 八、工程问题 | 宿主专属内容已移出 | 见下文「宿主专属内容移出核心」；`redb`、`zip` 仍是必选依赖，MSRV 跟随 GPUI，域分离串未动 |
+| 修复：订阅回投重复租用宿主视图 | 已做 | 见下文「订阅回投不再重复租用宿主视图」；`Sink::emit` 自己不检测重入 |
 
 ### 已做的部分对宿主的行为变化
 
@@ -253,6 +254,11 @@
 - 装载结束时对内存状态做一次上限检查，对所有插件生效（之前只在定义了 `plugin_init` 时查）。
 - 清单写了 `host` 的插件在 id 不符的宿主上装载、安装都被拒，错误是 `PluginError::HostMismatch`。
 - 结构体多了字段，用字面量构造的宿主要补：`HookEvent.permission`、`CallStats.queue_time`；`TaskKind` 不再实现 `Eq`；`LogRing` 从公开的类型别名变成内部结构。
+
+0.3.1：
+
+- 在插件的 `input`、`text_area` 里打字、拖 `slider` 不再让宿主崩溃。之前只要渲染插件界面的视图就是 `UiEventTarget` 本身（`render_panel` 等的 `V` 是宿主的主视图），做这三个动作就报 `cannot update <视图> while it is already being updated`；插件日志视图的搜索框同理。
+- `render::Sink` 多了公开方法 `event`；`input`、`slider`、`text_area` 外面多了一层撑满宽度的 div，带 `debug_selector`：`ui-input-<面板 id>-<控件 id>`、`ui-slider-…`、`ui-textarea-…`。
 
 ### 命名空间：第一批
 
@@ -633,3 +639,11 @@ schema 的取舍：
 - 示例 `plugin_demo` 跟着更新：宿主登记种类 `home_card`，主内容区放一个带标题的扩展点，主题的标准留白定成 12；`demo-tools` 注入一张计数卡片（`padding: 12`）并在左区面板用 `padding: true`，`bad-plugin` 注入一条会出错的，演示只占自己的位置。
 
 没做的部分：贡献只能按登记顺序排，没有排序键、分组或去重；渲染函数无参，`opts` 不传进去；扩展点自己不发布导航登记表，宿主要在同一帧末尾调 `publish_nav_items`；每条贡献不能单独设成不滚动或自带标题。
+
+### 订阅回投不再重复租用宿主视图
+
+- 原因：`input`、`slider`、`text_area` 的值变化是 `Context<V>::subscribe` 订阅的，回调跑在宿主视图自己的更新里；回调里的 `Sink::emit` 又对同一个视图 `update` 一次。GPUI 不允许嵌套租用，进程当场崩。
+- 修法：订阅回调直接把事件交给手上的 `&mut V`，事件由新增的 `Sink::event(control, kind, data)` 拼出来。`Sink::emit`、`emit_with_data`、`notify` 不变，点击回调照旧用它们：点击回调不在视图的更新里。插件日志视图（`LogsView::render`）的搜索框订阅同样改成直接 `cx.notify()`。
+- 回归测试在 `tests/ui_controls.rs`：无头窗口里点中输入框后真的输入字符、拖动滑杆，断言回投的事件。把 input 那处改回旧写法，测试报的正是上面那句重复租用。
+
+没做的部分：`Sink::emit` 自己不检测重入，宿主在别的订阅回调或监听器里调它仍会重复租用；日志搜索框没有测试（它没有定位用的选择器）；三类控件外面包一层前后的像素没有比对，现有快照不含这三类控件。

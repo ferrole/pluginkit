@@ -1008,14 +1008,20 @@ impl UiBridge {
                     let sink = sink.clone();
                     let ctl = id.clone();
                     // InputEvent::Change 是单元变体，值从实体读
-                    cx.subscribe(entity, move |_this, entity, event: &InputEvent, cx| {
+                    cx.subscribe(entity, move |this, entity, event: &InputEvent, cx| {
                         if matches!(event, InputEvent::Change) {
                             let text = entity.read(cx).value().to_string();
-                            sink.emit(ctl.clone(), UiEventKind::Change(text), cx);
+                            let ev = sink.event(ctl.clone(), UiEventKind::Change(text), None);
+                            this.on_ui_event(ev, cx);
                         }
                     })
                 });
-                let el = Input::new(entity).w_full().into_any_element();
+                let ds = format!("ui-input-{}-{id}", sink.panel);
+                let el = div()
+                    .w_full()
+                    .debug_selector(move || ds.clone())
+                    .child(Input::new(entity).w_full())
+                    .into_any_element();
                 if focused {
                     crate::render::focus_overlay(el, theme)
                 } else {
@@ -1120,13 +1126,20 @@ impl UiBridge {
                 self.subs.entry(sub_key).or_insert_with(|| {
                     let sink = sink.clone();
                     let ctl = id.clone();
-                    cx.subscribe(entity, move |_this, _e, event: &SliderEvent, cx| {
+                    cx.subscribe(entity, move |this, _e, event: &SliderEvent, cx| {
                         if let SliderEvent::Change(v) = event {
-                            sink.emit(ctl.clone(), UiEventKind::Slide(v.end() as f64), cx);
+                            let ev =
+                                sink.event(ctl.clone(), UiEventKind::Slide(v.end() as f64), None);
+                            this.on_ui_event(ev, cx);
                         }
                     })
                 });
-                let el = Slider::new(entity).w_full().into_any_element();
+                let ds = format!("ui-slider-{}-{id}", sink.panel);
+                let el = div()
+                    .w_full()
+                    .debug_selector(move || ds.clone())
+                    .child(Slider::new(entity).w_full())
+                    .into_any_element();
                 if focused {
                     crate::render::focus_overlay(el, theme)
                 } else {
@@ -1281,18 +1294,25 @@ impl UiBridge {
                     let sink = sink.clone();
                     let ctl = id.clone();
                     // InputEvent::Change 是单元变体，值从实体读（与 input 同源）
-                    cx.subscribe(entity, move |_this, entity, event: &InputEvent, cx| {
+                    cx.subscribe(entity, move |this, entity, event: &InputEvent, cx| {
                         if matches!(event, InputEvent::Change) {
                             let text = entity.read(cx).value().to_string();
-                            sink.emit(ctl.clone(), UiEventKind::Change(text), cx);
+                            let ev = sink.event(ctl.clone(), UiEventKind::Change(text), None);
+                            this.on_ui_event(ev, cx);
                         }
                     })
                 });
                 // rows → 高度：行高约 20px + 上下内边距 12px（组件几何近似；
                 // rows 已在解析层钳 2..=12，高度上界可控不撑爆面板）
-                Textarea::new(entity)
-                    .h(px(*rows as f32 * 20.0 + 12.0))
+                let ds = format!("ui-textarea-{}-{id}", sink.panel);
+                div()
                     .w_full()
+                    .debug_selector(move || ds.clone())
+                    .child(
+                        Textarea::new(entity)
+                            .h(px(*rows as f32 * 20.0 + 12.0))
+                            .w_full(),
+                    )
                     .into_any_element()
             }
             UiNode::ChipRow {
