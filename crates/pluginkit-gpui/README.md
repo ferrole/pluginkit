@@ -9,8 +9,8 @@
 
 ```toml
 [dependencies]
-pluginkit = "0.2"
-pluginkit-gpui = "0.2"  # add features = ["tray"] for the system-tray bridge
+pluginkit = "0.3"
+pluginkit-gpui = "0.3"  # add features = ["tray"] for the system-tray bridge
 ```
 
 The full documentation below is in Chinese.
@@ -220,7 +220,7 @@ cargo test -p pluginkit-gpui
 
 ## 依赖
 
-依赖 `pluginkit` 和 [gpui-kit](https://crates.io/crates/gpui-kit) 0.9，控件用 gpui-kit 的组件渲染，`gpui_kit::*` 就是 GPUI。`Theme` 是本 crate 自己的配色结构体，经 `UiBridge::new` 或 `set_theme` 注入。
+依赖 `pluginkit` 和 [gpui-kit](https://crates.io/crates/gpui-kit) 0.12，控件用 gpui-kit 的组件渲染，`gpui_kit::*` 就是 GPUI。`Theme` 是本 crate 自己的配色结构体，经 `UiBridge::new` 或 `set_theme` 注入。
 
 脚本里的 `ui_toast`、`ui_open_modal`、`ui_refresh` 走 pluginkit 的 `UiDelegate`，要宿主自己实现并 `set_ui_delegate`，这个 crate 不代劳。toast 按钮点击用 `host.call_hook_to(plugin_id, "toast_action", …)` 回投，不要广播。
 

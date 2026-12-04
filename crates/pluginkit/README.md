@@ -10,9 +10,9 @@
 
 ```toml
 [dependencies]
-pluginkit = "0.2"
+pluginkit = "0.3"
 # Optional feature (enabled by default): `http` (HttpTaskRunner via rhai-httpx)
-# pluginkit = { version = "0.2", default-features = false }
+# pluginkit = { version = "0.3", default-features = false }
 ```
 
 The full documentation below is in Chinese.
