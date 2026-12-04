@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "README.md"
 description = "Authoring and management tools for pluginkit: scaffolding, pre-load checks, grain compilation, signing, packaging, install and listing, usable as a library or from the command line"
 keywords = ["plugin", "plugins", "rhai", "build", "cli"]
 
