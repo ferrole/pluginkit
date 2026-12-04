@@ -32,9 +32,13 @@ const PLUGINS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/plugins
 /// 安装包投递目录：丢入 *.zip 即安装（在线安装演示），装完移入 installed/。
 const INBOX_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/plugins-inbox");
 
-/// 示例宿主主题（roadmap §4.2）：默认 = 迁移前渲染层字面量（Theme::dark）。
+/// 示例宿主主题（roadmap §4.2）：在默认主题上把标准留白定成 12——插件容器
+/// 写 "padding": true 时用这个值，宿主改这里就统一改了。
 /// Theme 含 Option<String> 不能 const，用 LazyLock 静态。
-static THEME: std::sync::LazyLock<Theme> = std::sync::LazyLock::new(Theme::default);
+static THEME: std::sync::LazyLock<Theme> = std::sync::LazyLock::new(|| Theme {
+    padding: 12.0,
+    ..Theme::default()
+});
 
 fn hairline() -> gpui_kit::Rgba {
     rgba(THEME.hairline_rgba())
@@ -113,7 +117,7 @@ fn load_all(host: &mut PluginHost) -> Vec<(String, PathBuf)> {
 impl AppView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
-        let mut bridge = UiBridge::new(host, Theme::default());
+        let mut bridge = UiBridge::new(host, THEME.clone());
         bridge.host.set_task_runner(Arc::new(FakeFetch));
         // 事件泵内建（roadmap §4.3）：opener/closer 各注册一个闭包即可，
         // OpenModal / __close / modal_closed / ui_event 转投全在桥内。
@@ -153,6 +157,10 @@ impl AppView {
                 )
             }),
         );
+        // 宿主界面里的扩展点：种类要先于插件加载登记，插件在 plugin_init
+        // 里用 register_extension("home_card", …) 登记自己的卡片；主内容区
+        // render 里的 render_extension_point("home_card") 把它们排出来。
+        bridge.host.register_extension_kind("home_card", "panel");
         let loaded = load_all(&mut bridge.host);
 
         // 插件菜单键位（roadmap §4.6，宿主 opt-in）：按 path 配键，桥在
@@ -607,28 +615,54 @@ impl Render for AppView {
         let panels = self.bridge.panels();
         // 插件日志 → 面板缓冲（devtools P1-C）
         self.logs.push(self.bridge.host.take_logs());
-        // 宿主主内容（center）：真实应用这里是库页/播放器；demo 用占位。
+        // 宿主主内容（center）：真实应用这里是库页/播放器；demo 放宿主自己的
+        // 标题 + 一块扩展点。扩展点先于 render_docked 渲染：它登记的可聚焦
+        // 控件由 render_docked 结尾统一发布到手柄导航。
+        let cards = self.bridge.render_extension_point("home_card", window, cx);
         let center = div()
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(8.0))
             .flex_1()
             .min_h_0()
             .child(
                 div()
-                    .text_size(px(13.0))
-                    .text_color(rgb(THEME.text_muted))
-                    .child("宿主主内容区（center）"),
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .pt(px(16.0))
+                    .pb(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(THEME.text_muted))
+                            .child("宿主主内容区（center）"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(THEME.text_muted))
+                            .child(
+                                "插件面板按 register_panel 的 zone 停靠在四周，可拖拽分隔条 / 收起 / 重开",
+                            ),
+                    ),
             )
             .child(
+                // 放进高度受限的容器，扩展点才会滚动
                 div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(THEME.text_muted))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(12.0))
+                    .pb(px(12.0))
                     .child(
-                        "插件面板按 register_panel 的 zone 停靠在四周，可拖拽分隔条 / 收起 / 重开",
-                    ),
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(THEME.text_muted))
+                            .child("宿主界面里的扩展点 home_card（插件注入的卡片，可滚动）"),
+                    )
+                    .child(div().flex_1().min_h_0().child(cards)),
             )
             .into_any_element();
         // 插件面板停靠壳：左/右/底三区，尺寸与开合在 self.dock

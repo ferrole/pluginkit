@@ -216,7 +216,7 @@ cargo run -p pluginkit-gpui --example plugin_demo --features tray
 cargo test -p pluginkit-gpui
 ```
 
-示例宿主 `plugin_demo` 自带两个插件：`demo-tools` 是全控件交互面板，`bad-plugin` 故意出错，演示错误占位和熔断。测试使用 GPUI 无头测试窗口绘制并注入真实的鼠标事件，面向 macOS，其他平台没有验证过。
+示例宿主 `plugin_demo` 自带两个插件：`demo-tools` 是全控件交互面板，`bad-plugin` 故意出错，演示错误占位和熔断。宿主的主内容区里放了一个扩展点 `home_card`：`demo-tools` 往里注入一张计数卡片（`padding: 12`），`bad-plugin` 注入的那条出错，只占它自己的位置；`demo-tools` 的左区面板用了 `padding: true`，留白跟宿主主题走（示例里定为 12）。测试使用 GPUI 无头测试窗口绘制并注入真实的鼠标事件，面向 macOS，其他平台没有验证过。
 
 ## 依赖
 

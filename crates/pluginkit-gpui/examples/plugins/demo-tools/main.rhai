@@ -16,6 +16,9 @@ fn plugin_init() {
     register_menu("插件注入/计数器/加 10", "add10");
     register_modal("settings", "工具设置", "render_settings");
     register_page("counter-page", "计数器（整页视图）", "render_counter_page");
+    // 宿主界面里的扩展点：宿主登记了种类 home_card，主内容区放了一块
+    // render_extension_point("home_card")，登记到这个种类的卡片按顺序排进去。
+    register_extension("home_card", "counter", "render_card", #{ title: "计数器" });
     storage_set("count", 0);
     storage_set("auto", false);
     storage_set("volume", 30);
@@ -121,13 +124,30 @@ fn render_about() {
 }
 
 // 左区停靠面板：验证标题条 chevron 贴 dock 边（左）。
+// padding: true = 四边留宿主主题的标准留白（宿主在 Theme.padding 里定）。
 fn render_quick() {
     #{
-        type: "vstack", gap: 8,
+        type: "vstack", gap: 8, padding: true,
         children: [
             #{ type: "text", text: "快捷操作", strong: true },
             #{ type: "button", id: "inc", label: "计数 +1" },
             #{ type: "text", text: "（左区演示面板）", muted: true },
+        ],
+    };
+}
+
+// 注入宿主主内容区扩展点（home_card）的卡片：渲染函数无参，返回一棵描述树。
+// padding: 12 = 四边各留 12px，脚本自己定，不看宿主主题。
+// 这里的控件事件同样回投 ui_event，ev.panel 是 "home_card/demo-tools/counter"。
+fn render_card() {
+    #{
+        type: "vstack", gap: 8, padding: 12,
+        children: [
+            #{ type: "text", text: "插件卡片 · 计数器", strong: true },
+            #{ type: "hstack", gap: 8, children: [
+                #{ type: "text", text: "计数：" + storage_get("count") },
+                #{ type: "button", id: "card-inc", label: "+1", kind: "primary" },
+            ]},
         ],
     };
 }
@@ -211,6 +231,8 @@ fn on_ui_event(ev) {
             bump(1);
         } else if ctl == "page-reset" {
             do_reset();
+        } else if ctl == "card-inc" {
+            bump(1);
         } else if ctl.sub_string(0, 5) == "pick-" {
             // item 点击：data 原样回投（不再从 id 反解业务上下文）
             storage_set("picked", ev.data.label);
