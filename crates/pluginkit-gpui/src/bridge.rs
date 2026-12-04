@@ -543,6 +543,112 @@ impl UiBridge {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> Result<gpui_kit::AnyElement, String> {
+        let ScrolledFn { id, kind, .. } = f;
+        let content = self.render_fn_tree(f, window, cx)?;
+        // 内容包滚动约束：插件内容高度不可控（如预览候选列表），溢出
+        // 面边界会画出容器之外。
+        Ok(self.in_scroll_area(&format!("{kind}:{id}"), content))
+    }
+
+    /// `content` 包进一个滚动区（滚动句柄按 `key` 跨帧保持，Scrollbar 是
+    /// 兄弟 overlay）。元素 id 由 `key` 派生：`modal:x` → `modal-scroll-x`。
+    fn in_scroll_area(&mut self, key: &str, content: gpui_kit::AnyElement) -> gpui_kit::AnyElement {
+        let scroll = self.scrolls.entry(key.to_string()).or_default().clone();
+        // 滚动区 + Scrollbar 兄弟 overlay（anyemu 惯例）。scroller 显式
+        // flex_col + flex_1 约束高度（缺省 taffy 主轴是 row，不约束高度
+        // 的话内容撑开容器，overflow 永远不产生——实测滚动失效）。
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id(SharedString::from(key.replace(':', "-scroll-")))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .child(content),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::new(&scroll)
+                        .axis(ScrollbarAxis::Vertical)
+                        .viewport_from_layout(),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// 渲染宿主界面里的一个扩展点：插件用 `register_extension(kind, …)`
+    /// 登记到这个种类的贡献，按登记顺序从上到下排起来，整体是一个滚动区
+    /// （放进高度受限的容器才会滚，同面板）。返回的元素放进宿主自己界面的
+    /// 任意位置。没有登记时是空元素，不占地方。
+    ///
+    /// 每条贡献的渲染函数无参调用，出错只在那一条的位置显示原因并写进
+    /// 插件日志，连错只熔断这一条。它的控件事件照常回投 `ui_event`，
+    /// `panel` 是 `<种类>/<插件 id>/<登记 id>`。导航登记表不在这里发布：
+    /// 宿主在同一帧的末尾调 `publish_nav_items`（同页面、modal）。
+    pub fn render_extension_point<V: UiEventTarget>(
+        &mut self,
+        kind: &str,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> gpui_kit::AnyElement {
+        let entries = self.host.extensions_of(kind);
+        if entries.is_empty() {
+            return div().into_any_element();
+        }
+        let mut stack = div()
+            .flex()
+            .flex_col()
+            .gap(px(self.theme().gap_lg))
+            .w_full();
+        for (index, entry) in entries.into_iter().enumerate() {
+            let id = if entry.id.is_empty() {
+                format!("#{index}")
+            } else {
+                entry.id.clone()
+            };
+            let key = format!("{kind}/{}/{id}", entry.plugin_id);
+            let content = self.render_fn_tree(
+                ScrolledFn {
+                    plugin_id: &entry.plugin_id,
+                    fn_name: &entry.fn_name,
+                    args: &[],
+                    id: &key,
+                    kind: "扩展点",
+                },
+                window,
+                cx,
+            );
+            stack = stack.child(match content {
+                Ok(content) => content,
+                Err(err) => {
+                    let theme = self.theme();
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(theme.danger))
+                        .child(format!("⚠ 扩展点 {key} 出错: {err}"))
+                        .into_any_element()
+                }
+            });
+        }
+        self.in_scroll_area(&format!("ext:{kind}"), stack.into_any_element())
+    }
+
+    /// 按 [`ScrolledFn`] 定位：调插件函数取描述树并渲染（Input/Slider
+    /// 拦截），不包滚动。modal、page 和扩展点共用。
+    fn render_fn_tree<V: UiEventTarget>(
+        &mut self,
+        f: ScrolledFn<'_>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> Result<gpui_kit::AnyElement, String> {
         let ScrolledFn {
             plugin_id,
             fn_name: open_fn,
@@ -606,41 +712,7 @@ impl UiBridge {
             window,
             cx,
         );
-        // 内容包滚动约束：插件内容高度不可控（如预览候选列表），溢出
-        // 面边界会画出容器之外。
-        let scroll = self
-            .scrolls
-            .entry(format!("{kind}:{id}"))
-            .or_default()
-            .clone();
-        // 滚动区 + Scrollbar 兄弟 overlay（anyemu 惯例）。scroller 显式
-        // flex_col + flex_1 约束高度（缺省 taffy 主轴是 row，不约束高度
-        // 的话内容撑开容器，overflow 永远不产生——实测滚动失效）。
-        Ok(div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                div()
-                    .id(SharedString::from(format!("{kind}-scroll-{id}")))
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&scroll)
-                    .child(content),
-            )
-            .child(
-                div().absolute().inset_0().child(
-                    Scrollbar::new(&scroll)
-                        .axis(ScrollbarAxis::Vertical)
-                        .viewport_from_layout(),
-                ),
-            )
-            .into_any_element())
+        Ok(content)
     }
 
     /// 渲染一棵宿主自管的描述树（宿主已 parse_tree、可能还做了缓存——

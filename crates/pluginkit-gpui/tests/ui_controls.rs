@@ -939,3 +939,127 @@ mod stack_padding {
         );
     }
 }
+
+/// 宿主界面里的扩展点：`render_extension_point(kind)` 把插件登记到这个种类
+/// 的贡献按登记顺序排进一个滚动区；一条出错只占它自己的位置。
+mod extension_point {
+    use super::*;
+
+    struct ExtProbe {
+        bridge: UiBridge,
+        events: EventLog,
+        /// 置位后下一帧渲染前让插件撤销 advanced 那条登记。
+        remove_advanced: Rc<std::cell::Cell<bool>>,
+    }
+
+    impl Render for ExtProbe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if self.remove_advanced.replace(false) {
+                self.bridge
+                    .host
+                    .call_plugin_fn("ext-demo", "remove_advanced", &[])
+                    .unwrap();
+            }
+            let settings = self
+                .bridge
+                .render_extension_point("settings_section", window, cx);
+            // 没有插件登记的种类：空元素，不该在宿主布局里占地方
+            let nobody = self.bridge.render_extension_point("nobody", window, cx);
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(div().size_full().child(settings)),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "empty-slot".to_string())
+                        .child(nobody),
+                )
+        }
+    }
+
+    impl UiEventTarget for ExtProbe {
+        fn on_ui_event(&mut self, ev: UiEvent, cx: &mut Context<Self>) {
+            self.bridge.dispatch_standard(ev.clone(), cx);
+            self.events.borrow_mut().push(ev);
+        }
+    }
+
+    #[test]
+    fn extension_point_stacks_contributions_and_isolates_failures() {
+        let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
+        host.register_extension_kind("settings_section", "panel");
+        host.load_source(
+            "id = \"ext-demo\"\nname = \"ext demo\"\npermissions = [\"panel\"]\n",
+            r#"
+fn plugin_init() {
+    register_extension("settings_section", "general", "render_general", #{});
+    register_extension("settings_section", "broken", "render_broken", #{});
+    register_extension("settings_section", "advanced", "render_advanced", #{});
+}
+fn render_general() {
+    #{ type: "item", id: "general-item", children: [ #{ type: "text", text: "通用" } ] }
+}
+fn render_broken() { throw "boom"; }
+fn render_advanced() {
+    #{ type: "item", id: "advanced-item", children: [ #{ type: "text", text: "高级" } ] }
+}
+fn remove_advanced() { unregister_extension("settings_section", "advanced"); }
+"#,
+        )
+        .expect("加载测试插件");
+        let events: EventLog = Rc::new(RefCell::new(Vec::new()));
+        let remove_advanced = Rc::new(std::cell::Cell::new(false));
+        let bridge = UiBridge::new(host, Theme::default());
+
+        let mut cx = TestAppContext::single();
+        let handle = cx.add_window(|_, _| ExtProbe {
+            bridge,
+            events: events.clone(),
+            remove_advanced: remove_advanced.clone(),
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), &cx);
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+
+        // 按登记顺序从上到下；出错的那条不留控件，也不拖累前后的
+        let general = visual
+            .debug_bounds("ui-item-general-item")
+            .expect("第一条贡献应在帧上");
+        let advanced = visual
+            .debug_bounds("ui-item-advanced-item")
+            .expect("出错那条之后的贡献照常渲染");
+        assert!(
+            general.origin.y < advanced.origin.y,
+            "{general:?} {advanced:?}"
+        );
+        // 没有登记的扩展点高度为 0
+        let empty = visual.debug_bounds("empty-slot").expect("空槽应可定位");
+        assert_eq!(f32::from(empty.size.height), 0.0, "{empty:?}");
+
+        // 贡献里的控件事件照常回投，panel 指明是哪个扩展点的哪一条
+        visual.simulate_click(general.center(), Modifiers::none());
+        let got = events.borrow();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].panel, "settings_section/ext-demo/general");
+        assert_eq!(got[0].control, "general-item");
+        drop(got);
+
+        // 插件撤销登记后，下一帧就没有这一条
+        remove_advanced.set(true);
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            visual.debug_bounds("ui-item-advanced-item").is_none(),
+            "撤销的登记不应再渲染"
+        );
+        assert!(visual.debug_bounds("ui-item-general-item").is_some());
+    }
+}

@@ -158,6 +158,7 @@ let content = render_docked(
 | `render_panel(panel, zone, window, cx)` | 渲染单个面板，整面板是一个滚动区 |
 | `render_docked(bridge, state, panels, logs, center, window, cx)` | 左、右、底三区停靠壳；尺寸和开合记在 `PanelDockState`，可以用 `to_json` / `from_json` 持久化 |
 | `render_modal`、`render_page` | 渲染插件声明的 modal 和整页视图，返回 `Result` |
+| `render_extension_point(kind, window, cx)` | 宿主界面里的扩展点：把插件登记到这个种类的贡献排进一个滚动区，见下文 |
 | `set_node_renderer(ty, renderer)` | 登记 `x_*` 私有控件的渲染闭包 |
 | `set_modal_opener`、`set_modal_closer` | 打开 modal 前的确认、关闭后的收尾，都可以不设 |
 | `open_modals`、`close_modal` | 读当前打开的 modal 栈、主动关闭 |
@@ -167,6 +168,27 @@ let content = render_docked(
 | `forget_plugin(plugin_id)` | 插件卸载或停用后调用，清掉它留下的控件状态 |
 | `set_render_timeout` | 渲染调用单独的墙钟时间片；不设就用 `SandboxPolicy::call_timeout` |
 | `Theme::default()`、`dark()`、`light()`，`set_theme` | 配色、圆角和间距档位，含 `padding`（容器写 `"padding": true` 时用的标准留白）；不绑定主题库，换主题不用重建桥 |
+
+### 宿主界面里的扩展点
+
+停靠区之外，宿主可以做自己界面里的扩展点，让插件往里注入内容。宿主先登记一个扩展点种类（写在 `pluginkit-host.toml` 的 `[[extension_kinds]]` 里，或调 `register_extension_kind`），插件在 `plugin_init` 里登记自己的贡献：
+
+```rhai
+register_extension("settings_section", "general", "render_general", #{});
+//                                   种类              登记 id   渲染函数    opts
+```
+
+宿主把返回的元素放进自己界面的任意位置，放在高度受限的容器里才会滚动：
+
+```rust,ignore
+div().flex_1().min_h_0().child(self.bridge.render_extension_point("settings_section", window, cx))
+```
+
+- 贡献按登记顺序从上到下排列，整个扩展点是一个滚动区。没有插件登记时返回空元素，不占地方。
+- 每条贡献的渲染函数无参调用，返回一棵描述树。出错只在那一条的位置显示原因并写进插件日志，连错只熔断这一条，其余照常。
+- 贡献里的控件事件照常回投 `ui_event`，`panel` 是 `<种类>/<插件 id>/<登记 id>`。
+- 导航登记表不在这里发布：宿主在同一帧的末尾调 `publish_nav_items`（同页面、modal）。
+- `opts` 只在登记时按种类的 schema 校验，渲染时不会传给函数；要给渲染函数带数据，把数据写进插件自己的存储，或直接用 `render_scrolled_fn` 指定函数和入参。
 
 ## 托盘：`tray` feature
 
