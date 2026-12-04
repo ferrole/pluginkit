@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/pluginkit", "crates/pluginkit-gpui"]
+members = ["crates/pluginkit", "crates/pluginkit-build", "crates/pluginkit-gpui"]
 
 [workspace.package]
 version = "0.2.1"
 edition = "2024"
-# 两个 crate 统一 1.98：pluginkit-gpui 依赖的 GPUI 那一组不声明最低版本，
+# 三个 crate 统一 1.98：pluginkit-gpui 依赖的 GPUI 那一组不声明最低版本，
 # 1.98 是实测它能编过的最低版本（1.97 不行）；升级 gpui-kit 后要重测。
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"

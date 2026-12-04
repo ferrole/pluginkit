@@ -6037,6 +6037,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pluginkit-build"
+version = "0.2.1"
+dependencies = [
+ "ed25519-dalek",
+ "pluginkit",
+ "rand_core 0.6.4",
+ "rhai",
+ "serde_json",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "pluginkit-gpui"
 version = "0.2.1"
 dependencies = [

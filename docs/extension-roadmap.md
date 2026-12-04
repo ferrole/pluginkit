@@ -223,6 +223,7 @@
 | 16 运行时抽象 | 未开始 | 等确定要支持多运行时再动 |
 | 17 UI 协议独立成 crate | 未开始 | 等确定要支持多前端再动 |
 | 七、较小的几处 | 大部分已做 | 见下文「较小的几处：第二批」；本地化和无障碍元数据未做，要先定方案 |
+| 工具链：pluginkit-build 独立成 crate | 已做 | 见下文「pluginkit-build 拆成独立 crate」；错误类型仍是 `String`，check 的各项结论只有文字 |
 | 八、工程问题 | 宿主专属内容已移出 | 见下文「宿主专属内容移出核心」；`redb`、`zip` 仍是必选依赖，MSRV 跟随 GPUI，域分离串未动 |
 
 ### 已做的部分对宿主的行为变化
@@ -588,3 +589,14 @@ schema 的取舍：
 - `pluginkit-build` 补了 `run`：`run <插件目录> [--call <函数> [json 参数…]] [--host <描述文件>]`，用默认策略装载，可选调一个函数，打印结果和插件日志。装载或调用失败时日志跟着错误一起出去。它没有宿主的能力（界面回调、任务执行器、授权集），依赖这些的插件在这里装载会失败，要那些的用 `cli_run` 示例。
 
 没做的部分：公钥 id、角色和吊销列表；安装来源抽成 trait；索引文件；回滚要进程活着才做得到。
+
+### pluginkit-build 拆成独立 crate
+
+- `pluginkit-build` 从 `pluginkit` 的 bin（原来的 `src/bin/pluginkit-build.rs`）拆成 `crates/pluginkit-build`，lib 加同名 bin。逻辑都在 lib 里并返回结构化的结果，宿主可以直接调；bin 只留参数解析、打印，以及旗标本身的校验（`--signed` 要配 `--trusted-key`、hex 格式、缺参数）。
+- 子命令与库函数的对应：`new` → `new_plugin`（返回 id 和生成的清单文件名），`check` → `check`（返回 `CheckReport`，每项是带通过 / 警告 / 失败三级的 `CheckItem`；插件的问题都记在报告里，不作为错误返回），`grain` → `compile_grain`，`pack` → `pack_dir`，`keygen` → `keygen`，`install` → `install`（返回落盘后的清单，和覆盖安装时的 `PermissionDiff`），`list` → `list_installed`（每个插件的清单和签名状态），`run` → `run`（输出行和失败原因分开给出）。`sign` 直接用 `pluginkit::sign::sign_dir`。
+- 命令行的输出和退出码不变，只有一处：`run` 失败时，错误后面跟着的是全部已有输出和日志（以前只有日志）。安装命令从 `cargo install pluginkit` 变成 `cargo install pluginkit-build`。
+- 三个 crate 同号。`just bump` 同时改 `pluginkit-build` 和 `pluginkit-gpui` 对 `pluginkit` 的版本要求；`just publish` 的顺序是 pluginkit → pluginkit-build → pluginkit-gpui，后两步共用带索引重试的 `publish-dependent`。依赖 pluginkit 的 crate 没法在 `publish-check` 里 dry-run：新版 pluginkit 要等 `publish-core` 之后才查得到。
+- `pluginkit-build` 用到的 pluginkit API（宿主 id 与版本、`extension_kinds`、`compare_versions` 等）是第二批新加的，还没发布。本地工作区走路径依赖不受影响；但下一次发布前要先 `just bump`，`pluginkit-build` 对 `pluginkit` 的版本要求跟着升到有这些 API 的版本。
+- `rand_core` 和 ed25519-dalek 的 `rand_core` feature 从 `pluginkit` 的依赖移到它的 dev-dependencies：只有 keygen 和测试要随机生成密钥。
+
+没做的部分：错误类型仍是 `String`（文字就是命令行打印的那句），没有按子命令分错误种类；`check` 的各项结论只有文字，不带位置（文件、行号）或问题种类，宿主要按种类筛选只能自己匹配文字；`pluginkit-build` 这个 crate 还没有 README。

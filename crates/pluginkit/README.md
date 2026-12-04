@@ -412,7 +412,9 @@ pluginkit-build run my-plugin --call some_fn '{"n": 3}'     # 装载插件目录
 
 `run` 用默认策略装载插件目录，`--call` 调一个插件函数（参数是 JSON），打印结果和插件日志；从插件目录向上找到宿主描述文件时一并登记。它没有宿主的能力（界面回调、任务执行器、授权集），依赖这些的插件在这里装载会失败，要那些的用仓库里的 `cli_run` 示例。
 
-`check` 逐项报告清单、权限拼写、面向的宿主、入口、脚本编译、签名和 `net_urls`，有不通过的项就返回非零退出码。密钥推荐放文件里走 `--key-file`，不进命令行。不想单独安装工具，可以在仓库里用 `cargo run -p pluginkit --bin pluginkit-build -- <子命令>`；`cargo install pluginkit` 会把 `pluginkit-build` 装进 cargo 的 bin 目录。
+`check` 逐项报告清单、权限拼写、面向的宿主、入口、脚本编译、签名和 `net_urls`，有不通过的项就返回非零退出码。密钥推荐放文件里走 `--key-file`，不进命令行。不想单独安装工具，可以在仓库里用 `cargo run -p pluginkit-build -- <子命令>`；`cargo install pluginkit-build` 把它装进 cargo 的 bin 目录。
+
+这些子命令的逻辑都在 `pluginkit-build` 这个 crate 的库里，宿主可以直接调，拿到的是结构化的结果：`check(插件目录, CheckOptions)` 返回逐项的 `CheckReport`（每项是通过、警告还是失败），`install` 返回落盘后的清单和覆盖安装时的权限差异，`list_installed` 返回每个插件的清单和签名状态，`new_plugin`、`compile_grain`、`pack_dir`、`keygen` 对应其余几个子命令。错误都是 `String`，文字就是命令行打印的那句。
 
 ## 线程模型
 

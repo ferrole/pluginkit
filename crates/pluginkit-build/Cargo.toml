@@ -1,0 +1,26 @@
+[package]
+name = "pluginkit-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Authoring and management tools for pluginkit: scaffolding, pre-load checks, grain compilation, signing, packaging, install and listing, usable as a library or from the command line"
+keywords = ["plugin", "plugins", "rhai", "build", "cli"]
+
+# 插件作者侧和安装侧的工具。逻辑都在 lib 里，返回结构化结果，宿主可以直接调；
+# 同名 bin 只是参数解析和打印。pack / sign / install_zip 的底层在 pluginkit。
+[dependencies]
+pluginkit = { path = "../pluginkit", version = "0.2.1" }
+# keygen 生成签发密钥（验签与用 seed 签发在 pluginkit::sign，不需要随机源）
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+# grain 编译器（源码 → 字节码）；feature 与 pluginkit 声明的取并集，这里是它用到的子集
+rhai = { version = "1", features = ["grain"] }
+# 函数表 sidecar 的序列化
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+zip = { version = "9.6.0", default-features = false, features = ["deflate"] }

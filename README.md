@@ -22,11 +22,12 @@ The full documentation below is in Chinese.
 
 pluginkit 是一套给 Rust 应用用的插件系统。插件用 Rhai 脚本写，在沙箱里运行；嵌入引擎的应用叫宿主，开放哪些能力、插件登记的内容怎么用，都由宿主决定。核心 crate 不依赖任何 GUI 框架，GPUI 的绑定单独放在 `pluginkit-gpui`。参考宿主是 anyemu。
 
-## 两个 crate
+## 三个 crate
 
 | crate | 作用 | 依赖 |
 | --- | --- | --- |
-| [`pluginkit`](crates/pluginkit) | 引擎核心：加载/卸载/热重载、扩展点注册表、权限与沙箱、错误熔断、存储、后台任务、grain 分发与 ed25519 签名，以及命令行工具 `pluginkit-build` | 可选 feature：`http`（[rhai-httpx](https://crates.io/crates/rhai-httpx)，默认开启）；其它 Rhai 包（如 [rhai-scraper](https://crates.io/crates/rhai-scraper)）由宿主经 `add_package` / `add_package_gated` 按需注册 |
+| [`pluginkit`](crates/pluginkit) | 引擎核心：加载/卸载/热重载、扩展点注册表、权限与沙箱、错误熔断、存储、后台任务、grain 分发与 ed25519 签名 | 可选 feature：`http`（[rhai-httpx](https://crates.io/crates/rhai-httpx)，默认开启）；其它 Rhai 包（如 [rhai-scraper](https://crates.io/crates/rhai-scraper)）由宿主经 `add_package` / `add_package_gated` 按需注册 |
+| [`pluginkit-build`](crates/pluginkit-build) | 插件工具：脚手架、加载前体检、grain 编译与打包、安装、列出和试运行。既是库，也带同名的命令行 `pluginkit-build` | `pluginkit` |
 | [`pluginkit-gpui`](crates/pluginkit-gpui) | GPUI 绑定：把插件产出的 UI 描述树渲染成 gpui 元素，把交互事件回投给插件；附带停靠布局、菜单、托盘和日志视图 | `pluginkit`、[gpui-kit](https://crates.io/crates/gpui-kit) 0.9 |
 
 ## 从 crates.io 使用
@@ -51,6 +52,24 @@ pluginkit = { version = "0.2", default-features = false }
 pluginkit-gpui = { version = "0.2", features = ["tray"] }
 ```
 
+要在宿主里直接做插件的加载前体检、安装和列出，加 `pluginkit-build`。它的逻辑都在库里，返回结构化的结果；命令行只是加上参数解析和打印：
+
+```toml
+pluginkit-build = "0.2"  # 插件工具：check / install / list_installed / new_plugin 等
+```
+
+```rust,ignore
+use pluginkit_build::{check, CheckOptions};
+
+let report = check(plugin_dir, CheckOptions::default());
+if report.has_errors() {
+    println!("{}", report.summary());
+}
+for item in &report.items {
+    println!("{item}");
+}
+```
+
 ## 最小示例
 
 宿主建一个 `PluginHost`，加载一个申请了 `commands` 权限的插件，再调用它注册的命令：
@@ -73,7 +92,7 @@ let v = host.call_command("hi", &[]).unwrap();
 assert_eq!(v, serde_json::json!("你好"));
 ```
 
-插件目录的布局、清单字段、脚本能用的函数、沙箱与签名，见 [pluginkit 的说明](crates/pluginkit)；描述树协议和 GPUI 接入步骤见 [pluginkit-gpui 的说明](crates/pluginkit-gpui)。
+插件目录的布局、清单字段、脚本能用的函数、沙箱与签名，见 [pluginkit 的说明](crates/pluginkit)；描述树协议和 GPUI 接入步骤见 [pluginkit-gpui 的说明](crates/pluginkit-gpui)；插件工具的各个函数见 [pluginkit-build](crates/pluginkit-build)。
 
 ## 开发与测试
 
@@ -81,6 +100,7 @@ assert_eq!(v, serde_json::json!("你好"));
 
 ```sh
 cargo test -p pluginkit
+cargo test -p pluginkit-build
 cargo test -p pluginkit-gpui
 cargo clippy --workspace --all-targets
 ```
@@ -103,7 +123,7 @@ cargo run -p pluginkit-gpui --example plugin_demo --features tray
 
 ## 最低 Rust 版本
 
-两个 crate 的 `rust-version` 都是 1.98。这个下限来自 `pluginkit-gpui` 的 GPUI 依赖，`pluginkit` 核心与它对齐。
+三个 crate 的 `rust-version` 都是 1.98。这个下限来自 `pluginkit-gpui` 的 GPUI 依赖，`pluginkit` 核心与它对齐。
 
 ## 许可
 
