@@ -107,7 +107,10 @@ fn error_codes_tell_timeout_limit_and_tripped_apart() {
     assert!(matches!(err, PluginError::Tripped { .. }), "实际: {err:?}");
     assert_eq!(err.code(), "tripped");
     // 插件的其余部分照常
-    assert_eq!(h.call_plugin_fn("limits", "fill", &[]).unwrap_err().code(), "limit.data");
+    assert_eq!(
+        h.call_plugin_fn("limits", "fill", &[]).unwrap_err().code(),
+        "limit.data"
+    );
 
     // 包装层取内层的码：目录里没有 plugin.toml
     let dir = tempfile::tempdir().unwrap();
@@ -182,11 +185,7 @@ thread_local! {
 struct FieldVisitor(Attrs);
 
 impl tracing::field::Visit for FieldVisitor {
-    fn record_debug(
-        &mut self,
-        field: &tracing::field::Field,
-        value: &dyn std::fmt::Debug,
-    ) {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         self.0.push((field.name(), format!("{value:?}")));
     }
 }
@@ -201,7 +200,9 @@ impl FieldVisitor {
 
 fn lock(state: &Arc<Mutex<Recorded>>) -> std::sync::MutexGuard<'_, Recorded> {
     // 测试断言失败时会在这个锁里 panic；不让中毒连带拖垮同进程的其他测试
-    state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl tracing::Subscriber for Recorder {
@@ -223,7 +224,9 @@ impl tracing::Subscriber for Recorder {
     fn event(&self, event: &tracing::Event<'_>) {
         let attrs = FieldVisitor::collect(|visitor| event.record(visitor));
         let current = ENTERED.with(|entered| entered.borrow().last().copied());
-        lock(&self.0).events.push((*event.metadata().level(), current, attrs));
+        lock(&self.0)
+            .events
+            .push((*event.metadata().level(), current, attrs));
     }
     fn enter(&self, id: &tracing::span::Id) {
         ENTERED.with(|entered| entered.borrow_mut().push(id.into_u64() as usize - 1));
@@ -279,13 +282,67 @@ fn each_call_is_one_tracing_span_with_its_error_code() {
         let (_, _, fields) = state
             .events
             .iter()
-            .find(|(level, parent, _)| {
-                *level == tracing::Level::DEBUG && *parent == Some(*index)
-            })
+            .find(|(level, parent, _)| *level == tracing::Level::DEBUG && *parent == Some(*index))
             .unwrap_or_else(|| panic!("span {index} 里没有收尾事件: {:?}", state.events));
         assert_eq!(field(fields, "code"), format!("\"{code}\""));
         assert!(field(fields, "elapsed_us").parse::<u64>().is_ok());
     }
+}
+
+/// 同一个渲染函数被两个界面共用：按扩展点看得出是哪个界面在出错。
+#[test]
+fn call_stats_are_kept_per_site_and_count_queue_time() {
+    let h = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
+    h.load_source(
+        "id = \"p\"\nname = \"p\"\npermissions = [\"commands\"]\n",
+        r#"
+fn slow() { let x = 0; for i in 0..100000 { x += i; } x; }
+"#,
+    )
+    .unwrap();
+    for _ in 0..3 {
+        h.call_plugin_fn_at("p", "面板 good", "slow", &[], None)
+            .unwrap();
+    }
+    let err = h
+        .call_plugin_fn_at("p", "面板 bad", "missing", &[], None)
+        .unwrap_err();
+    assert_eq!(err.code(), "fn_missing");
+
+    let stats = h.call_stats("p").unwrap();
+    // 按函数：slow 三次，missing 一次（函数不存在，不是运行错误，不计熔断）
+    assert_eq!(stats.functions["slow"].calls, 3);
+    assert_eq!(stats.functions["missing"].errors, 1);
+    // 按扩展点：good 的三次都成功；出错的是 bad 这个界面
+    let good = stats.sites["面板 good"];
+    assert_eq!((good.calls, good.errors), (3, 0));
+    let bad = stats.sites["面板 bad"];
+    assert_eq!((bad.calls, bad.errors, bad.failures), (1, 1, 0));
+    assert!(
+        !stats.sites.contains_key("slow"),
+        "不带归属的调用不进扩展点统计"
+    );
+    // 扩展点的时长包着脚本的时长
+    assert!(good.total_time >= stats.functions["slow"].total_time);
+
+    // 排队时间：另一个线程占着这个插件的执行锁时发起调用，要等它跑完
+    let h = Arc::new(h);
+    let (h1, h2) = (Arc::clone(&h), Arc::clone(&h));
+    let (started_tx, started_rx) = mpsc::channel();
+    let occupant = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        h1.call_plugin_fn("p", "slow", &[]).unwrap();
+    });
+    started_rx.recv().unwrap();
+    // 两个调用几乎同时开始、每个都要跑几毫秒：后拿到执行锁的那个一定排过队
+    let queued = std::thread::spawn(move || h2.call_plugin_fn("p", "slow", &[]).unwrap());
+    occupant.join().unwrap();
+    queued.join().unwrap();
+    let queue_time = h.call_stats("p").unwrap().functions["slow"].queue_time;
+    assert!(
+        queue_time > Duration::ZERO,
+        "第二次调用应排过队: {queue_time:?}"
+    );
 }
 
 #[test]
@@ -314,7 +371,10 @@ fn ping() { "pong"; }
     .unwrap();
 
     let err = h.call_command("grow", &[json!(40)]).unwrap_err();
-    assert!(matches!(err, PluginError::Limit { kind: "state", .. }), "实际: {err:?}");
+    assert!(
+        matches!(err, PluginError::Limit { kind: "state", .. }),
+        "实际: {err:?}"
+    );
     assert_eq!(err.code(), "limit.state");
     let grow = stat(&h, "grow");
     assert_eq!((grow.calls, grow.errors, grow.failures), (1, 1, 1));
@@ -357,14 +417,14 @@ fn stats_do_not_wait_for_in_flight_calls() {
     // 调用进行中：统计读得到，而且不排在它后面（在途的这次还没记上）
     let t0 = Instant::now();
     let stats = h.call_stats("p").unwrap();
-    assert!(t0.elapsed() < Duration::from_millis(100), "统计查询被在途调用挡住了");
+    assert!(
+        t0.elapsed() < Duration::from_millis(100),
+        "统计查询被在途调用挡住了"
+    );
     assert_eq!(stats.total().calls, 0);
     assert!(!stats.functions.contains_key("slow"));
 
-    assert_eq!(
-        caller.join().unwrap().unwrap(),
-        json!("done")
-    );
+    assert_eq!(caller.join().unwrap().unwrap(), json!("done"));
     assert_eq!(stat(&h, "slow").calls, 1);
     assert!(stat(&h, "slow").total_time >= Duration::from_millis(200));
 }
@@ -440,8 +500,5 @@ fn wake_fn_can_drain_events_while_a_plugin_call_is_in_progress() {
     // 装载事件已被取走：之后的回调只带新事件
     h.disable("p", "test").unwrap();
     let disabled = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(matches!(
-        disabled.as_slice(),
-        [HostEvent::Disabled { .. }]
-    ));
+    assert!(matches!(disabled.as_slice(), [HostEvent::Disabled { .. }]));
 }

@@ -87,7 +87,10 @@ pub fn read_dir_manifest_with_sections(
         path: path.clone(),
         msg: Box::new(e.into()),
     })?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
     let manifest =
         PluginManifest::parse_named_with_sections(name, &src, sections).map_err(|e| {
             PluginError::At {
@@ -125,6 +128,10 @@ pub enum ConfigType {
     String,
     /// 枚举：取值限定在 `options` 内。
     Enum,
+    /// 密钥（API key、令牌）：按字符串读写，不能有默认值，设置界面按密码
+    /// 框显示。值只经 [`crate::config::SecretStore`] 进出，宿主没注入时落在
+    /// 插件 KV 存储的保留前缀 `sec.` 下。
+    Secret,
 }
 
 /// 单个配置项声明（manifest `[[config]]`）。声明即文档：宿主据此做
@@ -169,6 +176,13 @@ pub struct ConfigItem {
     pub options: Vec<String>,
 }
 
+impl ConfigItem {
+    /// 这一项是不是密钥。
+    pub fn is_secret(&self) -> bool {
+        self.kind == ConfigType::Secret
+    }
+}
+
 /// 配置键合法字符：小写字母/数字/`_`（与插件 id 的差别是不收 `-`，
 /// 便于脚本里 `config.all.key` 式点路径留出空间）。
 fn valid_config_key(key: &str) -> bool {
@@ -206,6 +220,14 @@ fn validate_config(items: &[ConfigItem]) -> Result<(), PluginError> {
             )));
         }
         match it.kind {
+            ConfigType::Secret => {
+                if it.default.as_str().is_none_or(|d| !d.is_empty()) {
+                    return Err(PluginError::Manifest(format!(
+                        "config key {:?}: type=secret 不能有默认值（清单随插件分发，密钥只能由用户填）",
+                        it.key
+                    )));
+                }
+            }
             ConfigType::Bool => {
                 if it.default.as_bool().is_none() {
                     return Err(PluginError::Manifest(format!(
@@ -370,6 +392,14 @@ pub struct PluginManifest {
     /// 写了 `[[sections]]` 会被拒绝。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<ManifestSection>,
+    /// 这个插件面向的宿主：宿主在描述文件 `pluginkit-host.toml` 顶层声明的
+    /// `id`。写了的话，别的宿主装载、安装它时拒绝。缺省 = 任何宿主。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// 要求的最低宿主版本（`x.y.z`），要和 `host` 一起写。宿主描述文件没
+    /// 声明 `version` 时无法核对，只告警。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_host_version: Option<String>,
 }
 
 impl Default for PluginManifest {
@@ -387,6 +417,8 @@ impl Default for PluginManifest {
             author: String::new(),
             description: String::new(),
             sections: Vec::new(),
+            host: None,
+            min_host_version: None,
         }
     }
 }
@@ -457,6 +489,26 @@ impl PluginManifest {
         if self.entry.trim().is_empty() {
             return Err(PluginError::Manifest("缺少入口 entry".into()));
         }
+        // 面向哪个宿主：id 同插件 id 的字符规则；版本是 x.y.z，且离不开 host
+        if let Some(host) = &self.host
+            && !valid_id(host)
+        {
+            return Err(PluginError::Manifest(format!(
+                "host {host:?} 非法（需小写字母/数字/-/_，≤64 字符）"
+            )));
+        }
+        if let Some(min) = &self.min_host_version {
+            if self.host.is_none() {
+                return Err(PluginError::Manifest(
+                    "写了 min_host_version 但没写 host：最低宿主版本要和面向的宿主一起声明".into(),
+                ));
+            }
+            if version_parts(min).is_none() {
+                return Err(PluginError::Manifest(format!(
+                    "min_host_version {min:?} 不是 x.y.z 形式的版本号"
+                )));
+            }
+        }
         // 网络声明格式：安装前就拦下写错的模式，别等到运行期才报错。
         for pat in &self.net_urls {
             if let Err(e) = crate::net::validate_url_pattern(pat) {
@@ -510,6 +562,35 @@ impl PluginManifest {
     pub fn permission_set(&self) -> std::collections::HashSet<String> {
         self.permissions.iter().cloned().collect()
     }
+}
+
+/// 比较两个 `x.y.z` 版本号（逐段按数值比，段数少的补 0；`1.2` < `1.10`）。
+/// 预发布标签之类跟在后面的内容忽略。任一个不是这种形式返回 None。
+pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let a = version_parts(a)?;
+    let b = version_parts(b)?;
+    let width = a.len().max(b.len());
+    Some(
+        (0..width)
+            .map(|i| {
+                (
+                    a.get(i).copied().unwrap_or(0),
+                    b.get(i).copied().unwrap_or(0),
+                )
+            })
+            .find(|(x, y)| x != y)
+            .map_or(std::cmp::Ordering::Equal, |(x, y)| x.cmp(&y)),
+    )
+}
+
+/// `x.y.z` 的数值段。最多四段、每段非空，后面跟 `-` 或 `+` 的部分不要。
+fn version_parts(version: &str) -> Option<Vec<u64>> {
+    let core = version.split(['-', '+']).next()?;
+    let parts: Vec<u64> = core
+        .split('.')
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    (!parts.is_empty() && parts.len() <= 4).then_some(parts)
 }
 
 /// 两份清单的权限差异。插件升级时宿主据此决定要不要让用户重新确认：
@@ -575,6 +656,96 @@ permissions = ["ui", "net", "storage"]
         assert_eq!(m.id, "rom-scraper");
         assert_eq!(m.entry, "main.rhai");
         assert_eq!(m.permissions.len(), 3);
+    }
+
+    #[test]
+    fn host_and_minimum_version_are_validated_up_front() {
+        let ok = PluginManifest::parse_kdl(
+            "id \"a\"\nname \"x\"\nhost \"anyemu\"\nmin_host_version \"0.4.1\"\n",
+        )
+        .unwrap();
+        assert_eq!(ok.host.as_deref(), Some("anyemu"));
+        assert_eq!(ok.min_host_version.as_deref(), Some("0.4.1"));
+        // 写出再读回不变；没写这两个字段的清单写出时也不会多出来
+        assert_eq!(
+            PluginManifest::parse_kdl(&crate::manifest_kdl::write(&ok)).unwrap(),
+            ok
+        );
+        let plain = crate::manifest_kdl::write(&PluginManifest::parse_kdl(KDL).unwrap());
+        assert!(!plain.contains("host"), "{plain}");
+        // TOML 写法同名同义
+        let toml = PluginManifest::parse(
+            "id = \"a\"\nname = \"x\"\nhost = \"anyemu\"\nmin_host_version = \"0.4.1\"\n",
+        )
+        .unwrap();
+        assert_eq!(toml.host, ok.host);
+        assert_eq!(toml.min_host_version, ok.min_host_version);
+
+        let err = |src: &str| PluginManifest::parse_kdl(src).unwrap_err().to_string();
+        assert!(err("id \"a\"\nname \"x\"\nhost \"AnyEmu\"\n").contains("host \"AnyEmu\" 非法"));
+        assert!(err("id \"a\"\nname \"x\"\nmin_host_version \"0.4\"\n").contains("没写 host"));
+        assert!(
+            err("id \"a\"\nname \"x\"\nhost \"h\"\nmin_host_version \"0.4.x\"\n")
+                .contains("不是 x.y.z")
+        );
+    }
+
+    /// 每个 `config { … }` 块是一项，同 TOML 的 `[[config]]`：可以写多个。
+    #[test]
+    fn kdl_accepts_several_config_blocks() {
+        let src = r#"id "launcher"
+name "启动器"
+permissions "config"
+config {
+    key "columns"
+    type "int"
+    default 6
+}
+config {
+    key "show_badges"
+    type "bool"
+    default #true
+}
+"#;
+        let kdl = PluginManifest::parse_kdl(src).unwrap();
+        let toml = PluginManifest::parse(
+            "id = \"launcher\"\nname = \"启动器\"\npermissions = [\"config\"]\n\n[[config]]\nkey = \"columns\"\ntype = \"int\"\ndefault = 6\n\n[[config]]\nkey = \"show_badges\"\ntype = \"bool\"\ndefault = true\n",
+        )
+        .unwrap();
+        assert_eq!(kdl, toml);
+        assert_eq!(kdl.config.len(), 2);
+        assert_eq!(
+            PluginManifest::parse_kdl(&crate::manifest_kdl::write(&kdl)).unwrap(),
+            kdl
+        );
+        // 别的字段照旧不能写两遍
+        let err = PluginManifest::parse_kdl("id \"a\"\nname \"x\"\nname \"y\"\n").unwrap_err();
+        assert!(err.to_string().contains("字段 name 写了两次"));
+    }
+
+    #[test]
+    fn secret_config_items_round_trip_through_kdl() {
+        let src = "id \"a\"\nname \"x\"\npermissions \"config\"\nconfig {
+    key \"api_key\"\n    type \"secret\"\n    label \"API 密钥\"\n}\n";
+        let m = PluginManifest::parse_kdl(src).unwrap();
+        assert!(m.config[0].is_secret());
+        assert_eq!(m.config[0].default, toml::Value::String(String::new()));
+        let out = crate::manifest_kdl::write(&m);
+        assert!(out.contains("type \"secret\""), "{out}");
+        assert_eq!(PluginManifest::parse_kdl(&out).unwrap(), m);
+    }
+
+    #[test]
+    fn versions_compare_numerically_per_segment() {
+        use std::cmp::Ordering::*;
+        assert_eq!(compare_versions("0.4.1", "0.4.1"), Some(Equal));
+        assert_eq!(compare_versions("0.4", "0.4.0"), Some(Equal));
+        assert_eq!(compare_versions("0.4.10", "0.4.9"), Some(Greater));
+        assert_eq!(compare_versions("0.5.0-beta", "0.4.9"), Some(Greater));
+        assert_eq!(compare_versions("1.0", "0.9.9"), Some(Greater));
+        assert_eq!(compare_versions("x", "0.4"), None);
+        assert_eq!(compare_versions("", "0.4"), None);
+        assert_eq!(compare_versions("0..1", "0.4"), None);
     }
 
     #[test]
@@ -737,7 +908,9 @@ options = ["a", "b"]
         // 按文件名选写法
         assert_eq!(PluginManifest::parse_named("plugin.kdl", KDL).unwrap(), kdl);
         assert_eq!(
-            PluginManifest::parse_named("plugin.toml", "id = \"a\"\nname = \"x\"\n").unwrap().id,
+            PluginManifest::parse_named("plugin.toml", "id = \"a\"\nname = \"x\"\n")
+                .unwrap()
+                .id,
             "a"
         );
         // 缺省字段与 TOML 一致
@@ -775,15 +948,26 @@ config {
     fn reject_bad_kdl() {
         let err = |src: &str| PluginManifest::parse_kdl(src).unwrap_err().to_string();
         // 语法错误带行号
-        assert!(err("// 中文注释\nid \"a\"\nname =\n").contains("第 3 行"), "{}", err("// 中文注释\nid \"a\"\nname =\n"));
+        assert!(
+            err("// 中文注释\nid \"a\"\nname =\n").contains("第 3 行"),
+            "{}",
+            err("// 中文注释\nid \"a\"\nname =\n")
+        );
         assert!(err("id \"a\"\nname \"x\"\npermissons \"ui\"\n").contains("未知字段"));
         assert!(err("id \"a\"\nid \"b\"\nname \"x\"\n").contains("写了两次"));
         assert!(err("id \"a\"\nname \"x\"\napi_version \"1\"\n").contains("需要非负整数"));
         assert!(err("id \"a\"\nname \"x\"\npermissions \"ui\" 1\n").contains("字符串"));
         assert!(err("id \"a\"\nname\n").contains("缺值"));
         assert!(err("id \"a\"\nname \"x\" \"y\"\n").contains("只能有一个值"));
-        let config = |body: &str| format!("id \"a\"\nname \"x\"\npermissions \"config\"\nconfig {{\n{body}\n}}\n");
-        assert!(err(&config("    key \"n\"\n    type \"int\"\n    default 20\n    min 1\n    max 12")).contains("max"));
+        let config = |body: &str| {
+            format!("id \"a\"\nname \"x\"\npermissions \"config\"\nconfig {{\n{body}\n}}\n")
+        };
+        assert!(
+            err(&config(
+                "    key \"n\"\n    type \"int\"\n    default 20\n    min 1\n    max 12"
+            ))
+            .contains("max")
+        );
         assert!(err(&config("    key \"n\"\n    type \"text\"\n    default 1")).contains("type"));
         assert!(err(&config("    key \"n\"\n    default #null")).contains("default"));
         assert!(err(&config("    key \"n\"\n    default \"v\"\n    extra 1")).contains("未知字段"));

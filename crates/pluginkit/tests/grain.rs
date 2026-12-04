@@ -105,6 +105,26 @@ fn grain_roundtrip_call_and_has_fn() {
     assert_eq!(host.plugin_has_fn("demo", "no_such_fn"), Some(false));
 }
 
+/// grain 模式没有 AST：登记类宿主函数按 sidecar 函数表校验 handler。
+#[test]
+fn grain_registration_checks_the_sidecar_fn_table() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin_dir = tmp.path().join("demo");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(plugin_dir.join("plugin.toml"), manifest("grain")).unwrap();
+    compile_to_grain(
+        &plugin_dir,
+        "main.rhai",
+        r#"fn plugin_init() { register_command("demo", "demo_runn"); }
+           fn demo_run() { 1; }"#,
+    );
+    let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
+    let err = host
+        .load_dir(&plugin_dir)
+        .expect_err("handler 不存在应加载失败");
+    assert!(err.to_string().contains(r#""demo_runn" 不存在"#), "{err}");
+}
+
 #[test]
 fn grain_fn_ptr_to_native_hof_reports_clear_error() {
     // 已知边界（rhai `Vm::call_fn` 不安装 FN_PTR wrapper）：闭包传给原生

@@ -1,7 +1,8 @@
 //! 扩展点注册表：插件通过宿主函数（`register_*`）声明，宿主据此路由调用。
 //!
-//! P0 覆盖全部声明类扩展点（commands/menus/tray/panels/modals/hooks），
-//! gpui 侧的"消费"在 pluginkit-gpui 落地。
+//! 覆盖任何宿主都用得上的声明类扩展点（commands/menus/tray/panels/
+//! modals/pages/hooks/上下文菜单）；某个宿主专属的扩展点走宿主自定义的
+//! [`ExtensionEntry`]（`PluginHost::register_extension_kind`），不在这里加字段。
 
 use std::collections::HashMap;
 
@@ -50,44 +51,8 @@ pub struct PageEntry {
     pub open_fn: String,
 }
 
-/// 游戏界面 chrome 槽位声明：宿主在游戏运行页渲染 render_fn 返回的
-/// 描述树（ctx 入参 = 运行态快照 `#{platform, name, fullscreen, …}`），
-/// 可选 prefs_fn 返回 `#{hide: [id…]}` 声明式隐藏宿主 chrome 元素。
-#[derive(Debug, Clone)]
-pub struct GameChromeEntry {
-    pub plugin_id: String,
-    pub id: String,
-    /// 宿主传 ctx 调用，返回描述树（画布占位用 `x_game_canvas` 节点）。
-    pub render_fn: String,
-    /// 可选：返回 `#{ hide: ["status_bar", …] }`；空串/() 视为未提供。
-    pub prefs_fn: Option<String>,
-}
-
-/// 游戏库列表视图提供者（ui-customization.md §3 / P2）：插件整体接管
-/// 库页「游戏列表区」的布局与视觉（如街机厅封面卡片墙）。宿主每次调
-/// render_fn 传一页快照（`#{ entries, page_ix, page_count, total,
-/// selected, query }`），返回描述树；翻页由宿主拦截树内 `data.__page`
-/// 事件驱动。数据源/启动流程/翻页窗口/导航管道归宿主——视图是可选
-/// 替换不是劫持，插件出错/卸载一律回落内置列表。
-#[derive(Debug, Clone)]
-pub struct LibraryViewEntry {
-    pub plugin_id: String,
-    /// 视图 id（全局唯一；设置页切换与 `__page` 事件路由都按它定位）。
-    pub id: String,
-    /// 设置页「列表样式」栏目的展示名。
-    pub label: String,
-    /// 宿主传一页快照调用，返回描述树。
-    pub render_fn: String,
-    /// 视图自绘平台筛选行（register_library_view 4 参重载
-    /// `#{ owns_filter_row: true }` 声明）：宿主内置筛选 chips 行让位，
-    /// 平台切换 UI 由快照的 `platforms`/`filter` 字段 +
-    /// `host_call("set_library_filter", …)` 承接。不声明时宿主筛选行照常
-    /// 渲染（快照里的 platforms/filter 字段只是数据，不强制使用）。
-    pub owns_filter_row: bool,
-}
-
-/// 上下文菜单条目：宿主在 ROM 右键/卡片菜单里追加，点击时以
-/// {path, name} ROM 上下文调用 fn_name。
+/// 上下文菜单条目：宿主在右键菜单、卡片菜单里追加，点击时以宿主
+/// 自己定义的上下文对象调用 fn_name（如 {path, name}）。
 #[derive(Debug, Clone)]
 pub struct ContextMenuEntry {
     pub plugin_id: String,
@@ -140,8 +105,6 @@ pub struct Registry {
     panels: Vec<PanelEntry>,
     modals: Vec<ModalEntry>,
     pages: Vec<PageEntry>,
-    game_chromes: Vec<GameChromeEntry>,
-    library_views: Vec<LibraryViewEntry>,
     hooks: Vec<HookEntry>,
     context_menus: Vec<ContextMenuEntry>,
     /// 宿主自定义扩展点登记（`register_extension`），按注册顺序。
@@ -205,7 +168,12 @@ impl Registry {
     /// [`Self::qualified_id`]）。自己重复登记返回 Err。
     pub fn add_panel(&mut self, mut entry: PanelEntry) -> Result<(String, bool), String> {
         let (id, renamed) = Self::qualified_id(
-            |i| self.panels.iter().find(|p| p.id == i).map(|p| p.plugin_id.clone()),
+            |i| {
+                self.panels
+                    .iter()
+                    .find(|p| p.id == i)
+                    .map(|p| p.plugin_id.clone())
+            },
             &entry.id,
             &entry.plugin_id,
         )
@@ -219,7 +187,12 @@ impl Registry {
     /// [`Self::qualified_id`]）。自己重复登记返回 Err。
     pub fn add_modal(&mut self, mut entry: ModalEntry) -> Result<(String, bool), String> {
         let (id, renamed) = Self::qualified_id(
-            |i| self.modals.iter().find(|m| m.id == i).map(|m| m.plugin_id.clone()),
+            |i| {
+                self.modals
+                    .iter()
+                    .find(|m| m.id == i)
+                    .map(|m| m.plugin_id.clone())
+            },
             &entry.id,
             &entry.plugin_id,
         )
@@ -233,7 +206,12 @@ impl Registry {
     /// [`Self::qualified_id`]）。自己重复登记返回 Err。
     pub fn add_page(&mut self, mut entry: PageEntry) -> Result<(String, bool), String> {
         let (id, renamed) = Self::qualified_id(
-            |i| self.pages.iter().find(|p| p.id == i).map(|p| p.plugin_id.clone()),
+            |i| {
+                self.pages
+                    .iter()
+                    .find(|p| p.id == i)
+                    .map(|p| p.plugin_id.clone())
+            },
             &entry.id,
             &entry.plugin_id,
         )
@@ -249,66 +227,6 @@ impl Registry {
 
     pub fn pages(&self) -> &[PageEntry] {
         &self.pages
-    }
-
-    /// 登记游戏 chrome 槽位，返回最终采用的 id 及是否因撞名改过（见
-    /// [`Self::qualified_id`]）。自己重复登记返回 Err。
-    pub fn add_game_chrome(
-        &mut self,
-        mut entry: GameChromeEntry,
-    ) -> Result<(String, bool), String> {
-        let (id, renamed) = Self::qualified_id(
-            |i| {
-                self.game_chromes
-                    .iter()
-                    .find(|c| c.id == i)
-                    .map(|c| c.plugin_id.clone())
-            },
-            &entry.id,
-            &entry.plugin_id,
-        )
-        .ok_or_else(|| format!("game chrome id {:?} 已被注册", entry.id))?;
-        entry.id = id.clone();
-        self.game_chromes.push(entry);
-        Ok((id, renamed))
-    }
-
-    pub fn game_chrome_of(&self, id: &str) -> Option<&GameChromeEntry> {
-        self.game_chromes.iter().find(|c| c.id == id)
-    }
-
-    pub fn game_chromes(&self) -> &[GameChromeEntry] {
-        &self.game_chromes
-    }
-
-    /// 登记游戏库列表视图，返回最终采用的 id 及是否因撞名改过（见
-    /// [`Self::qualified_id`]）。自己重复登记返回 Err。
-    pub fn add_library_view(
-        &mut self,
-        mut entry: LibraryViewEntry,
-    ) -> Result<(String, bool), String> {
-        let (id, renamed) = Self::qualified_id(
-            |i| {
-                self.library_views
-                    .iter()
-                    .find(|v| v.id == i)
-                    .map(|v| v.plugin_id.clone())
-            },
-            &entry.id,
-            &entry.plugin_id,
-        )
-        .ok_or_else(|| format!("库视图 id {:?} 已被注册", entry.id))?;
-        entry.id = id.clone();
-        self.library_views.push(entry);
-        Ok((id, renamed))
-    }
-
-    pub fn library_view_of(&self, id: &str) -> Option<&LibraryViewEntry> {
-        self.library_views.iter().find(|v| v.id == id)
-    }
-
-    pub fn library_views(&self) -> &[LibraryViewEntry] {
-        &self.library_views
     }
 
     pub fn add_hook(&mut self, entry: HookEntry) {
@@ -346,12 +264,7 @@ impl Registry {
             &entry.id,
             &entry.plugin_id,
         )
-        .ok_or_else(|| {
-            format!(
-                "扩展点 {:?} 的 id {:?} 已被注册",
-                entry.kind, entry.id
-            )
-        })?;
+        .ok_or_else(|| format!("扩展点 {:?} 的 id {:?} 已被注册", entry.kind, entry.id))?;
         entry.id = id.clone();
         self.extensions.push(entry);
         Ok((id, renamed))
@@ -384,13 +297,7 @@ impl Registry {
             && self.commands.remove(name).is_some()
     }
 
-    pub fn remove_menu(
-        &mut self,
-        plugin_id: &str,
-        path: &str,
-        fn_name: &str,
-        tray: bool,
-    ) -> bool {
+    pub fn remove_menu(&mut self, plugin_id: &str, path: &str, fn_name: &str, tray: bool) -> bool {
         Self::drop_matching(&mut self.menus, |m| {
             m.plugin_id == plugin_id && m.path == path && m.fn_name == fn_name && m.tray == tray
         })
@@ -414,24 +321,11 @@ impl Registry {
         Self::drop_matching(&mut self.pages, |p| p.plugin_id == plugin_id && p.id == id)
     }
 
-    pub fn remove_game_chrome(&mut self, plugin_id: &str, id: &str) -> bool {
-        Self::drop_matching(&mut self.game_chromes, |c| {
-            c.plugin_id == plugin_id && c.id == id
-        })
-    }
-
-    pub fn remove_library_view(&mut self, plugin_id: &str, id: &str) -> bool {
-        Self::drop_matching(&mut self.library_views, |v| {
-            v.plugin_id == plugin_id && v.id == id
-        })
-    }
-
     /// 摘掉 `plugin_id` 对 `event` 用 `fn_name` 的全部订阅，返回摘掉的条数。
     pub fn remove_hooks(&mut self, plugin_id: &str, event: &str, fn_name: &str) -> usize {
         let before = self.hooks.len();
-        self.hooks.retain(|h| {
-            !(h.plugin_id == plugin_id && h.event == event && h.fn_name == fn_name)
-        });
+        self.hooks
+            .retain(|h| !(h.plugin_id == plugin_id && h.event == event && h.fn_name == fn_name));
         before - self.hooks.len()
     }
 
@@ -482,8 +376,6 @@ impl Registry {
         self.panels.retain(|e| e.plugin_id != plugin_id);
         self.modals.retain(|e| e.plugin_id != plugin_id);
         self.pages.retain(|e| e.plugin_id != plugin_id);
-        self.game_chromes.retain(|e| e.plugin_id != plugin_id);
-        self.library_views.retain(|e| e.plugin_id != plugin_id);
         self.hooks.retain(|e| e.plugin_id != plugin_id);
         self.context_menus.retain(|e| e.plugin_id != plugin_id);
         self.extensions.retain(|e| e.plugin_id != plugin_id);
@@ -495,8 +387,6 @@ impl Registry {
             && self.panels.is_empty()
             && self.modals.is_empty()
             && self.pages.is_empty()
-            && self.game_chromes.is_empty()
-            && self.library_views.is_empty()
             && self.hooks.is_empty()
             && self.context_menus.is_empty()
             && self.extensions.is_empty()
@@ -510,13 +400,14 @@ mod tests {
     #[test]
     fn remove_plugin_clears_all() {
         let mut r = Registry::new();
-        assert!(r
-            .add_command(CommandEntry {
+        assert!(
+            r.add_command(CommandEntry {
                 plugin_id: "a".into(),
                 name: "go".into(),
                 fn_name: "on_go".into(),
             })
-            .is_ok());
+            .is_ok()
+        );
         r.add_menu(MenuEntry {
             plugin_id: "a".into(),
             path: "工具/清理".into(),
@@ -575,74 +466,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(panel, ("tools".into(), false));
-    }
-
-    #[test]
-    fn game_chrome_conflict_and_unload() {
-        let mut r = Registry::new();
-        let e = |p: &str, prefs: Option<&str>| GameChromeEntry {
-            plugin_id: p.into(),
-            id: "shell".into(),
-            render_fn: "render_shell".into(),
-            prefs_fn: prefs.map(str::to_string),
-        };
-        assert!(r.add_game_chrome(e("a", None)).is_ok());
-        // 另一插件的同名槽位改用 `shell@b`，两个都在
-        assert_eq!(
-            r.add_game_chrome(e("b", Some("chrome_prefs"))).unwrap(),
-            ("shell@b".into(), true)
-        );
-        assert_eq!(
-            r.game_chrome_of("shell").map(|c| c.plugin_id.as_str()),
-            Some("a")
-        );
-        assert_eq!(r.game_chrome_of("shell@b").map(|c| c.plugin_id.as_str()), Some("b"));
-
-        r.remove_plugin("a");
-        assert!(!r.is_empty());
-        assert!(r.game_chrome_of("shell").is_none());
-        // 摘除后原名空出，可重新注册
-        assert!(r.add_game_chrome(e("c", Some("chrome_prefs"))).is_ok());
-        assert!(r.game_chrome_of("shell").is_some());
-        r.remove_plugin("b");
-        assert_eq!(r.game_chromes().len(), 1);
-        r.remove_plugin("c");
-        assert!(r.is_empty());
-    }
-
-    /// 库视图 id 全局唯一（P2）：另一插件抢同名 id 被拒；卸载/禁用摘除
-    /// 后设置页切换与 `__page` 路由自然失效（宿主回落内置列表）。
-    #[test]
-    fn library_view_conflict_and_unload() {
-        let mut r = Registry::new();
-        let e = |p: &str| LibraryViewEntry {
-            plugin_id: p.into(),
-            id: "arcade".into(),
-            label: "街机厅".into(),
-            render_fn: "render_library".into(),
-            owns_filter_row: false,
-        };
-        assert!(r.add_library_view(e("a")).is_ok());
-        assert_eq!(
-            r.add_library_view(e("b")).unwrap(),
-            ("arcade@b".into(), true)
-        );
-        assert_eq!(
-            r.library_view_of("arcade").map(|v| v.plugin_id.as_str()),
-            Some("a")
-        );
-        assert_eq!(
-            r.library_view_of("arcade@b").map(|v| v.plugin_id.as_str()),
-            Some("b")
-        );
-        assert_eq!(r.library_views().len(), 2);
-
-        r.remove_plugin("a");
-        assert!(r.library_view_of("arcade").is_none());
-        assert!(r.library_view_of("arcade@b").is_some());
-        r.remove_plugin("b");
-        assert!(r.is_empty());
-        assert!(r.add_library_view(e("b")).is_ok());
     }
 
     /// 宿主自定义扩展点：匿名登记可重复；带 id 的在种类内全局唯一；

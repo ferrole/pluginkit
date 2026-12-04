@@ -364,7 +364,9 @@ impl TaskBoard {
             .drain(..)
             .filter(|e| {
                 !settled.contains(&e.task_id)
-                    && !cancels.get(&e.task_id).is_some_and(TaskCancel::is_cancelled)
+                    && !cancels
+                        .get(&e.task_id)
+                        .is_some_and(TaskCancel::is_cancelled)
             })
             .collect()
     }
@@ -403,6 +405,8 @@ pub(crate) struct TaskCenter {
     kind_permissions: RwLock<HashMap<String, String>>,
     /// 各任务类型的超时（[`Self::set_task_timeout`]）。
     timeouts: RwLock<HashMap<String, Duration>>,
+    /// 宿主给任务类型声明的 payload schema（[`Self::set_payload_schema`]）。
+    payload_schemas: RwLock<HashMap<String, Arc<Value>>>,
     /// 后台执行器（[`TaskExecutor`]）：任务闭包交给它跑。
     executor: RwLock<Arc<dyn TaskExecutor>>,
     /// 单插件未回投任务数上限（`SandboxPolicy::max_pending_tasks_per_plugin`）。
@@ -422,6 +426,7 @@ impl TaskCenter {
             declared_kinds: RwLock::new(Vec::new()),
             kind_permissions: RwLock::new(HashMap::new()),
             timeouts: RwLock::new(HashMap::new()),
+            payload_schemas: RwLock::new(HashMap::new()),
             executor: RwLock::new(Arc::new(ThreadExecutor)),
             max_pending_per_plugin,
         }
@@ -433,10 +438,38 @@ impl TaskCenter {
         kinds: Vec<String>,
         permissions: HashMap<String, String>,
         timeouts: HashMap<String, Duration>,
+        payload_schemas: HashMap<String, Value>,
     ) {
         *lock_write(&self.declared_kinds) = kinds;
         *lock_write(&self.kind_permissions) = permissions;
         *lock_write(&self.timeouts) = timeouts;
+        *lock_write(&self.payload_schemas) = payload_schemas
+            .into_iter()
+            .map(|(kind, schema)| (kind, Arc::new(schema)))
+            .collect();
+    }
+
+    /// 设 / 撤某类任务的 payload schema。schema 用了不支持的关键字时报错。
+    pub fn set_payload_schema(&self, kind: &str, schema: Option<Value>) -> Result<(), String> {
+        if let Some(schema) = &schema {
+            crate::schema::check_supported(schema)
+                .map_err(|e| format!("任务类型 {kind:?} 的 payload_schema: {e}"))?;
+        }
+        let mut schemas = lock_write(&self.payload_schemas);
+        match schema {
+            Some(schema) => {
+                schemas.insert(kind.to_string(), Arc::new(schema));
+            }
+            None => {
+                schemas.remove(kind);
+            }
+        }
+        Ok(())
+    }
+
+    /// 这类任务的 payload schema；宿主没声明返回 None。
+    pub fn payload_schema(&self, kind: &str) -> Option<Arc<Value>> {
+        lock_read(&self.payload_schemas).get(kind).cloned()
     }
 
     /// 这类任务要求的权限；宿主没声明返回 None。
@@ -1054,10 +1087,7 @@ mod tests {
         ) -> Result<Value, Value> {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while !cancel.is_cancelled() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "取消令牌没有置位"
-                );
+                assert!(std::time::Instant::now() < deadline, "取消令牌没有置位");
                 std::thread::sleep(Duration::from_millis(5));
             }
             self.saw_cancel.store(true, Ordering::SeqCst);

@@ -1,5 +1,5 @@
 //! 宿主引擎钩子：宿主经 `add_engine_hook` 注册原生函数——按插件权限门控、
-//! 原生报错计入熔断、在 pluginkit 自身 API 之后运行、加载后登记不追溯。
+//! 原生报错计入熔断、在 pluginkit 自身 API 之后运行、加载后登记也生效。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +10,39 @@ use serde_json::json;
 
 fn manifest(id: &str, permissions: &str) -> String {
     format!("id = \"{id}\"\nname = \"{id}\"\npermissions = [{permissions}]\n")
+}
+
+/// 宿主的 API 面：引擎钩子登记的原生函数也要进得来，按宿主登记的归属分组。
+#[test]
+fn host_api_surface_includes_native_fns_from_engine_hooks() {
+    let h = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
+    h.register_permission("math", &["host_add"], "宿主数学函数");
+    h.add_engine_hook(Arc::new(
+        |engine: &mut rhai::Engine, ctx: &EngineCtx<'_>| {
+            if ctx.permissions.contains("math") {
+                engine.register_fn("host_add", |a: INT, b: INT| a + b);
+            }
+            engine.register_fn("whoami", || "host");
+        },
+    ));
+    let surface = h.api_surface();
+    assert!(
+        surface["math"].iter().any(|f| f.starts_with("host_add(")),
+        "{:?}",
+        surface.get("math")
+    );
+    // 没登记归属的原生函数归到 host 组，不丢
+    assert!(surface["host"].iter().any(|f| f.starts_with("whoami(")));
+    // 内置的函数照常在
+    assert!(
+        surface["commands"]
+            .iter()
+            .any(|f| f.starts_with("register_command("))
+    );
+    // 自由函数枚举的是内置面，不含宿主钩子登记的函数
+    let builtin = pluginkit::api_surface(&SandboxPolicy::default());
+    assert!(!builtin.contains_key("math"));
+    assert!(!builtin.contains_key("host"));
 }
 
 #[test]
@@ -97,17 +130,24 @@ fn hooks_run_after_pluginkit_api() {
 }
 
 #[test]
-fn hooks_registered_after_load_do_not_retrofit() {
+fn hooks_registered_after_load_rebuild_loaded_plugins() {
     let h = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
-    let script = "fn q() { late(); }";
+    let script = r#"
+fn plugin_init() { (); }
+fn q() { late(); }
+"#;
     h.load_source(&manifest("demo", ""), script).unwrap();
+    assert!(h.call_plugin_fn("demo", "q", &[]).is_err());
     h.add_engine_hook(Arc::new(|engine: &mut rhai::Engine, _: &EngineCtx<'_>| {
         engine.register_fn("late", || 1 as INT);
     }));
-    // 钩子在引擎构建期跑：已加载的插件不会补注册
-    assert!(h.call_plugin_fn("demo", "q", &[]).is_err());
-    h.reload_script("demo", script).unwrap();
+    // 钩子在引擎构建期跑：已加载的插件重建引擎，重新初始化后能用上
     assert_eq!(h.call_plugin_fn("demo", "q", &[]).unwrap(), json!(1));
+    assert_eq!(
+        h.call_stats("demo").unwrap().functions["plugin_init"].calls,
+        2
+    );
+    assert_eq!(h.plugin_state("demo"), Some(PluginState::Active));
 }
 
 rhai::def_package! {

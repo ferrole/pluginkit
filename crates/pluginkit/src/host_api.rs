@@ -30,6 +30,9 @@ use crate::tasks::TaskCenter;
 /// - `always`：常驻，无需权限；
 /// - `gated_when`：自定义布尔门（如 `ui` 权限 **且** UiDelegate 已就绪）。
 ///
+/// 注册类函数（`register_*`）登记的 handler 函数名必须是入口脚本里定义的
+/// 顶层函数，否则登记时报脚本错误（见 [`handler_defined`]）。
+///
 /// `[h, pid]` 声明闭包体里引用的绑定名（宏卫生要求显式传递）：`h` =
 /// `Arc<HostHandles>` 克隆，`pid` = 插件 id。参数表 `|a: &str, b: Dynamic|`
 /// 与 register_fn 的一致。
@@ -67,6 +70,7 @@ fn register_core(
     permissions: &HashSet<String>,
     handles: &Arc<HostHandles>,
     plugin_id: &str,
+    script_fns: &Arc<RwLock<HashSet<String>>>,
 ) {
     host_fn!(always engine, handles, plugin_id, "log_info", [h, pid], move |msg: &str| {
         push_log(&h, &pid, LogLevel::Info, msg)
@@ -200,13 +204,14 @@ fn register_core(
             permissions.clone(),
             plugin_id.to_string(),
         );
+        let fns3 = Arc::clone(script_fns);
         engine.register_fn(
             "register_extension",
             move |kind: &str,
                   fn_name: &str,
                   opts: Dynamic|
                   -> Result<String, Box<rhai::EvalAltResult>> {
-                submit_extension(&h3, &pid3, &perms3, kind, "", fn_name, opts)
+                submit_extension(&h3, &pid3, &perms3, &fns3, kind, "", fn_name, opts)
             },
         );
         let (h4, perms4, pid4) = (
@@ -214,6 +219,7 @@ fn register_core(
             permissions.clone(),
             plugin_id.to_string(),
         );
+        let fns4 = Arc::clone(script_fns);
         engine.register_fn(
             "register_extension",
             move |kind: &str,
@@ -221,7 +227,7 @@ fn register_core(
                   fn_name: &str,
                   opts: Dynamic|
                   -> Result<String, Box<rhai::EvalAltResult>> {
-                submit_extension(&h4, &pid4, &perms4, kind, id, fn_name, opts)
+                submit_extension(&h4, &pid4, &perms4, &fns4, kind, id, fn_name, opts)
             },
         );
         // 撤销登记：按 id 摘一条，或把这个种类里自己的登记全摘掉（返回条数）
@@ -269,10 +275,12 @@ fn register_core(
 /// 闭包，理由同 [`submit_task_checked`]）：种类存在性 → 种类声明的权限 →
 /// 登记。带 id 的登记撞上别的插件时 id 自动改成 `<id>@<插件 id>`，同一
 /// 插件内重复才报脚本错误。
+#[allow(clippy::too_many_arguments)]
 fn submit_extension(
     h: &Arc<HostHandles>,
     pid: &str,
     perms: &HashSet<String>,
+    script_fns: &Arc<RwLock<HashSet<String>>>,
     kind: &str,
     id: &str,
     fn_name: &str,
@@ -318,6 +326,7 @@ fn submit_extension(
             "register_extension 的 opts 不符合种类 {kind:?} 的 schema: {e}"
         )));
     }
+    require_handler(script_fns, &format!("扩展点 {kind:?}"), fn_name)?;
     let result = lock_write(&h.registry).add_extension(crate::registry::ExtensionEntry {
         kind: kind.to_string(),
         plugin_id: pid.to_string(),
@@ -369,6 +378,21 @@ fn parse_toast_actions(actions: &Dynamic) -> Result<Vec<ToastAction>, Box<rhai::
         .collect()
 }
 
+/// handler 函数名须是入口脚本里的顶层函数。宿主只按名字回调脚本函数，
+/// 名字拼错或函数被改名时在登记处就报错，而不是等宿主路由过去才发现。
+fn require_handler(
+    script_fns: &Arc<RwLock<HashSet<String>>>,
+    what: &str,
+    fn_name: &str,
+) -> Result<(), Box<rhai::EvalAltResult>> {
+    if lock_read(script_fns).contains(fn_name) {
+        return Ok(());
+    }
+    Err(script_err(format!(
+        "{what} 的 handler 函数 {fn_name:?} 不存在：须是入口脚本里定义的顶层函数"
+    )))
+}
+
 /// 登记结果 → 脚本返回值：返回最终采用的 id。id 被别的插件占用而改过名时
 /// 写告警日志（脚本引用自己的登记要用返回值，如 `ui_open_modal`）。
 fn registered(
@@ -398,9 +422,12 @@ fn register_commands(
     permissions: &HashSet<String>,
     handles: &Arc<HostHandles>,
     plugin_id: &str,
+    script_fns: &Arc<RwLock<HashSet<String>>>,
 ) {
+    let fns = Arc::clone(script_fns);
     host_fn!(gated engine, permissions, handles, plugin_id, "commands",
     "register_command", [h, pid], move |name: &str, fn_name: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        require_handler(&fns, "命令", fn_name)?;
         let result = lock_write(&h.registry).add_command(crate::registry::CommandEntry {
             plugin_id: pid.to_string(),
             name: name.to_string(),
@@ -419,28 +446,35 @@ fn register_menus(
     permissions: &HashSet<String>,
     handles: &Arc<HostHandles>,
     plugin_id: &str,
+    script_fns: &Arc<RwLock<HashSet<String>>>,
 ) {
+    let fns = Arc::clone(script_fns);
     host_fn!(gated engine, permissions, handles, plugin_id, "menu",
-    "register_menu", [h, pid], move |path: &str, fn_name: &str| {
+    "register_menu", [h, pid], move |path: &str, fn_name: &str| -> Result<(), Box<rhai::EvalAltResult>> {
+        require_handler(&fns, "菜单项", fn_name)?;
         lock_write(&h.registry).add_menu(crate::registry::MenuEntry {
             plugin_id: pid.to_string(),
             path: path.to_string(),
             fn_name: fn_name.to_string(),
             tray: false,
-        })
+        });
+        Ok(())
     });
     host_fn!(gated engine, permissions, handles, plugin_id, "menu",
     "unregister_menu", [h, pid], move |path: &str, fn_name: &str| -> bool {
         lock_write(&h.registry).remove_menu(&pid, path, fn_name, false)
     });
-    // ROM 右键/卡片菜单条目（点击时宿主传 {path, name} 上下文）
+    // 右键菜单、卡片菜单条目（点击时宿主传自己定义的上下文对象）
+    let fns = Arc::clone(script_fns);
     host_fn!(gated engine, permissions, handles, plugin_id, "menu",
-    "register_context_menu", [h, pid], move |label: &str, fn_name: &str| {
+    "register_context_menu", [h, pid], move |label: &str, fn_name: &str| -> Result<(), Box<rhai::EvalAltResult>> {
+        require_handler(&fns, "上下文菜单条目", fn_name)?;
         lock_write(&h.registry).add_context_menu(crate::registry::ContextMenuEntry {
             plugin_id: pid.to_string(),
             label: label.to_string(),
             fn_name: fn_name.to_string(),
-        })
+        });
+        Ok(())
     });
     host_fn!(gated engine, permissions, handles, plugin_id, "menu",
     "unregister_context_menu", [h, pid], move |label: &str, fn_name: &str| -> bool {
@@ -453,15 +487,19 @@ fn register_tray(
     permissions: &HashSet<String>,
     handles: &Arc<HostHandles>,
     plugin_id: &str,
+    script_fns: &Arc<RwLock<HashSet<String>>>,
 ) {
+    let fns = Arc::clone(script_fns);
     host_fn!(gated engine, permissions, handles, plugin_id, "tray",
-    "register_tray_item", [h, pid], move |path: &str, fn_name: &str| {
+    "register_tray_item", [h, pid], move |path: &str, fn_name: &str| -> Result<(), Box<rhai::EvalAltResult>> {
+        require_handler(&fns, "托盘项", fn_name)?;
         lock_write(&h.registry).add_menu(crate::registry::MenuEntry {
             plugin_id: pid.to_string(),
             path: path.to_string(),
             fn_name: fn_name.to_string(),
             tray: true,
-        })
+        });
+        Ok(())
     });
     host_fn!(gated engine, permissions, handles, plugin_id, "tray",
     "unregister_tray_item", [h, pid], move |path: &str, fn_name: &str| -> bool {
@@ -474,9 +512,12 @@ fn register_panels(
     permissions: &HashSet<String>,
     handles: &Arc<HostHandles>,
     plugin_id: &str,
+    script_fns: &Arc<RwLock<HashSet<String>>>,
 ) {
+    let fns = Arc::clone(script_fns);
     host_fn!(gated engine, permissions, handles, plugin_id, "panel",
     "register_panel", [h, pid], move |id: &str, render_fn: &str, zone: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        require_handler(&fns, "面板", render_fn)?;
         let result = lock_write(&h.registry).add_panel(crate::registry::PanelEntry {
             plugin_id: pid.to_string(),
             id: id.to_string(),
@@ -496,9 +537,12 @@ fn register_modals(
     permissions: &HashSet<String>,
     handles: &Arc<HostHandles>,
     plugin_id: &str,
+    script_fns: &Arc<RwLock<HashSet<String>>>,
 ) {
+    let fns = Arc::clone(script_fns);
     host_fn!(gated engine, permissions, handles, plugin_id, "modal",
     "register_modal", [h, pid], move |id: &str, title: &str, open_fn: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        require_handler(&fns, "modal", open_fn)?;
         let result = lock_write(&h.registry).add_modal(crate::registry::ModalEntry {
             plugin_id: pid.to_string(),
             id: id.to_string(),
@@ -533,9 +577,12 @@ fn register_pages(
     permissions: &HashSet<String>,
     handles: &Arc<HostHandles>,
     plugin_id: &str,
+    script_fns: &Arc<RwLock<HashSet<String>>>,
 ) {
+    let fns = Arc::clone(script_fns);
     host_fn!(gated engine, permissions, handles, plugin_id, "page",
     "register_page", [h, pid], move |id: &str, title: &str, open_fn: &str| -> Result<String, Box<rhai::EvalAltResult>> {
+        require_handler(&fns, "页面", open_fn)?;
         let result = lock_write(&h.registry).add_page(crate::registry::PageEntry {
             plugin_id: pid.to_string(),
             id: id.to_string(),
@@ -565,120 +612,26 @@ fn register_pages(
     });
 }
 
-/// 游戏界面 chrome 槽位（ui-customization.md §2 / P1）：宿主在游戏运行
-/// 页渲染插件描述树层，画布占位 `x_game_canvas` 由宿主替换渲染——插件
-/// 拿不到画布句柄。
-///
-/// 两个 arity（rhai 按参数个数分派，同 task_run 先例）：
-/// - arity-2：`register_game_chrome(id, render_fn)`
-/// - arity-3：`register_game_chrome(id, render_fn, prefs_fn)`，prefs_fn
-///   返回 `#{ hide: ["status_bar", …] }`；传 "" 或 () 视为未提供。
-fn register_chrome(
-    engine: &mut Engine,
-    permissions: &HashSet<String>,
-    handles: &Arc<HostHandles>,
-    plugin_id: &str,
-) {
-    host_fn!(gated engine, permissions, handles, plugin_id, "chrome",
-    "unregister_game_chrome", [h, pid], move |id: &str| -> bool {
-        lock_write(&h.registry).remove_game_chrome(&pid, id)
-    });
-    host_fn!(gated engine, permissions, handles, plugin_id, "chrome",
-    "register_game_chrome", [h, pid], move |id: &str, render_fn: &str| -> Result<String, Box<rhai::EvalAltResult>> {
-        let result = lock_write(&h.registry).add_game_chrome(crate::registry::GameChromeEntry {
-            plugin_id: pid.to_string(),
-            id: id.to_string(),
-            render_fn: render_fn.to_string(),
-            prefs_fn: None,
-        });
-        registered(&h, &pid, "game chrome id", id, result)
-    });
-    host_fn!(gated engine, permissions, handles, plugin_id, "chrome",
-    "register_game_chrome", [h, pid], move |id: &str, render_fn: &str, prefs_fn: Dynamic| -> Result<String, Box<rhai::EvalAltResult>> {
-        // prefs_fn 双形态归一：空串与 ()（脚本不想要可选参时的惯用占位）
-        // 都视为未提供。
-        let prefs_fn = if prefs_fn.is_unit() {
-            String::new()
-        } else {
-            prefs_fn.into_string().map_err(|_| {
-                script_err("register_game_chrome 的 prefs_fn 必须是字符串函数名（无则传 \"\" 或 ()）")
-            })?
-        };
-        let result = lock_write(&h.registry).add_game_chrome(crate::registry::GameChromeEntry {
-            plugin_id: pid.to_string(),
-            id: id.to_string(),
-            render_fn: render_fn.to_string(),
-            prefs_fn: (!prefs_fn.is_empty()).then_some(prefs_fn),
-        });
-        registered(&h, &pid, "game chrome id", id, result)
-    });
-}
-
-/// 游戏库列表视图提供者（ui-customization.md §3 / P2）：插件整体接管
-/// 库页「游戏列表区」的布局与视觉。
-///
-/// **双权限门**（`gated_when`，无单权限能表达「读写库数据 + 画 UI」的
-/// 组合）：manifest 须同时申请 `library`（快照数据 + open_rom 启动链路）
-/// **和** `ui`（描述树渲染与 ui_event 回投）才存在该函数——只申请其一
-/// 时函数不存在（构建期 gating，与权限哲学一致）。capability 表把它
-/// 登记在 `library` 名下（permission_for_fn 单权限反查取首个命中，
-/// 提示文案里说明双门）。
-fn register_library_views(
-    engine: &mut Engine,
-    permissions: &HashSet<String>,
-    handles: &Arc<HostHandles>,
-    plugin_id: &str,
-) {
-    host_fn!(gated_when engine,
-    permissions.contains("library") && permissions.contains("ui"),
-    handles, plugin_id, "register_library_view",
-    [h, pid], move |id: &str, label: &str, render_fn: &str| -> Result<String, Box<rhai::EvalAltResult>> {
-        let result = lock_write(&h.registry).add_library_view(crate::registry::LibraryViewEntry {
-            plugin_id: pid.to_string(),
-            id: id.to_string(),
-            label: label.to_string(),
-            render_fn: render_fn.to_string(),
-            owns_filter_row: false,
-        });
-        registered(&h, &pid, "库视图 id", id, result)
-    });
-    // 4 参重载（rhai 按参数个数分派，3 参老插件不受影响）：opts =
-    // #{ owns_filter_row: true } 声明视图自绘平台筛选行——宿主内置筛选
-    // chips 让位，平台切换由快照 platforms/filter + set_library_filter 承接。
-    host_fn!(gated_when engine,
-    permissions.contains("library") && permissions.contains("ui"),
-    handles, plugin_id, "register_library_view",
-    [h, pid], move |id: &str, label: &str, render_fn: &str, opts: rhai::Dynamic| -> Result<String, Box<rhai::EvalAltResult>> {
-        let opts = crate::json::dynamic_to_json(&opts);
-        let owns_filter_row = opts
-            .get("owns_filter_row")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let result = lock_write(&h.registry).add_library_view(crate::registry::LibraryViewEntry {
-            plugin_id: pid.to_string(),
-            id: id.to_string(),
-            label: label.to_string(),
-            render_fn: render_fn.to_string(),
-            owns_filter_row,
-        });
-        registered(&h, &pid, "库视图 id", id, result)
-    });
-    host_fn!(gated_when engine,
-    permissions.contains("library") && permissions.contains("ui"),
-    handles, plugin_id, "unregister_library_view",
-    [h, pid], move |id: &str| -> bool {
-        lock_write(&h.registry).remove_library_view(&pid, id)
-    });
-}
-
 fn register_hooks(
     engine: &mut Engine,
     permissions: &HashSet<String>,
     handles: &Arc<HostHandles>,
     plugin_id: &str,
+    script_fns: &Arc<RwLock<HashSet<String>>>,
 ) {
+    let fns = Arc::clone(script_fns);
+    let hook_perms = permissions.clone();
     host_fn!(gated engine, permissions, handles, plugin_id, "hooks",
-    "register_hook", [h, pid], move |event: &str, fn_name: &str| {
+    "register_hook", [h, pid], move |event: &str, fn_name: &str| -> Result<(), Box<rhai::EvalAltResult>> {
+        require_handler(&fns, "hook 事件", fn_name)?;
+        // 宿主给这个事件声明了订阅权限：提交点统一校验
+        if let Some(permission) = lock_read(&h.hook_permissions).get(event).cloned()
+            && !hook_perms.contains(&permission)
+        {
+            return Err(script_err(format!(
+                "hook 事件 {event:?} 需要权限 {permission:?}（manifest 没申请，或宿主没有授予）"
+            )));
+        }
         {
             let known = lock_read(&h.known_events);
             if !known.contains_key(event) {
@@ -697,7 +650,8 @@ fn register_hooks(
             plugin_id: pid.to_string(),
             event: event.to_string(),
             fn_name: fn_name.to_string(),
-        })
+        });
+        Ok(())
     });
     // 撤销订阅：同一个 (event, fn_name) 登记过几次就摘掉几条，返回条数
     host_fn!(gated engine, permissions, handles, plugin_id, "hooks",
@@ -807,9 +761,7 @@ fn register_config(
                 config_schema.iter().map(|i| i.key.as_str()).collect::<Vec<_>>()
             )));
         };
-        let v = lock(&h.storage)
-            .get(&(pid.to_string(), crate::config::storage_key(key)))
-            .unwrap_or_else(|| crate::config::default_json(item));
+        let v = crate::config::read(&h.storage, &h.secret_store, &pid, item);
         Ok(crate::json::json_to_dynamic(&v))
     });
     let set_schema = config_schema.clone();
@@ -830,8 +782,7 @@ fn register_config(
                 "config_set 值过大（{size} 字节 > 上限 {max_value_size}）"
             )));
         }
-        lock(&h.storage).set((pid.to_string(), crate::config::storage_key(key)), v);
-        Ok(())
+        crate::config::write(&h.storage, &h.secret_store, &pid, item, v).map_err(script_err)
     });
     // 全部已声明键的当前值（未写入的键回默认值）——插件「恢复出厂」前
     // 的快照、UI 汇总展示都从这里拿。
@@ -840,29 +791,22 @@ fn register_config(
         let pid = plugin_id.to_string();
         let schema = config_schema.clone();
         engine.register_fn("config_all", move || -> Dynamic {
-            let store = lock(&h.storage);
             let mut map = serde_json::Map::new();
             for item in &schema {
-                let v = store
-                    .get(&(pid.clone(), crate::config::storage_key(&item.key)))
-                    .unwrap_or_else(|| crate::config::default_json(item));
+                let v = crate::config::read(&h.storage, &h.secret_store, &pid, item);
                 map.insert(item.key.clone(), v);
             }
             crate::json::json_to_dynamic(&serde_json::Value::Object(map))
         });
-        // 恢复全部声明键的默认值（删 cfg.* 写入），返回删除数。
+        // 恢复全部声明键的默认值（删掉写入值），返回删除数。
         let h = Arc::clone(handles);
         let pid = plugin_id.to_string();
         let schema = config_schema.clone();
         engine.register_fn("config_reset", move || -> rhai::INT {
-            let mut store = lock(&h.storage);
-            let mut n = 0;
-            for item in &schema {
-                if store.delete(&(pid.clone(), crate::config::storage_key(&item.key))) {
-                    n += 1;
-                }
-            }
-            n as rhai::INT
+            schema
+                .iter()
+                .filter(|item| crate::config::delete(&h.storage, &h.secret_store, &pid, item))
+                .count() as rhai::INT
         });
     }
 }
@@ -892,6 +836,15 @@ fn submit_task_checked(
         )));
     }
     let mut payload = crate::json::dynamic_to_json(&payload);
+    // 宿主给这类任务声明了 payload schema：提交点统一校验，runner 不必
+    // 各自设防。按脚本给的原样校验，不含下面注入的 plugin_id。
+    if let Some(schema) = h.tasks.payload_schema(kind)
+        && let Err(e) = crate::schema::validate_named(&schema, &payload, "payload")
+    {
+        return Err(script_err(format!(
+            "任务 {kind:?} 的 payload 不符合宿主声明的 schema: {e}"
+        )));
+    }
     crate::tasks::inject_plugin_id(&mut payload, pid);
     // 出站声明统一门（roadmap §2.1 P1-3，安全修复）：不再特判
     // HTTP_TASK_KIND——runner 经 net_decl 自己声明该任务要访问的 URL
@@ -1064,13 +1017,15 @@ fn register_files(
 ///
 /// 网络出站声明与 `[[config]]` 取自 `manifest`（前者供 `task_run("http", …)`
 /// 提交点校验）。`timer` 是该插件专属的墙钟计时器（同插件调用串行，所以
-/// 每插件一个就够）。最后把引擎交给宿主的 [`EngineHook`]。
+/// 每插件一个就够）。`script_fns` 是入口脚本的函数表，登记类函数用它
+/// 校验 handler。最后把引擎交给宿主的 [`EngineHook`]。
 pub(crate) fn build_engine(
     policy: &SandboxPolicy,
     manifest: &crate::manifest::PluginManifest,
     permissions: &HashSet<String>,
     handles: &Arc<HostHandles>,
     timer: &Arc<crate::plugin::EngineTimer>,
+    script_fns: &Arc<RwLock<HashSet<String>>>,
 ) -> Engine {
     let mut engine = Engine::new();
     let plugin_id = manifest.id.as_str();
@@ -1088,16 +1043,14 @@ pub(crate) fn build_engine(
     }
 
     // ---- 各能力域注册 ----
-    register_core(&mut engine, permissions, handles, plugin_id);
-    register_commands(&mut engine, permissions, handles, plugin_id);
-    register_menus(&mut engine, permissions, handles, plugin_id);
-    register_tray(&mut engine, permissions, handles, plugin_id);
-    register_panels(&mut engine, permissions, handles, plugin_id);
-    register_modals(&mut engine, permissions, handles, plugin_id);
-    register_pages(&mut engine, permissions, handles, plugin_id);
-    register_chrome(&mut engine, permissions, handles, plugin_id);
-    register_library_views(&mut engine, permissions, handles, plugin_id);
-    register_hooks(&mut engine, permissions, handles, plugin_id);
+    register_core(&mut engine, permissions, handles, plugin_id, script_fns);
+    register_commands(&mut engine, permissions, handles, plugin_id, script_fns);
+    register_menus(&mut engine, permissions, handles, plugin_id, script_fns);
+    register_tray(&mut engine, permissions, handles, plugin_id, script_fns);
+    register_panels(&mut engine, permissions, handles, plugin_id, script_fns);
+    register_modals(&mut engine, permissions, handles, plugin_id, script_fns);
+    register_pages(&mut engine, permissions, handles, plugin_id, script_fns);
+    register_hooks(&mut engine, permissions, handles, plugin_id, script_fns);
     register_storage(
         &mut engine,
         permissions,
@@ -1189,6 +1142,7 @@ pub fn api_surface(policy: &SandboxPolicy) -> BTreeMap<String, Vec<String>> {
         handlers: Arc::new(RwLock::new(HandlerTable::default())),
         ui: RwLock::new(None),
         known_events: RwLock::new(crate::plugin::default_known_events()),
+        hook_permissions: RwLock::new(HashMap::new()),
         // files 组也要撑开完整面：给占位 root + dummy 导出处理器
         // （路径只是注册条件，函数不会真正执行）。
         files_root: RwLock::new(Some(PathBuf::from("/tmp/pluginkit-api-surface-files"))),
@@ -1212,6 +1166,8 @@ pub fn api_surface(policy: &SandboxPolicy) -> BTreeMap<String, Vec<String>> {
         descriptor: RwLock::new(None),
         manifest_sections: RwLock::new(Vec::new()),
         breaker_policy: RwLock::new(Arc::new(crate::policy::DefaultBreakerPolicy)),
+        script_fns: RwLock::new(HashMap::new()),
+        secret_store: RwLock::new(None),
     });
     // host_call / register_extension / ui_* 是条件注册：给 dummy handler、
     // dummy 种类 + Noop delegate 撑开完整面。
@@ -1232,7 +1188,14 @@ pub fn api_surface(policy: &SandboxPolicy) -> BTreeMap<String, Vec<String>> {
         name: "api-surface".into(),
         ..crate::manifest::PluginManifest::default()
     };
-    let engine = build_engine(policy, &manifest, &perms, &handles, &timer);
+    let engine = build_engine(
+        policy,
+        &manifest,
+        &perms,
+        &handles,
+        &timer,
+        &Arc::new(RwLock::new(HashSet::new())),
+    );
 
     let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for sig in engine.gen_fn_signatures(false) {

@@ -556,18 +556,17 @@ fn my_name() { NAME; }
     )
     .unwrap();
     assert_eq!(h.call_command("same", &[]).unwrap(), serde_json::json!(1));
-    assert_eq!(h.call_command("same@other", &[]).unwrap(), serde_json::json!(2));
+    assert_eq!(
+        h.call_command("same@other", &[]).unwrap(),
+        serde_json::json!(2)
+    );
     assert_eq!(
         h.call_command("name", &[]).unwrap(),
         serde_json::json!("same@other")
     );
-    assert!(
-        h.take_logs()
-            .iter()
-            .any(|log| log.level == LogLevel::Warn
-                && log.plugin_id == "other"
-                && log.message.contains("same@other"))
-    );
+    assert!(h.take_logs().iter().any(|log| log.level == LogLevel::Warn
+        && log.plugin_id == "other"
+        && log.message.contains("same@other")));
 }
 
 /// 同一插件重复登记同一个 id 仍是脚本错误：初始化失败，插件不上架。
@@ -634,107 +633,155 @@ fn my_modal() { MODAL; }
 }
 
 #[test]
-fn game_chrome_register_conflict_unload_and_ctx_call() {
+fn host_specific_extension_points_are_gone_from_the_builtin_api() {
     let h = host();
-    let manifest = r#"id = "demo"
+    // 游戏界面 chrome、库视图是宿主专属的扩展点：核心不再内置对应的权限和
+    // register_* 函数，插件申请了也只得到「未知权限」告警
+    let err = h
+        .load_source(
+            r#"id = "demo"
 name = "Demo"
-version = "0.1.0"
-api_version = 1
-permissions = ["chrome"]
-"#;
-    let script = r#"
-fn plugin_init() {
-    register_game_chrome("shell", "render_shell");
-    register_game_chrome("hud", "render_hud", "chrome_prefs");
-}
-fn render_shell(ctx) { #{ type: "text", text: ctx.name }; }
-fn render_hud() { #{ type: "spacer" }; }
-fn chrome_prefs() { #{ hide: ["status_bar"] }; }
-"#;
-    h.load_source(manifest, script).unwrap();
-    let reg = h.registry_snapshot();
-    assert_eq!(reg.game_chromes().len(), 2);
-    let shell = reg.game_chrome_of("shell").unwrap();
-    assert_eq!(shell.render_fn, "render_shell");
-    assert_eq!(shell.prefs_fn, None);
-    assert_eq!(
-        reg.game_chrome_of("hud").unwrap().prefs_fn.as_deref(),
-        Some("chrome_prefs")
-    );
+permissions = ["chrome", "library"]
+"#,
+            r#"fn plugin_init() { register_game_chrome("shell", "render"); }
+               fn render() { #{}; }"#,
+        )
+        .expect_err("register_game_chrome 已不是内置函数");
+    assert!(err.to_string().contains("plugin_init"), "{err}");
+    assert!(!h.permission_known("chrome"));
+    assert!(!h.permission_known("library"));
 
-    // 另一插件的同名槽位：照样加载，id 改成 `shell@other`，先注册的不受影响
+    // 宿主自己登记后，同样的扩展点走通用路径：一个权限、一个扩展点种类
+    h.register_extension_kind_with(crate::registry::ExtensionKind {
+        name: "game_chrome".into(),
+        permissions: vec!["chrome".into()],
+        opts_schema: None,
+        description: "游戏运行页的界面层".into(),
+    })
+    .unwrap();
+    assert!(h.permission_known("chrome"));
     h.load_source(
-        r#"id = "other"
-name = "Other"
-version = "0.1.0"
-api_version = 1
+        r#"id = "demo"
+name = "Demo"
 permissions = ["chrome"]
 "#,
-        r#"fn plugin_init() { register_game_chrome("shell", "render"); } fn render() { #{}; }"#,
+        r#"fn plugin_init() { register_extension("game_chrome", "shell", "render", #{}); }
+           fn render(ctx) { #{ type: "text", text: ctx.name }; }"#,
     )
     .unwrap();
-    let reg = h.registry_snapshot();
-    assert_eq!(reg.game_chrome_of("shell").unwrap().plugin_id, "demo");
-    assert_eq!(
-        reg.game_chrome_of("shell@other").unwrap().plugin_id,
-        "other"
-    );
-
-    // 带参调用确认：call_plugin_fn 传 object map ctx，脚本侧拿到
-    // rhai map（宿主将来传 #{platform, name, fullscreen, …} 的通路）
+    let entries = h.extensions_of("game_chrome");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].fn_name, "render");
     let tree = h
-        .call_plugin_fn(
-            "demo",
-            "render_shell",
-            &[serde_json::json!({ "platform": "gb", "name": "口袋绿", "fullscreen": false })],
-        )
+        .call_plugin_fn("demo", "render", &[serde_json::json!({ "name": "口袋绿" })])
         .unwrap();
     assert_eq!(tree["text"], "口袋绿");
+}
 
-    // 卸载摘除
-    h.unload("demo").unwrap();
-    assert!(h.registry_snapshot().game_chrome_of("shell").is_none());
-    assert_eq!(h.registry_snapshot().game_chromes().len(), 1);
-    h.unload("other").unwrap();
-    assert!(h.registry_snapshot().game_chromes().is_empty());
+/// 话多的插件占满日志环之后，安静插件的日志留得住；只有一个插件在写时
+/// 淘汰的就是最早的一条。
+#[test]
+fn log_ring_evicts_from_the_chattiest_plugin_first() {
+    let h = host();
+    let cap = h.handles.log_cap;
+    let manifest = |id: &str| format!("id = \"{id}\"\nname = \"{id}\"\n");
+    h.load_source(&manifest("quiet"), "fn note(n) { log_info(n); }")
+        .unwrap();
+    h.load_source(
+        &manifest("chatty"),
+        "fn spam(n) { for i in 0..n { log_info(\"spam\" + i); } }",
+    )
+    .unwrap();
+    h.clear_logs(); // 丢掉装载期的宿主日志
+    h.call_plugin_fn("quiet", "note", &[serde_json::json!("早期")])
+        .unwrap();
+    // chatty 写满环再多写几条：被挤掉的全是它自己的
+    h.call_plugin_fn("chatty", "spam", &[serde_json::json!(cap + 20)])
+        .unwrap();
+    let logs = h.drain_logs();
+    assert!(logs.len() <= cap, "{}", logs.len());
+    let kept = |id: &str| logs.iter().filter(|l| l.plugin_id == id).count();
+    assert_eq!(kept("quiet"), 1, "quiet 的日志不该被挤掉");
+    assert_eq!(kept("chatty"), cap - 1);
+    // 安静的插件再写：环是满的，挤掉的还是 chatty 的
+    h.call_plugin_fn("quiet", "note", &[serde_json::json!("晚期")])
+        .unwrap();
+    let logs = h.drain_logs();
+    assert_eq!(logs.iter().filter(|l| l.plugin_id == "quiet").count(), 2);
+    assert_eq!(
+        logs.iter().filter(|l| l.plugin_id == "chatty").count(),
+        cap - 2
+    );
+    assert!(
+        logs.iter()
+            .filter(|l| l.plugin_id == "chatty")
+            .all(|l| l.message != "spam0")
+    );
+
+    // 只有一个插件在写：留的是最近的 cap 条
+    h.clear_logs();
+    h.call_plugin_fn("chatty", "spam", &[serde_json::json!(cap + 5)])
+        .unwrap();
+    let logs = h.drain_logs();
+    assert_eq!(logs.len(), cap);
+    assert_eq!(logs[0].message, "spam5");
+    assert_eq!(logs[logs.len() - 1].message, format!("spam{}", cap + 4));
 }
 
 #[test]
-fn game_chrome_gated_and_prefs_fn_unit_placeholder() {
+fn registration_requires_a_defined_handler() {
     let h = host();
-    // 无 chrome 权限：register_game_chrome 函数不存在 → plugin_init
-    // 失败 → 加载失败（gating = 函数不存在）
+    // handler 写错名字：登记当场报错，plugin_init 失败，插件不上架；
+    // 以前要等宿主路由到这个命令时才看到 Function not found
     let err = h
         .load_source(
-            r#"id = "nochrome"
-name = "NoChrome"
-version = "0.1.0"
-api_version = 1
-permissions = ["ui"]
-"#,
-            r#"fn plugin_init() { register_game_chrome("shell", "render"); } fn render() { #{}; }"#,
-        )
-        .expect_err("无 chrome 权限应加载失败");
-    assert!(err.to_string().to_lowercase().contains("plugin_init"));
-
-    // arity-3 的 prefs_fn 传 () 与 "" 都视为未提供
-    let manifest = r#"id = "demo"
+            r#"id = "demo"
 name = "Demo"
-version = "0.1.0"
-api_version = 1
-permissions = ["chrome"]
-"#;
-    let script = r#"
-fn plugin_init() {
-    register_game_chrome("a", "render", ());
-    register_game_chrome("b", "render", "");
-}
-fn render() { #{ type: "spacer" }; }
-"#;
-    h.load_source(manifest, script).unwrap();
-    let reg = h.registry_snapshot();
-    assert_eq!(reg.game_chrome_of("a").unwrap().prefs_fn, None);
-    assert_eq!(reg.game_chrome_of("b").unwrap().prefs_fn, None);
+permissions = ["commands", "panel", "hooks"]
+"#,
+            r#"fn plugin_init() { register_command("go", "runn"); }
+               fn run() { 1; }"#,
+        )
+        .expect_err("handler 不存在应加载失败");
+    let msg = err.to_string();
+    assert!(msg.contains("plugin_init"), "{msg}");
+    assert!(
+        msg.contains(r#"命令 的 handler 函数 "runn" 不存在"#),
+        "{msg}"
+    );
+
+    // 顶层语句里的登记同样校验（函数表在跑顶层之前就填好了）
+    let err = h
+        .load_source(
+            r#"id = "top"
+name = "Top"
+permissions = ["panel"]
+"#,
+            r#"const PANEL = register_panel("main", "render", "right");
+               fn plugin_init() { (); }
+               fn rendr() { #{}; }"#,
+        )
+        .expect_err("顶层登记的 handler 不存在应加载失败");
+    assert!(err.to_string().contains(r#""render" 不存在"#), "{err}");
+
+    // handler 存在就照常登记
+    h.load_source(
+        r#"id = "ok"
+name = "Ok"
+permissions = ["commands", "hooks"]
+"#,
+        r#"fn plugin_init() {
+               register_command("go", "run");
+               register_hook("startup", "run");
+           }
+           fn run() { 1; }"#,
+    )
+    .unwrap();
+    assert_eq!(h.call_command("go", &[]).unwrap(), serde_json::json!(1));
+    assert_eq!(
+        h.hook_targets("startup"),
+        [("ok".to_string(), "run".to_string())]
+    );
 }
 
 #[test]

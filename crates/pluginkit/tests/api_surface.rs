@@ -1,7 +1,6 @@
 //! API 面快照测试：宿主函数按权限分组、门控确实生效。
 //!
-//! 这是插件作者文档（docs/plugin-system/design/api.md）的防漂移锚：
-//! 能力表改动会先在这里炸，再同步文档。api_surface 的实现见
+//! 这是 README 里权限表的防漂移锚：能力表改动会先在这里炸，再同步文档。api_surface 的实现见
 //! `host_api::api_surface`（rhai metadata feature 枚举引擎实际注册的签名）。
 
 use pluginkit::api_surface;
@@ -61,22 +60,6 @@ fn storage_group_has_get_or() {
 }
 
 #[test]
-fn chrome_group_has_game_chrome_overloads() {
-    let s = api_surface(&SandboxPolicy::default());
-    // arity-2 与 arity-3（可选 prefs_fn）两个重载都在 chrome 组
-    let regs: Vec<_> = s["chrome"]
-        .iter()
-        .filter(|f| f.starts_with("register_game_chrome("))
-        .collect();
-    assert!(
-        regs.len() >= 2,
-        "register_game_chrome 应有 arity-2/arity-3 两个重载: {regs:?}"
-    );
-    // 其他注册类函数不得混入
-    assert!(!s["chrome"].iter().any(|f| f.starts_with("register_page(")));
-}
-
-#[test]
 fn ui_group_has_refresh() {
     let s = api_surface(&SandboxPolicy::default());
     assert!(s["ui"].iter().any(|f| f.starts_with("ui_refresh(")));
@@ -85,24 +68,12 @@ fn ui_group_has_refresh() {
 }
 
 #[test]
-fn library_group_has_library_view_registration() {
-    // P2 库视图提供者：登记在 library 名下（双权限门 library+ui，
-    // permission_for_fn 单权限反查取首个命中，故 api_surface 归 library 组）。
+fn host_specific_permissions_are_not_builtin() {
+    // 游戏界面、媒体库视图这类宿主专属的扩展点不进内置表：宿主自己登记
+    // 成权限和扩展点种类，别的宿主不必背上这些名字。
     let s = api_surface(&SandboxPolicy::default());
-    assert!(
-        s["library"]
-            .iter()
-            .any(|f| f.starts_with("register_library_view(")),
-        "library 组缺 register_library_view: {:?}",
-        s.get("library")
-    );
-    // ui 组不含（双门函数只归首个命中权限组，避免文档双列）
-    assert!(
-        !s["ui"]
-            .iter()
-            .any(|f| f.starts_with("register_library_view(")),
-        "register_library_view 不应重复出现在 ui 组"
-    );
+    assert!(!s.contains_key("chrome"), "{:?}", s.keys());
+    assert!(!s.contains_key("library"), "{:?}", s.keys());
 }
 
 #[test]

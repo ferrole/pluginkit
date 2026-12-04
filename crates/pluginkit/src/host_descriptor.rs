@@ -10,6 +10,9 @@
 //!   内置插件放在宿主的插件树里，不需要任何参数；也可以 `--host <文件>` 指定。
 //!
 //! ```toml
+//! id = "anyemu"                   # 可选：宿主 id 和版本，插件清单的 host / min_host_version 与它们核对
+//! version = "0.4.0"
+//!
 //! [[permissions]]
 //! name = "platform"
 //! description = "平台/运行态只读查询（host_call 处理器按它 gating）"
@@ -20,7 +23,8 @@
 //! description = "HTTP 请求"
 //!
 //! [[hook_events]]                # 宿主触发的 hook 事件；scope 缺省 broadcast
-//! name = "game_started"
+//! name = "ping_back"
+//! scope = "addressed"           # 可选：permission 声明了的话，订阅它需要该权限
 //!
 //! [[handlers]]                   # host_call 处理器
 //! name = "library_selected"
@@ -59,7 +63,7 @@ pub const HOST_DESCRIPTOR_FILE: &str = "pluginkit-host.toml";
 
 /// 宿主注册了执行器的后台任务类型（脚本 `task_run(kind, …)`）。声明了
 /// `permission` 的类型，插件持有该权限才能提交。
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskKind {
     pub kind: String,
@@ -71,6 +75,10 @@ pub struct TaskKind {
     /// `PluginHost::set_task_timeout`。
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// `payload` 的 schema：JSON Schema 的一个子集（见 [`crate::schema`]），
+    /// 写成 TOML 表。不合规的提交在 `task_run` 同步报错，runner 收不到。
+    #[serde(default)]
+    pub payload_schema: Option<toml::Value>,
 }
 
 /// 宿主渲染的私有控件（描述树里 `x_` 前缀的节点类型）。声明了
@@ -86,13 +94,16 @@ pub struct UiNodeDecl {
     pub description: String,
 }
 
-/// 宿主触发的 hook 事件；`scope` 缺省是广播。
+/// 宿主触发的 hook 事件；`scope` 缺省是广播。声明了 `permission` 的事件，
+/// 插件持有该权限才能订阅。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookEvent {
     pub name: String,
     #[serde(default)]
     pub scope: HookScope,
+    #[serde(default)]
+    pub permission: Option<String>,
 }
 
 /// `host_call` 处理器：脚本调它要有 `permission`。
@@ -161,6 +172,13 @@ pub struct ManifestSectionDecl {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostDescriptor {
+    /// 宿主的 id。插件清单的 `host` 写了的话必须与它相同。
+    #[serde(default)]
+    pub id: Option<String>,
+    /// 宿主的版本（`x.y.z`）。插件清单的 `min_host_version` 与它比。写了它
+    /// 就要写 `id`。
+    #[serde(default)]
+    pub version: Option<String>,
     #[serde(default)]
     pub permissions: Vec<HostPermission>,
     #[serde(default)]
@@ -184,6 +202,19 @@ impl HostDescriptor {
     pub fn parse(src: &str) -> Result<Self, String> {
         let descriptor: HostDescriptor =
             toml::from_str(src).map_err(|e| format!("不是合法的宿主描述文件: {e}"))?;
+        if let Some(id) = &descriptor.id
+            && (id.trim().is_empty() || id.len() > 64)
+        {
+            return Err("宿主 id 不能为空，且不超过 64 个字符".into());
+        }
+        if let Some(version) = &descriptor.version {
+            if descriptor.id.is_none() {
+                return Err("写了 version 但没写 id：宿主版本要和宿主 id 一起声明".into());
+            }
+            if crate::manifest::compare_versions(version, version).is_none() {
+                return Err(format!("宿主版本 {version:?} 不是 x.y.z 形式的版本号"));
+            }
+        }
         let mut seen = HashSet::new();
         for permission in &descriptor.permissions {
             if permission.name.trim().is_empty() {
@@ -209,6 +240,16 @@ impl HostDescriptor {
             }
             if !event_seen.insert(event.name.as_str()) {
                 return Err(format!("hook 事件 {:?} 声明了两次", event.name));
+            }
+            if event
+                .permission
+                .as_ref()
+                .is_some_and(|p| p.trim().is_empty())
+            {
+                return Err(format!(
+                    "hook 事件 {:?} 的 permission 不能是空串",
+                    event.name
+                ));
             }
         }
         let mut handler_seen = HashSet::new();
@@ -258,6 +299,14 @@ impl HostDescriptor {
                 return Err(format!("扩展点种类 {:?} 的 {e}", kind.name));
             }
         }
+        for task in &descriptor.tasks {
+            if let Some(schema) = &task.payload_schema {
+                let schema = serde_json::to_value(schema)
+                    .map_err(|e| format!("任务类型 {:?} 的 payload_schema: {e}", task.kind))?;
+                crate::schema::check_supported(&schema)
+                    .map_err(|e| format!("任务类型 {:?} 的 payload_schema: {e}", task.kind))?;
+            }
+        }
         let mut section_seen = HashSet::new();
         for section in &descriptor.manifest_sections {
             if section.name.trim().is_empty() {
@@ -286,7 +335,9 @@ impl HostDescriptor {
 
     /// 把描述文件登记进宿主（装载插件之前调用）：
     /// - 权限：登记为已知，缺权限的报错指向它；
-    /// - hook 事件：登记投递范围；
+    /// - hook 事件：登记投递范围和订阅权限；
+    /// - 任务类型：声明了权限的提交点校验，声明了 payload schema 的提交点
+    ///   按 schema 校验；
     /// - 任务类型、处理器名：只记名字，脚本用到而宿主没接时报错能说清
     ///   是「没声明」还是「声明了没接」；声明了权限的任务类型，提交点校验；
     /// - `x_*` 节点的权限：留给渲染方校验（pluginkit-gpui 在渲染时查）；
@@ -298,6 +349,9 @@ impl HostDescriptor {
         }
         for event in &self.hook_events {
             host.declare_hook_event(&event.name, event.scope);
+            if let Some(permission) = &event.permission {
+                host.set_hook_permission(&event.name, Some(permission));
+            }
         }
         host.handles.tasks.declare_kinds(
             self.tasks.iter().map(|t| t.kind.clone()).collect(),
@@ -310,6 +364,15 @@ impl HostDescriptor {
                 .filter_map(|t| {
                     let ms = t.timeout_ms?;
                     (ms > 0).then(|| (t.kind.clone(), std::time::Duration::from_millis(ms)))
+                })
+                .collect(),
+            self.tasks
+                .iter()
+                .filter_map(|t| {
+                    t.payload_schema
+                        .as_ref()
+                        .and_then(|schema| serde_json::to_value(schema).ok())
+                        .map(|schema| (t.kind.clone(), schema))
                 })
                 .collect(),
         );
@@ -413,27 +476,37 @@ name = "site"
         );
         assert_eq!(d.manifest_section_names(), ["site"]);
         assert_eq!(
-        d.tasks,
-        [
-            TaskKind {
-                kind: "http".into(),
-                description: "HTTP 请求".into(),
-                permission: None,
-                timeout_ms: None,
-            },
-            TaskKind {
-                kind: "launch".into(),
-                description: "启动游戏".into(),
-                permission: Some("library".into()),
-                timeout_ms: Some(1500),
-            },
-        ]
-    );
+            d.tasks,
+            [
+                TaskKind {
+                    kind: "http".into(),
+                    description: "HTTP 请求".into(),
+                    permission: None,
+                    timeout_ms: None,
+                    payload_schema: None,
+                },
+                TaskKind {
+                    kind: "launch".into(),
+                    description: "启动游戏".into(),
+                    permission: Some("library".into()),
+                    timeout_ms: Some(1500),
+                    payload_schema: None,
+                },
+            ]
+        );
         assert_eq!(
             d.hook_events,
             [
-                HookEvent { name: "game_started".into(), scope: HookScope::Broadcast },
-                HookEvent { name: "ping_back".into(), scope: HookScope::Addressed },
+                HookEvent {
+                    name: "game_started".into(),
+                    scope: HookScope::Broadcast,
+                    permission: None,
+                },
+                HookEvent {
+                    name: "ping_back".into(),
+                    scope: HookScope::Addressed,
+                    permission: None,
+                },
             ],
             "scope 缺省是广播"
         );
@@ -461,12 +534,28 @@ name = "site"
         assert!(err("[[task]]\nkind = \"http\"\n").contains("不是合法的宿主描述文件"));
         assert!(err("[[tasks]]\nkind = \"a\"\n[[tasks]]\nkind = \"a\"\n").contains("声明了两次"));
         assert!(err("[[tasks]]\nkinds = \"a\"\n").contains("不是合法的宿主描述文件"));
-        assert!(err("[[tasks]]\nkind = \"a\"\ntimeout = \"1s\"\n").contains("不是合法的宿主描述文件"));
-        assert!(err("[[hook_events]]\nname = \"x\"\nscope = \"any\"\n").contains("不是合法的宿主描述文件"));
+        assert!(
+            err("[[tasks]]\nkind = \"a\"\ntimeout = \"1s\"\n").contains("不是合法的宿主描述文件")
+        );
+        assert!(
+            err("[[hook_events]]\nname = \"x\"\nscope = \"any\"\n")
+                .contains("不是合法的宿主描述文件")
+        );
+        assert!(
+            err("[[hook_events]]\nname = \"x\"\npermission = \" \"\n")
+                .contains("permission 不能是空串")
+        );
+        assert!(
+            err("[[tasks]]\nkind = \"a\"\n[tasks.payload_schema]\ntype = \"object\"\nminLength = 3\n")
+                .contains("payload_schema")
+        );
         assert!(err("[[handlers]]\nname = \"x\"\npermission = \"\"\n").contains("没写 permission"));
         assert!(err("[[ui_nodes]]\ntype = \"button\"\n").contains("不是 x_ 前缀"));
         assert!(err("[[ui_nodes]]\ntype = \"\"\n").contains("不能为空"));
-        assert!(err("[[ui_nodes]]\ntype = \"x_a\"\n[[ui_nodes]]\ntype = \"x_a\"\n").contains("声明了两次"));
+        assert!(
+            err("[[ui_nodes]]\ntype = \"x_a\"\n[[ui_nodes]]\ntype = \"x_a\"\n")
+                .contains("声明了两次")
+        );
         assert!(err("[[manifest_sections]]\nname = \"\"\n").contains("name 不能为空"));
         assert!(err("[[manifest_sections]]\nname = \"config\"\n").contains("内置字段重名"));
         assert!(
@@ -479,7 +568,17 @@ name = "site"
                 .contains("不是合法的宿主描述文件")
         );
         assert!(HostDescriptor::parse(FULL).is_ok(), "示例布局本身要合法");
-        assert_eq!(HostDescriptor::parse("").unwrap(), HostDescriptor::default());
+        assert_eq!(
+            HostDescriptor::parse("").unwrap(),
+            HostDescriptor::default()
+        );
+        // 宿主 id 与版本：写在最上面；版本离不开 id
+        let d = HostDescriptor::parse("id = \"anyemu\"\nversion = \"0.4.0\"\n").unwrap();
+        assert_eq!(d.id.as_deref(), Some("anyemu"));
+        assert_eq!(d.version.as_deref(), Some("0.4.0"));
+        assert!(err("id = \"\"\n").contains("宿主 id 不能为空"));
+        assert!(err("version = \"0.4.0\"\n").contains("没写 id"));
+        assert!(err("id = \"h\"\nversion = \"0.4.x\"\n").contains("不是 x.y.z"));
     }
 
     /// 安装后：hook 事件的投递范围生效；任务类型和处理器名进运行期报错。
@@ -500,7 +599,11 @@ name = "site"
 
         struct Noop;
         impl crate::TaskRunner for Noop {
-            fn run(&self, _: &str, _: &serde_json::Value) -> Result<serde_json::Value, serde_json::Value> {
+            fn run(
+                &self,
+                _: &str,
+                _: &serde_json::Value,
+            ) -> Result<serde_json::Value, serde_json::Value> {
                 Ok(serde_json::Value::Null)
             }
         }
@@ -524,9 +627,16 @@ fn declared_handler() { host_call("library_selected", #{}); }
         assert!(err("declared_task").contains("在宿主描述里声明了，但宿主没有注册执行器"));
         // 声明了权限的任务类型：有权限才过提交点，报的是后面的「没接执行器」
         assert!(err("launch").contains("没有注册执行器"));
-        host.set_plugin_grants("p", Some(["tasks".to_string()].into())).unwrap();
-        let denied = host.call_plugin_fn("p", "launch", &[]).unwrap_err().to_string();
-        assert!(denied.contains(r#"需要 manifest permissions 申请 "library" 权限"#), "{denied}");
+        host.set_plugin_grants("p", Some(["tasks".to_string()].into()))
+            .unwrap();
+        let denied = host
+            .call_plugin_fn("p", "launch", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            denied.contains(r#"需要 manifest permissions 申请 "library" 权限"#),
+            "{denied}"
+        );
         assert!(err("unknown_task").contains("宿主声明的类型: http"));
         assert!(err("declared_handler").contains("宿主声明的处理器: library_selected"));
     }

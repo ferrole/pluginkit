@@ -22,7 +22,7 @@ impl PluginHost {
         self.enforce_signature(dir)?;
         let (_, manifest) =
             crate::manifest::read_dir_manifest_with_sections(dir, &self.manifest_sections())?;
-        self.load_dir_unchecked(manifest, dir)
+        self.load_dir_unchecked(manifest, dir, None)
     }
 
     /// 内存装载（测试 / 内嵌插件 / 在线安装前的沙盒试运行）。仅限
@@ -33,18 +33,25 @@ impl PluginHost {
     /// 网络的未验签字节喂进来（那就成了绕过验签的后门）。
     pub fn load_source(&self, manifest_src: &str, script: &str) -> Result<String, PluginError> {
         let manifest = PluginManifest::parse(manifest_src)?;
-        self.load_manifest_with_artifact(manifest, None, PluginArtifact::Source(script.into()))
+        self.load_manifest_with_artifact(
+            manifest,
+            None,
+            PluginArtifact::Source(script.into()),
+            None,
+        )
     }
 
     /// [`Self::load_source`] 的 KDL 写法：清单字符串按 `plugin.kdl` 解析。
     /// 同样仅限 source 模式，签名也管不到。
-    pub fn load_source_kdl(
-        &self,
-        manifest_src: &str,
-        script: &str,
-    ) -> Result<String, PluginError> {
-        let manifest = PluginManifest::parse_kdl_with_sections(manifest_src, &self.manifest_sections())?;
-        self.load_manifest_with_artifact(manifest, None, PluginArtifact::Source(script.into()))
+    pub fn load_source_kdl(&self, manifest_src: &str, script: &str) -> Result<String, PluginError> {
+        let manifest =
+            PluginManifest::parse_kdl_with_sections(manifest_src, &self.manifest_sections())?;
+        self.load_manifest_with_artifact(
+            manifest,
+            None,
+            PluginArtifact::Source(script.into()),
+            None,
+        )
     }
 
     /// 从 manifest + 目录装载（`load_dir` 去掉「读盘上 manifest」一步的
@@ -69,14 +76,16 @@ impl PluginHost {
                 });
             }
         }
-        self.load_dir_unchecked(manifest, dir)
+        self.load_dir_unchecked(manifest, dir, None)
     }
 
-    /// 读入口产物并装载（验签已由各公开入口完成）。
+    /// 读入口产物并装载（验签已由各公开入口完成）。`previous` 是热重载前
+    /// 同 id 插件的内存状态，有就回填进新实例。
     fn load_dir_unchecked(
         &self,
         manifest: PluginManifest,
         dir: &Path,
+        previous: Option<rhai::Scope<'static>>,
     ) -> Result<String, PluginError> {
         let artifact = match manifest.distribution {
             crate::manifest::Distribution::Source => {
@@ -107,15 +116,20 @@ impl PluginHost {
                 }
             }
         };
-        self.load_manifest_with_artifact(manifest, Some(dir.to_path_buf()), artifact)
+        self.load_manifest_with_artifact(manifest, Some(dir.to_path_buf()), artifact, previous)
     }
 
+    /// 装载。`previous` 只由热重载入口传入（[`Self::reload_script`]、
+    /// [`Self::reload_from_dir`]）：新旧是同一份代码的先后版本，旧的内存
+    /// 状态回填进新实例。普通的 `load_*` 不传，内存状态从头开始。
     fn load_manifest_with_artifact(
         &self,
         manifest: PluginManifest,
         dir: Option<PathBuf>,
         artifact: PluginArtifact,
+        previous: Option<rhai::Scope<'static>>,
     ) -> Result<String, PluginError> {
+        self.check_plugin_host(&manifest)?;
         // 版本策略：加宿主 API（向后兼容）不升版本号，manifest 声明的
         // 目标版本 ≤ 宿主版本即可加载；只有破坏性变更才升 PLUGIN_API_VERSION。
         if manifest.api_version == 0 || manifest.api_version > PLUGIN_API_VERSION {
@@ -168,19 +182,24 @@ impl PluginHost {
             push_log(&self.handles, &plugin_id, LogLevel::Warn, &msg);
         }
         let timer = Arc::new(crate::plugin::EngineTimer::new());
+        // 入口脚本的函数表：编译之后填，登记类宿主函数用它校验 handler。
+        let script_fns: Arc<RwLock<HashSet<String>>> = Arc::new(RwLock::new(HashSet::new()));
+        lock_write(&self.handles.script_fns).insert(plugin_id.clone(), Arc::clone(&script_fns));
         let engine = crate::host_api::build_engine(
             &self.policy,
             &manifest,
             &permissions,
             &self.handles,
             &timer,
+            &script_fns,
         );
 
         let (ast, program, fn_table) = match artifact {
             PluginArtifact::Source(script) => (
-                engine
-                    .compile(&script)
-                    .map_err(|e| PluginError::Compile(e.to_string()))?,
+                engine.compile(&script).map_err(|e| {
+                    lock_write(&self.handles.script_fns).remove(&plugin_id);
+                    PluginError::Compile(e.to_string())
+                })?,
                 None,
                 Vec::new(),
             ),
@@ -204,6 +223,11 @@ impl PluginHost {
             }
         };
 
+        // grain 模式没有 AST，函数表取编译工具固化的 sidecar
+        let defined: HashSet<String> = match &program {
+            Some(_) => fn_table.iter().map(|f| f.name.clone()).collect(),
+            None => ast.iter_functions().map(|f| f.name.to_string()).collect(),
+        };
         let mut plugin = LoadedPlugin {
             stats: Arc::new(crate::plugin::StatsTable::default()),
             engine,
@@ -219,18 +243,36 @@ impl PluginHost {
             breaker_trips: 0,
             tripped_at: None,
             recovered_at: None,
+            init_failed: false,
         };
+        *lock_write(&script_fns) = defined;
 
         let stats = Arc::clone(&plugin.stats);
-        // 顶层语句先执行（全局 let 生效），再跑版本迁移钩子，最后
-        // plugin_init。中途失败 = 这个插件不上架，它到此为止登记的扩展点
-        // 一并撤掉。
-        let inited = plugin
-            .reset_scope()
-            .and_then(|()| self.run_migrate(&mut plugin, &manifest))
-            .and_then(|()| self.run_init(&mut plugin, &manifest));
+        // 顶层语句先执行（全局 let 生效），热重载的话把旧的内存状态回填
+        // 进来，再跑版本迁移钩子、plugin_init，最后 plugin_enable。中途
+        // 失败 = 这个插件不上架，它到此为止登记的扩展点一并撤掉。
+        let restored = plugin.reset_scope().map(|()| match &previous {
+            Some(previous) => restore_state(previous, &mut plugin.scope),
+            None => 0,
+        });
+        if let Ok(restored) = &restored
+            && *restored > 0
+        {
+            push_log(
+                &self.handles,
+                &plugin_id,
+                LogLevel::Info,
+                &format!("热重载：回填了 {restored} 个内存变量"),
+            );
+        }
+        let inited = restored
+            .and_then(|_| self.run_migrate(&mut plugin, &manifest))
+            .and_then(|()| self.run_init(&mut plugin, &manifest))
+            .and_then(|()| self.run_enable(&mut plugin, &manifest))
+            .and_then(|()| self.ensure_state_within_budget(&mut plugin, "初始化"));
         if let Err(e) = inited {
             lock_write(&self.handles.registry).remove_plugin(&plugin_id);
+            lock_write(&self.handles.script_fns).remove(&plugin_id);
             return Err(e);
         }
 
@@ -296,6 +338,7 @@ impl PluginHost {
                 reason: "已卸载".into(),
             };
         }
+        lock_write(&self.handles.script_fns).remove(plugin_id);
         lock_write(&self.handles.registry).remove_plugin(plugin_id);
         push_log(&self.handles, plugin_id, LogLevel::Info, "插件已卸载");
         self.push_event(HostEvent::Unloaded {
@@ -338,24 +381,36 @@ impl PluginHost {
         Ok(())
     }
 
-    /// 重新启用：重跑脚本顶层 + plugin_init，让插件重新注册扩展点。
+    /// 重新启用，让插件重新登记扩展点。定义了 `plugin_enable` 的插件保留
+    /// 停用期间的内存状态（顶层变量），只调 `plugin_enable`；没定义的照旧
+    /// 清空内存状态、重跑脚本顶层和 `plugin_init`。熔断过的插件、上次
+    /// 重新初始化失败的插件一律从头初始化（顶层、`plugin_init`、
+    /// `plugin_enable` 都跑）：它的内存状态可能就是出问题的原因。
+    /// 中途失败：留在禁用态，这次重登记的扩展点撤掉。
     pub fn enable(&self, plugin_id: &str) -> Result<(), PluginError> {
         let slot = self
             .slot(plugin_id)
             .ok_or_else(|| PluginError::NotLoaded(plugin_id.into()))?;
         let mut exec = lock(&slot.exec);
         // 手动启用：熔断簿记清零，退避从头算
+        let was_tripped = exec.tripped_at.is_some();
         exec.breaker_trips = 0;
         exec.tripped_at = None;
         exec.recovered_at = None;
-        // 中途失败同装载：留在禁用态，这次重登记的扩展点撤掉。
-        let inited = exec
-            .reset_scope()
-            .and_then(|()| self.run_init(&mut exec, &slot.manifest));
+        exec.sites.clear();
+        let keeps_state = !was_tripped && !exec.init_failed && exec.has_fn("plugin_enable");
+        let inited = if keeps_state {
+            self.run_enable(&mut exec, &slot.manifest)
+        } else {
+            exec.reset_scope()
+                .and_then(|()| self.run_init(&mut exec, &slot.manifest))
+                .and_then(|()| self.run_enable(&mut exec, &slot.manifest))
+        };
         if let Err(e) = inited {
             lock_write(&self.handles.registry).remove_plugin(plugin_id);
             return Err(e);
         }
+        exec.init_failed = false;
         *lock_write(&slot.state) = PluginState::Active;
         self.push_event(HostEvent::Enabled {
             plugin_id: plugin_id.to_string(),
@@ -399,7 +454,8 @@ impl PluginHost {
                 crate::sign::read_fn_table(dir, &manifest.entry)?;
             }
         }
-        let id = self.load_dir(dir)?;
+        let previous = self.previous_state(&manifest.id);
+        let id = self.load_dir_unchecked(manifest, dir, previous)?;
         self.push_event(HostEvent::Reloaded {
             plugin_id: id.clone(),
         });
@@ -434,15 +490,25 @@ impl PluginHost {
         probe
             .compile(new_script)
             .map_err(|e| PluginError::Compile(e.to_string()))?;
+        let previous = self.previous_state(plugin_id);
         let id = self.load_manifest_with_artifact(
             manifest,
             dir,
             PluginArtifact::Source(new_script.into()),
+            previous,
         )?;
         self.push_event(HostEvent::Reloaded {
             plugin_id: id.clone(),
         });
         Ok(id)
+    }
+
+    /// 热重载前的内存状态，拿来回填进新实例。插件没加载、或上次是被熔断
+    /// 禁用的（内存状态可能就是出问题的原因）返回 None。
+    fn previous_state(&self, plugin_id: &str) -> Option<rhai::Scope<'static>> {
+        let slot = self.slot(plugin_id)?;
+        let exec = lock(&slot.exec);
+        (exec.tripped_at.is_none()).then(|| exec.scope.clone())
     }
 
     // ------------------------------------------------------------------
@@ -541,8 +607,9 @@ impl PluginHost {
     }
 
     /// 按当前授权集重启插件：重建引擎（宿主函数按新权限集注册）。原本
-    /// 活跃的重新跑顶层 + plugin_init 并重新登记扩展点；原本禁用的只换
-    /// 引擎，保持禁用。重新初始化失败时插件留在禁用态。
+    /// 活跃的从头初始化（顶层、plugin_init、plugin_enable）并重新登记
+    /// 扩展点；原本禁用的只换引擎，保持禁用。重新初始化失败时插件留在
+    /// 禁用态。
     pub(crate) fn restart(&self, plugin_id: &str) -> Result<(), PluginError> {
         let slot = self
             .slot(plugin_id)
@@ -552,12 +619,18 @@ impl PluginHost {
         let (permissions, denied) =
             self.effective_permissions(plugin_id, &slot.manifest.permission_set());
         let timer = Arc::new(crate::plugin::EngineTimer::new());
+        // 函数表随入口产物走，换引擎不变
+        let script_fns = lock_read(&self.handles.script_fns)
+            .get(plugin_id)
+            .cloned()
+            .unwrap_or_default();
         let engine = crate::host_api::build_engine(
             &self.policy,
             &slot.manifest,
             &permissions,
             &self.handles,
             &timer,
+            &script_fns,
         );
         let mut exec = lock(&slot.exec);
         exec.engine = engine;
@@ -569,10 +642,10 @@ impl PluginHost {
         self.reinit(plugin_id, &slot, &mut exec, "授权变更后重新初始化失败")
     }
 
-    /// 清空内存状态并重新初始化：重跑顶层脚本和 `plugin_init`，扩展点
-    /// 重新登记。调用方持有该插件的执行锁，并已撤掉它原来的登记。失败
-    /// 时撤掉这次登记的扩展点，插件置为禁用态，禁用原因是 `failure`
-    /// 接错误全文。
+    /// 清空内存状态并从头初始化：重跑顶层脚本、`plugin_init`、
+    /// `plugin_enable`，扩展点重新登记。调用方持有该插件的执行锁，并已
+    /// 撤掉它原来的登记。失败时撤掉这次登记的扩展点，插件置为禁用态，
+    /// 禁用原因是 `failure` 接错误全文；之后手动 `enable` 也会从头初始化。
     pub(super) fn reinit(
         &self,
         plugin_id: &str,
@@ -582,16 +655,81 @@ impl PluginHost {
     ) -> Result<(), PluginError> {
         let inited = exec
             .reset_scope()
-            .and_then(|()| self.run_init(exec, &slot.manifest));
+            .and_then(|()| self.run_init(exec, &slot.manifest))
+            .and_then(|()| self.run_enable(exec, &slot.manifest));
         if let Err(e) = inited {
             lock_write(&self.handles.registry).remove_plugin(plugin_id);
             *lock_write(&slot.state) = PluginState::Disabled {
                 reason: format!("{failure}: {e}"),
             };
+            exec.init_failed = true;
             return Err(e);
+        }
+        exec.init_failed = false;
+        Ok(())
+    }
+
+    /// 内存状态没超过 `max_state_bytes`；超了按初始化失败处理（回填的旧
+    /// 状态、没有钩子的插件顶层语句撑出来的，都在这里兜住）。
+    fn ensure_state_within_budget(
+        &self,
+        exec: &mut LoadedPlugin,
+        what: &str,
+    ) -> Result<(), PluginError> {
+        let limit = self.policy.max_state_bytes;
+        if limit > 0 && exec.state_exceeds(limit) {
+            return Err(PluginError::Runtime(format!(
+                "{what}失败: 内存状态超过上限 {limit} 字节（max_state_bytes）"
+            )));
         }
         Ok(())
     }
+
+    /// 每次激活时调 `plugin_enable`（装载和热重载时在 `plugin_init` 之后，
+    /// 手动 `enable` 时单独调）。没定义就跳过。
+    pub(super) fn run_enable(
+        &self,
+        exec: &mut LoadedPlugin,
+        manifest: &PluginManifest,
+    ) -> Result<(), PluginError> {
+        if !exec.has_fn("plugin_enable") {
+            return Ok(());
+        }
+        exec.call(
+            &self.handles,
+            manifest,
+            self.policy.call_timeout,
+            "plugin_enable",
+            &[],
+        )
+        .map(|_| ())
+        .map_err(|e| PluginError::Runtime(format!("plugin_enable 失败: {e}")))?;
+        let limit = self.policy.max_state_bytes;
+        if limit > 0 && exec.state_exceeds(limit) {
+            return Err(PluginError::Runtime(format!(
+                "plugin_enable 失败: 内存状态超过上限 {limit} 字节（max_state_bytes）"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// 把热重载前的内存状态回填进新实例：新旧都有的变量，类型一致且新脚本
+/// 里不是常量的，用旧值覆盖新脚本的初始值。新代码删掉的变量丢掉，新加
+/// 的变量保持新脚本的初始值，类型改了的也不回填（旧值对不上新代码）。
+/// 返回回填的变量个数。
+fn restore_state(previous: &rhai::Scope<'static>, scope: &mut rhai::Scope<'static>) -> usize {
+    let mut restored = 0;
+    for (name, _, value) in previous.iter_raw() {
+        // 常量和新代码里没有的变量：get_mut 返回 None
+        if let Some(current) = scope.get_mut(name)
+            && current.type_name() == value.type_name()
+        {
+            *current = value.clone();
+            restored += 1;
+        }
+    }
+    restored
 }
 
 /// 禁用前通知插件：`plugin_disable(reason)`（可选）让它把内存里的状态

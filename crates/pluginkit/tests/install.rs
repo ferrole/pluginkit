@@ -186,3 +186,54 @@ fn reinstall_overwrites_and_uninstall_removes() {
         serde_json::json!("你好")
     );
 }
+
+/// 安装中途崩溃留下的 staging、被换下的旧版本目录：下次启动时清掉；
+/// 最近改动过的不动（别的进程可能正在用），普通目录和文件不碰。
+#[test]
+fn sweep_removes_stale_install_leftovers_only() {
+    use pluginkit::sweep_install_leftovers;
+    use std::time::{Duration, SystemTime};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("plugins");
+    let dir = |name: &str| {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.join("main.rhai.d")).unwrap();
+        std::fs::write(path.join("main.rhai"), "fn f() { 1; }").unwrap();
+        path
+    };
+    let set_modified = |path: &std::path::Path, when: SystemTime| {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(when))
+            .unwrap();
+    };
+    let stale = [
+        dir(".staging-demo-123"),
+        dir(".old-demo-456"),
+        dir(".old-demo-789"),
+    ];
+    let fresh = [dir(".staging-demo-111"), dir(".old-demo-222")];
+    let kept = [dir("demo")];
+    std::fs::write(root.join(".old-note.txt"), "not a directory").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    for path in &stale {
+        set_modified(path, old);
+    }
+
+    let mut removed = sweep_install_leftovers(&root).unwrap();
+    removed.sort();
+    let mut expected = stale.clone();
+    expected.sort();
+    assert_eq!(removed, expected);
+    for path in stale {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    for path in fresh.iter().chain(&kept) {
+        assert!(path.exists(), "{}", path.display());
+    }
+    assert!(root.join(".old-note.txt").exists());
+    assert!(sweep_install_leftovers(&root).unwrap().is_empty());
+    // 目录不存在：报错而不是悄悄成功
+    assert!(sweep_install_leftovers(&tmp.path().join("missing")).is_err());
+}

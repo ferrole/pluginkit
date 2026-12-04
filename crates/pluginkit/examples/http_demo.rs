@@ -22,7 +22,7 @@ fn serve_fake_api() -> u16 {
     let port = listener.local_addr().expect("addr").port();
     let body = serde_json::json!({
         "games": [
-            { "name": "Super AnyEmu World", "year": 1985 },
+            { "name": "Super Pluginkit World", "year": 1985 },
             { "name": "Rhai Fighter II", "year": 1991 },
             { "name": "Netroom Kart", "year": 1992 },
         ]
@@ -67,7 +67,7 @@ fn main() {
     let plugin_id = host.load_dir(&plugin_dir).expect("加载 demo 插件");
     println!("✅ 插件已加载: {plugin_id}");
 
-    // 安装确认视图：真实安装器（anyemu PluginCenter）在装/启用前应把
+    // 安装确认视图：宿主的安装器在装/启用前应把
     // 权限 + 网络声明清单展示给用户。这里打印等价内容。
     let manifest = host.manifest_of(&plugin_id).expect("manifest");
     println!("📦 安装确认 —— 权限: {}", manifest.permissions.join(", "));

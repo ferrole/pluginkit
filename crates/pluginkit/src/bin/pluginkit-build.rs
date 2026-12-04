@@ -20,6 +20,10 @@
 //!   验签；覆盖安装时打印新旧清单的权限差异。
 //! - `list <plugins_root> [--trusted-key <公钥 hex>]`：列出已安装的插件和
 //!   签名状态，不装载。
+//! - `run <plugin_dir> [--host <pluginkit-host.toml>] [--call <fn> [json 参数…]]`：
+//!   用默认策略装载插件目录，可选调一个插件函数，打印结果和插件日志。
+//!   没有宿主能力（界面回调、任务执行器、授权集），依赖它们的插件装载会失败；
+//!   要那些的用仓库里的 `cli_run` 示例。
 //! - `check <plugin_dir> [--host <pluginkit-host.toml>] [--known-permission <p1,p2,…>]`：
 //!   加载前静态体检，逐项 ✓/⚠/✗ 清单输出，✗ 非零退出码。权限拼写按
 //!   「内置表 + 宿主描述文件」校验：描述文件从插件目录向上自动找
@@ -51,6 +55,7 @@ fn main() {
         "check" => cmd_check(&args[1..]),
         "install" => cmd_install(&args[1..]),
         "list" => cmd_list(&args[1..]),
+        "run" => cmd_run(&args[1..]),
         _ => {
             print_usage();
             std::process::exit(2);
@@ -65,7 +70,9 @@ fn main() {
 fn print_usage() {
     eprintln!("用法:");
     eprintln!("  pluginkit-build new <dir> [--id <id>] [--name <name>] [--force] [--toml]");
-    eprintln!("      生成插件脚手架（plugin.kdl + 最小 main.rhai；--toml 生成兼容写法 plugin.toml）。");
+    eprintln!(
+        "      生成插件脚手架（plugin.kdl + 最小 main.rhai；--toml 生成兼容写法 plugin.toml）。"
+    );
     eprintln!("      示例: pluginkit-build new my-plugin && pluginkit-build check my-plugin");
     eprintln!(
         "  pluginkit-build check <plugin_dir> [--host <pluginkit-host.toml>] [--known-permission <p1,p2,…>]"
@@ -74,7 +81,7 @@ fn print_usage() {
     eprintln!("      宿主自己的权限按宿主描述文件校验：从插件目录向上自动找 pluginkit-host.toml，");
     eprintln!("      或 --host 指定；--known-permission（可重复给）临时补登记。");
     eprintln!("      示例输出:");
-    eprintln!("        check: docs/plugin-system/plugins/cover-scraper");
+    eprintln!("        check: plugins/cover-scraper");
     eprintln!("        ✓ plugin.kdl 解析（id=cover-scraper v0.1.0，api_version=1，source 模式）");
     eprintln!("        ✓ 权限拼写（9 项全部已知）");
     eprintln!("        ✓ 入口 main.rhai 存在（16733 字节）");
@@ -82,10 +89,16 @@ fn print_usage() {
     eprintln!("        ✓ plugin.sig 存在（签发公钥 <hex>；是否可信由宿主公钥表决定）");
     eprintln!("        ✓ net_urls（无网络出站声明）");
     eprintln!("        check 结果: 0 项失败, 0 项警告");
-    eprintln!("  pluginkit-build install <zip> --root <plugins_root> [--trusted-key <公钥 hex>] [--signed]");
+    eprintln!(
+        "  pluginkit-build install <zip> --root <plugins_root> [--trusted-key <公钥 hex>] [--signed]"
+    );
     eprintln!("      校验、落盘，不装载。--signed 强制验签，需要 --trusted-key（可重复给）。");
     eprintln!("  pluginkit-build list <plugins_root> [--trusted-key <公钥 hex>]");
     eprintln!("      列出已安装的插件和签名状态。");
+    eprintln!(
+        "  pluginkit-build run <plugin_dir> [--host <pluginkit-host.toml>] [--call <fn> [json 参数…]]"
+    );
+    eprintln!("      装载插件目录，可选调一个插件函数，打印结果和插件日志。");
     eprintln!("  pluginkit-build grain <plugin_dir>");
     eprintln!(
         "  pluginkit-build pack <plugin_dir> [--out <zip>] [--key-file <seed 文件> | --key <hex_seed>]"
@@ -268,8 +281,125 @@ fn cmd_list(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_run(args: &[String]) -> Result<(), String> {
+    for line in run(args)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// 装载插件目录，可选调一个插件函数。从插件目录向上找到宿主描述文件时
+/// 一并登记（宿主自己的权限算已知）；装载或调用失败时先打印已有的日志
+/// 再报错。
+fn run(args: &[String]) -> Result<Vec<String>, String> {
+    let mut dir = None;
+    let mut host_file = None;
+    let mut call: Option<(String, Vec<String>)> = None;
+    let mut rest = args;
+    while let Some(flag) = rest.first() {
+        match flag.as_str() {
+            "--call" => {
+                let name = rest.get(1).ok_or("--call 后面要跟函数名")?.clone();
+                let mut json_args = Vec::new();
+                rest = &rest[2..];
+                while let Some(arg) = rest.first().filter(|a| !a.starts_with("--")) {
+                    json_args.push(arg.clone());
+                    rest = &rest[1..];
+                }
+                call = Some((name, json_args));
+            }
+            "--host" => {
+                host_file = Some(rest.get(1).ok_or("--host 后面要跟文件路径")?.clone());
+                rest = &rest[2..];
+            }
+            _ => {
+                if dir.is_none() && !flag.starts_with("--") {
+                    dir = Some(rest[0].clone());
+                    rest = &rest[1..];
+                } else {
+                    return Err(format!("不认识的参数 {flag:?}"));
+                }
+            }
+        }
+    }
+    let dir = PathBuf::from(dir.ok_or("缺少 <plugin_dir>")?);
+    let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
+    let mut discovered_host = None;
+    match host_file {
+        Some(path) => {
+            let src = std::fs::read_to_string(&path)
+                .map_err(|e| format!("宿主描述文件 {path:?} 读取失败: {e}"))?;
+            let descriptor =
+                HostDescriptor::parse(&src).map_err(|e| format!("宿主描述文件 {path:?} {e}"))?;
+            host.install_host_descriptor(&descriptor);
+            discovered_host = Some(PathBuf::from(path));
+        }
+        None => {
+            if let Some(found) = HostDescriptor::discover(&dir)? {
+                host.install_host_descriptor(&found.1);
+                discovered_host = Some(found.0);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(path) = discovered_host {
+        out.push(format!("宿主描述: {}", path.display()));
+    }
+    let mut failure = None;
+    let id = match host.load_dir(&dir) {
+        Ok(id) => {
+            let manifest = host.manifest_of(&id).ok_or("装载后读不到清单")?;
+            out.push(format!(
+                "已加载 {id} v{}（权限: {}）",
+                manifest.version,
+                permissions_of(&manifest)
+            ));
+            Some(id)
+        }
+        Err(e) => {
+            failure = Some(e.to_string());
+            None
+        }
+    };
+    if let (Some(id), Some((name, json_args))) = (id, call) {
+        let args: Vec<serde_json::Value> = match json_args
+            .iter()
+            .map(|a| serde_json::from_str(a).map_err(|e| format!("参数 {a:?} 不是合法 JSON: {e}")))
+            .collect::<Result<_, _>>()
+        {
+            Ok(args) => args,
+            Err(e) => {
+                failure = Some(e);
+                Vec::new()
+            }
+        };
+        if failure.is_none() {
+            match host.call_plugin_fn(&id, &name, &args) {
+                Ok(v) => out.push(format!("{name} = {v}")),
+                Err(e) => failure = Some(format!("调用 {name} 失败: {e}")),
+            }
+        }
+    }
+    let logs: Vec<String> = host
+        .take_logs()
+        .into_iter()
+        .map(|log| format!("[{:?}] {}", log.level, log.message))
+        .collect();
+    match failure {
+        // 失败时日志跟着错误一起出去：插件自己打的错误多半就在里面
+        Some(error) if logs.is_empty() => Err(error),
+        Some(error) => Err(format!("{error}\n{}", logs.join("\n"))),
+        None => {
+            out.extend(logs);
+            Ok(out)
+        }
+    }
+}
+
 fn opt<'a>(opts: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    opts.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    opts.iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
 }
 
 fn trusted_keys(opts: &[(String, String)]) -> Result<Vec<String>, String> {
@@ -298,7 +428,10 @@ fn installed(root: &Path) -> Vec<(PathBuf, PluginManifest)> {
         })
         // 还没装过任何插件：根目录不存在是正常的
         .unwrap_or_default();
-    dirs.retain(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
+    dirs.retain(|p| {
+        !p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+    });
     dirs.into_iter()
         .filter_map(|dir| {
             let (_, manifest) = pluginkit::manifest::read_dir_manifest(&dir).ok()?;
@@ -444,10 +577,14 @@ api_version 1
 // 入口脚本（相对本目录）。distribution 缺省 source（.rhai 源码交付）；
 // 源码不出作者机器的 grain 字节码分发见 `pluginkit-build grain` / `pack`。
 entry "main.rhai"
+// 面向某个宿主的插件再写宿主在 pluginkit-host.toml 里声明的 id，别的宿主会拒绝装载：
+// host "some-host"
+// min_host_version "1.2.0"
 
 // 申请的权限集。宿主函数按权限「条件注册」：没申请 = 函数不存在，
 // 脚本调用会得到 Function not found——按需申请，最小权限原则。
-// 本模板给的是最小可用集，其余可选：menu/tray/panel/modal/page/hooks/storage/tasks/net/library：
+// 本模板给的是最小可用集，其余内置可选：menu/tray/panel/modal/page/hooks/storage/
+// config/tasks/net/files；宿主自己的权限见它的 pluginkit-host.toml：
 // - "commands"：注册全局命令（register_command），宿主经 call_command 路由；
 // - "ui"：主动弹 toast / 请求重渲染（ui_toast / ui_refresh）。
 permissions "commands" "ui"
@@ -461,8 +598,7 @@ description "@ID@（pluginkit-build new 脚手架）"
 
 /// plugin.toml 模板（`pluginkit-build new --toml`）。`@ID@` / `@NAME@` 由
 /// 生成时替换（rhai/toml 里含花括号，不用 format! 免转义）。
-const TEMPLATE_TOML: &str = r#"# AnyEmu 插件清单（pluginkit-build new 生成）。
-# 字段与加载语义见 docs/plugin-system/design/architecture.md。
+const TEMPLATE_TOML: &str = r#"# 插件清单（pluginkit-build new 生成）。字段与加载语义见 pluginkit 的 README。
 id = "@ID@"
 name = "@NAME@"
 version = "0.1.0"
@@ -470,11 +606,14 @@ api_version = 1
 # 入口脚本（相对本目录）。distribution 默认 source（.rhai 源码交付）；
 # 源码不出作者机器的 grain 字节码分发见 `pluginkit-build grain` / `pack`。
 entry = "main.rhai"
+# 面向某个宿主的插件再写宿主在 pluginkit-host.toml 里声明的 id，别的宿主会拒绝装载：
+# host = "some-host"
+# min_host_version = "1.2.0"
 
 # 申请的权限集。宿主函数按权限「条件注册」：没申请 = 函数不存在，
 # 脚本调用会得到 Function not found——按需申请，最小权限原则。
-# 全部权限与函数清单见 docs/plugin-system/design/api.md；本模板给的是
-# 最小可用集，其余可选：menu/tray/panel/modal/page/hooks/storage/tasks/net/library：
+# 本模板给的是最小可用集，其余内置可选：menu/tray/panel/modal/page/hooks/storage/
+# config/tasks/net/files；宿主自己的权限见它的 pluginkit-host.toml：
 # - "commands"：注册全局命令（register_command），宿主经 call_command 路由；
 # - "ui"：主动弹 toast / 请求重渲染（ui_toast / ui_refresh）。
 permissions = ["commands", "ui"]
@@ -488,10 +627,10 @@ description = "@ID@（pluginkit-build new 脚手架）"
 
 /// 最小 main.rhai 模板。
 const TEMPLATE_RHAI: &str = r#"// 最小插件示例（pluginkit-build new 生成）：注册一个命令 + 弹一条 toast。
-// 完整宿主 API（按权限分组）见 docs/plugin-system/design/api.md；
-// 能力表唯一真源：crates/pluginkit/src/capabilities.rs（改 API 先改表）。
+// 宿主 API 按权限分组，见 pluginkit 的 README「脚本能用什么」。
+// 要弹 toast，宿主得先注册界面回调（UiDelegate）；命令不依赖它。
 
-// 插件加载后的唯一初始化入口：注册/订阅都写在这里。
+// 每次激活时调用（加载、重新启用、热重载）：注册/订阅都写在这里。
 fn plugin_init() {
     // 注册全局命令 "hello"，宿主把它路由到下面的 cmd_hello（权限: commands）。
     register_command("hello", "cmd_hello");
@@ -544,8 +683,8 @@ fn is_legal_id(id: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
-/// 同级目录 id 冲突检查：脚手架常落在插件根目录（如 docs/plugin-system/
-/// plugins/），与已有插件撞 id 会导致宿主按 id 卸载互相覆盖。宽松提取各
+/// 同级目录 id 冲突检查：脚手架常落在插件根目录（如 plugins/），与已有
+/// 插件撞 id 会导致宿主按 id 卸载互相覆盖。宽松提取各
 /// 清单的 id 行（解析失败不视为冲突）。
 fn sibling_id_conflict(target: &Path, id: &str) -> Option<String> {
     let parent = target.parent()?;
@@ -976,8 +1115,9 @@ fn extract_call_region(chars: &[char], open: usize) -> Option<(usize, String)> {
     None
 }
 
-/// 启发式 register_* 校验：第二参（fn_name 字符串字面量）在脚本里应有同名
-/// 顶层 fn（否则运行期 Function not found）。文本级粗匹配。
+/// 启发式 register_* 校验：handler 位置（字符串字面量）在脚本里应有同名
+/// 顶层 fn。运行期登记时就拒绝不存在的 handler，所以这是必然出错项。
+/// handler 位置不是字符串字面量（变量、拼接）时无法判断，跳过。文本级粗匹配。
 fn scan_register_issues(text: &str, defined: &HashSet<String>) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut issues = Vec::new();
@@ -1062,7 +1202,11 @@ fn scan_contract_issues(
 ) -> Vec<(bool, String)> {
     let mut issues: Vec<(bool, String)> = Vec::new();
     let tasks: Vec<&str> = descriptor.tasks.iter().map(|t| t.kind.as_str()).collect();
-    let handlers: Vec<&str> = descriptor.handlers.iter().map(|h| h.name.as_str()).collect();
+    let handlers: Vec<&str> = descriptor
+        .handlers
+        .iter()
+        .map(|h| h.name.as_str())
+        .collect();
     let mut events: Vec<&str> = pluginkit::builtin_hook_events()
         .map(|(name, _)| name)
         .collect();
@@ -1134,6 +1278,17 @@ fn scan_contract_issues(
                 false,
                 format!("hook 事件 {event:?} 不在宿主声明的事件里（宿主可能永远不会触发它）"),
             ));
+        } else if let Some(permission) = descriptor
+            .hook_events
+            .iter()
+            .find(|e| e.name == event)
+            .and_then(|e| e.permission.as_deref())
+            && !requested.contains(permission)
+        {
+            issues.push((
+                true,
+                format!("hook 事件 {event:?} 需要 {permission:?} 权限，清单没申请"),
+            ));
         }
     }
     for node in extract_string_literals(text)
@@ -1162,6 +1317,48 @@ fn scan_contract_issues(
     issues
 }
 
+enum HostMismatchKind {
+    /// 运行期一定拒绝。
+    Certain(String),
+    /// 描述文件没写 id / version，运行期只告警。
+    Unverifiable(String),
+}
+
+/// 插件声明的宿主与描述文件差在哪；相符返回 None。插件没声明宿主时也
+/// 返回 None。
+fn host_mismatch(
+    manifest: &PluginManifest,
+    descriptor: &HostDescriptor,
+) -> Option<HostMismatchKind> {
+    let wanted = manifest.host.as_deref()?;
+    match descriptor.id.as_deref() {
+        Some(id) if id != wanted => {
+            return Some(HostMismatchKind::Certain(format!("当前宿主是 {id:?}")));
+        }
+        None => {
+            return Some(HostMismatchKind::Unverifiable(format!(
+                "插件面向 {wanted:?}，宿主描述文件没写 id，运行期无法核对"
+            )));
+        }
+        _ => {}
+    }
+    let min = manifest.min_host_version.as_deref()?;
+    match descriptor
+        .version
+        .as_deref()
+        .and_then(|version| pluginkit::manifest::compare_versions(version, min))
+    {
+        Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal) => None,
+        Some(std::cmp::Ordering::Less) => Some(HostMismatchKind::Certain(format!(
+            "要求 {wanted} >= {min}，当前是 {}",
+            descriptor.version.as_deref().unwrap_or_default()
+        ))),
+        None => Some(HostMismatchKind::Unverifiable(format!(
+            "插件要求 {wanted} >= {min}，宿主描述文件没写 version，运行期无法核对"
+        ))),
+    }
+}
+
 fn cmd_check(args: &[String]) -> Result<(), String> {
     let (positional, opts) = parse_opts(args);
     let dir = Path::new(positional.as_deref().ok_or("缺少 plugin_dir 参数")?);
@@ -1186,7 +1383,9 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(pluginkit::MANIFEST_FILE),
-        manifest.id, manifest.version, manifest.api_version
+        manifest.id,
+        manifest.version,
+        manifest.api_version
     ));
 
     // -- 权限拼写：内置表 + 宿主描述文件（显式 --host，否则从插件目录
@@ -1233,6 +1432,27 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         rep.warn(warning);
     }
     let requested = manifest.permission_set();
+
+    // -- 面向的宿主：插件声明了 host / min_host_version 时，与宿主描述文件
+    //    声明的 id / version 核对（运行期装载、安装都按它拒绝）--
+    match (
+        manifest.host.as_deref(),
+        descriptor.as_ref().map(|(_, descriptor)| descriptor),
+    ) {
+        (None, _) => {}
+        (Some(wanted), None) => {
+            rep.ok(&format!(
+                "宿主: 插件面向 {wanted:?}；没有宿主描述文件，未校验"
+            ));
+        }
+        (Some(wanted), Some(descriptor)) => match host_mismatch(&manifest, descriptor) {
+            None => rep.ok(&format!("宿主: 面向 {wanted:?}，与宿主描述文件一致")),
+            Some(HostMismatchKind::Certain(why)) => {
+                rep.fail(&format!("宿主: 插件面向 {wanted:?}，{why}"))
+            }
+            Some(HostMismatchKind::Unverifiable(why)) => rep.warn(&format!("宿主: {why}")),
+        },
+    }
 
     // -- 入口文件（source 模式必需；grain 模式源码可选，仅启发式扫描用）--
     let entry_path = dir.join(&manifest.entry);
@@ -1416,7 +1636,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
                 rep.ok("register_* handler 校验（启发式）: 均指向已定义的顶层 fn");
             } else {
                 for issue in reg_issues {
-                    rep.warn(&format!("register_* handler 校验（启发式）: {issue}"));
+                    rep.fail(&format!("register_* handler 校验: {issue}（登记时会报错）"));
                 }
             }
             // -- 宿主契约：task_run 类型 / host_call 处理器 / hook 事件 /
@@ -1485,6 +1705,10 @@ permission = "library"
 [[hook_events]]
 name = "game_started"
 
+[[hook_events]]
+name = "session_started"
+permission = "library"
+
 [[handlers]]
 name = "library_selected"
 permission = "library"
@@ -1530,7 +1754,11 @@ opts_schema = { type = "object", properties = { size = { type = "integer" } } }
             ]
         );
         // 清单都申请了就只剩写错的那一条
-        let issues = scan_contract_issues(script, &descriptor, &requested(&["commands", "library", "ui"]));
+        let issues = scan_contract_issues(
+            script,
+            &descriptor,
+            &requested(&["commands", "library", "ui"]),
+        );
         assert_eq!(issues.len(), 1);
         assert!(!issues[0].0);
     }
@@ -1547,10 +1775,7 @@ opts_schema = { type = "object", properties = { size = { type = "integer" } } }
             true,
         );
         assert_eq!(called_string_args(&text, "task_run"), ["http", "cdn"]);
-        assert_eq!(
-            called_string_args(&text, "host_call"),
-            ["library_selected"]
-        );
+        assert_eq!(called_string_args(&text, "host_call"), ["library_selected"]);
         assert!(called_string_args(&text, "nope").is_empty());
     }
 
@@ -1566,9 +1791,11 @@ opts_schema = { type = "object", properties = { size = { type = "integer" } } }
         assert!(scan_contract_issues(&strip_src(ok, true), &d, &requested(&["chrome"])).is_empty());
         // 宿主给 x_* 节点声明了权限、清单没申请：必然画出占位
         let ungranted = scan_contract_issues(&strip_src(ok, true), &d, &requested(&[]));
-        assert!(ungranted
-            .iter()
-            .any(|(e, m)| *e && m.contains(r#""x_game_canvas" 节点需要 "chrome" 权限"#)));
+        assert!(
+            ungranted
+                .iter()
+                .any(|(e, m)| *e && m.contains(r#""x_game_canvas" 节点需要 "chrome" 权限"#))
+        );
 
         let bad = r#"
             fn a() { task_run("cdn", #{}); task_run("cdn", #{}); }
@@ -1597,14 +1824,85 @@ opts_schema = { type = "object", properties = { size = { type = "integer" } } }
     }
 
     #[test]
+    fn host_mismatch_separates_certain_refusals_from_unverifiable_ones() {
+        let host = HostDescriptor::parse("id = \"anyemu\"\nversion = \"0.4.2\"\n").unwrap();
+        let plugin = |host: Option<&str>, min: Option<&str>| PluginManifest {
+            host: host.map(str::to_string),
+            min_host_version: min.map(str::to_string),
+            ..PluginManifest::default()
+        };
+        assert!(host_mismatch(&plugin(None, None), &host).is_none());
+        assert!(host_mismatch(&plugin(Some("anyemu"), Some("0.4.2")), &host).is_none());
+        assert!(matches!(
+            host_mismatch(&plugin(Some("other"), None), &host),
+            Some(HostMismatchKind::Certain(_))
+        ));
+        assert!(matches!(
+            host_mismatch(&plugin(Some("anyemu"), Some("0.4.3")), &host),
+            Some(HostMismatchKind::Certain(_))
+        ));
+        // 描述文件没写 id / version：运行期只告警
+        let bare = HostDescriptor::default();
+        assert!(matches!(
+            host_mismatch(&plugin(Some("anyemu"), None), &bare),
+            Some(HostMismatchKind::Unverifiable(_))
+        ));
+    }
+
+    #[test]
+    fn hook_event_permission_is_a_certain_error() {
+        let d = HostDescriptor::parse(DESCRIPTOR).unwrap();
+        let text = strip_src(
+            r#"fn init() { register_hook("session_started", "on"); }"#,
+            true,
+        );
+        let issues = scan_contract_issues(&text, &d, &requested(&["hooks"]));
+        assert_eq!(
+            issues,
+            [(
+                true,
+                "hook 事件 \"session_started\" 需要 \"library\" 权限，清单没申请".to_string()
+            )]
+        );
+        assert!(scan_contract_issues(&text, &d, &requested(&["hooks", "library"])).is_empty());
+    }
+
+    #[test]
     fn task_kind_permission_is_a_certain_error() {
         let d = HostDescriptor::parse(DESCRIPTOR).unwrap();
         let text = strip_src(r#"fn a() { task_run("launch", #{}); }"#, true);
         let denied = scan_contract_issues(&text, &d, &requested(&["tasks"]));
-        assert!(denied
-            .iter()
-            .any(|(e, m)| *e && m.contains(r#""launch" 需要 "library" 权限"#)));
+        assert!(
+            denied
+                .iter()
+                .any(|(e, m)| *e && m.contains(r#""launch" 需要 "library" 权限"#))
+        );
         assert!(scan_contract_issues(&text, &d, &requested(&["library"])).is_empty());
+    }
+
+    #[test]
+    fn register_scan_checks_the_handler_position_of_each_register_fn() {
+        let defined: HashSet<String> = ["go".to_string(), "render".to_string()]
+            .into_iter()
+            .collect();
+        let good = r#"
+            const PANEL = register_panel("main", "render", "right");
+            fn init() { register_command("go", "go"); register_menu("工具/清理", "go"); }
+        "#;
+        assert!(scan_register_issues(&strip_src(good, true), &defined).is_empty());
+        // handler 位置的字面量没有同名 fn；注释里的登记不算
+        let bad = r#"
+            // register_command("x", "nope");
+            fn init() {
+                register_command("a", "gone");
+                register_modal("m", "标题", "opener");
+                register_hook("startup", fn_var);
+            }
+        "#;
+        let issues = scan_register_issues(&strip_src(bad, true), &defined);
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert!(issues[0].contains("register_command") && issues[0].contains(r#""gone""#));
+        assert!(issues[1].contains("register_modal") && issues[1].contains(r#""opener""#));
     }
 
     #[test]
@@ -1704,6 +2002,123 @@ opts_schema = { type = "object", properties = { size = { type = "integer" } } }
         );
     }
 
+    // ---- run ----
+
+    fn write_plugin_dir(dir: &Path, script: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.kdl"),
+            "id \"cli-demo\"\nname \"CLI Demo\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("main.rhai"), script).unwrap();
+    }
+
+    #[test]
+    fn run_loads_calls_a_function_and_prints_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins/cli-demo");
+        write_plugin_dir(
+            &dir,
+            r#"let count = 1;
+fn bump(n) { count += n; log_info("count = " + count); count; }
+"#,
+        );
+        let arg = dir.to_string_lossy().to_string();
+        // 没有宿主描述文件、没找到时不提
+        let out = run(std::slice::from_ref(&arg)).unwrap();
+        assert_eq!(out[0], "已加载 cli-demo v0.1.0（权限: （无））");
+        let out = run(&[arg.clone(), "--call".into(), "bump".into(), "40".into()]).unwrap();
+        assert_eq!(out[1], "bump = 41");
+        assert!(out[3].contains("count = 41"), "{out:?}");
+        // 参数个数不对：rhai 按签名找不到函数，错误和日志一起报出来
+        let err = run(&[
+            arg.clone(),
+            "--call".into(),
+            "bump".into(),
+            "1".into(),
+            "2".into(),
+        ])
+        .unwrap_err();
+        assert!(err.contains("调用 bump 失败"), "{err}");
+
+        // 向上的宿主描述文件被找到并登记：宿主自己的权限不再告警
+        std::fs::write(
+            tmp.path().join("pluginkit-host.toml"),
+            "[[permissions]]\nname = \"platform\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plugin.kdl"),
+            "id \"cli-demo\"\nname \"CLI Demo\"\npermissions \"platform\"\n",
+        )
+        .unwrap();
+        let out = run(std::slice::from_ref(&arg)).unwrap();
+        assert!(out[0].starts_with("宿主描述: "), "{out:?}");
+        assert!(!out.iter().any(|l| l.contains("未知权限")), "{out:?}");
+        // --host 指定的描述文件优先
+        let out = run(&[
+            arg.clone(),
+            "--host".into(),
+            tmp.path()
+                .join("pluginkit-host.toml")
+                .to_string_lossy()
+                .to_string(),
+        ])
+        .unwrap();
+        assert!(out[0].starts_with("宿主描述: "));
+    }
+
+    #[test]
+    fn run_reports_load_and_call_failures_after_printing_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cli-demo");
+        write_plugin_dir(
+            &dir,
+            "fn plugin_init() { log_error(\"boom\"); throw \"init 失败\"; }",
+        );
+        let arg = dir.to_string_lossy().to_string();
+        let err = run(std::slice::from_ref(&arg)).unwrap_err();
+        assert!(err.contains("init 失败"), "{err}");
+        assert!(
+            err.contains("[Error] boom"),
+            "失败时日志跟着错误出去: {err}"
+        );
+        // 签名策略：装载失败时 main 只打印错误，日志拿不到，所以 run 在错误里带上日志
+        write_plugin_dir(&dir, "fn bump() { 1; }");
+        assert!(
+            run(&[
+                arg.clone(),
+                "--call".into(),
+                "bump".into(),
+                "not json".into()
+            ])
+            .unwrap_err()
+            .contains("不是合法 JSON")
+        );
+        assert!(
+            run(&[arg.clone(), "--call".into(), "nope".into()])
+                .unwrap_err()
+                .contains("调用 nope 失败")
+        );
+        assert!(
+            run(&[arg.clone(), "--nope".into()])
+                .unwrap_err()
+                .contains("不认识的参数")
+        );
+        assert!(run(&[]).unwrap_err().contains("缺少 <plugin_dir>"));
+        assert!(
+            run(&["--host".into()])
+                .unwrap_err()
+                .contains("要跟文件路径")
+        );
+        assert!(
+            run(&[arg, "--call".into()])
+                .unwrap_err()
+                .contains("要跟函数名")
+        );
+    }
+
     // ---- install / list ----
 
     fn zip_bytes(entries: &[(&str, &str)]) -> Vec<u8> {
@@ -1719,11 +2134,16 @@ opts_schema = { type = "object", properties = { size = { type = "integer" } } }
 
     const PLUGIN_TOML: &str = "id = \"cli-demo\"\nname = \"CLI Demo\"\nversion = \"0.1.0\"\napi_version = 1\npermissions = [\"commands\"]\n";
     const PLUGIN_TOML_V2: &str = "id = \"cli-demo\"\nname = \"CLI Demo\"\nversion = \"0.2.0\"\napi_version = 1\npermissions = [\"commands\", \"storage\"]\nnet_urls = [\"https://api.example.com/*\"]\n";
-    const SCRIPT: &str = "fn plugin_init() { register_command(\"hi\", \"say_hi\"); }\nfn say_hi() { \"你好\"; }\n";
+    const SCRIPT: &str =
+        "fn plugin_init() { register_command(\"hi\", \"say_hi\"); }\nfn say_hi() { \"你好\"; }\n";
 
     fn write_plugin_zip(dir: &Path, name: &str, manifest: &str) -> Vec<String> {
         let zip = dir.join(name);
-        std::fs::write(&zip, zip_bytes(&[("plugin.toml", manifest), ("main.rhai", SCRIPT)])).unwrap();
+        std::fs::write(
+            &zip,
+            zip_bytes(&[("plugin.toml", manifest), ("main.rhai", SCRIPT)]),
+        )
+        .unwrap();
         install(&[
             zip.to_string_lossy().to_string(),
             "--root".into(),
@@ -1759,12 +2179,29 @@ opts_schema = { type = "object", properties = { size = { type = "integer" } } }
     fn install_rejects_signed_without_a_key_and_bad_keys() {
         let tmp = tempfile::tempdir().unwrap();
         let zip = tmp.path().join("v1.zip");
-        std::fs::write(&zip, zip_bytes(&[("plugin.toml", PLUGIN_TOML), ("main.rhai", SCRIPT)])).unwrap();
+        std::fs::write(
+            &zip,
+            zip_bytes(&[("plugin.toml", PLUGIN_TOML), ("main.rhai", SCRIPT)]),
+        )
+        .unwrap();
         let zip = zip.to_string_lossy().to_string();
         let root = tmp.path().join("plugins").to_string_lossy().to_string();
-        let err = install(&[zip.clone(), "--root".into(), root.clone(), "--signed".into()]).unwrap_err();
+        let err = install(&[
+            zip.clone(),
+            "--root".into(),
+            root.clone(),
+            "--signed".into(),
+        ])
+        .unwrap_err();
         assert!(err.contains("--trusted-key"), "{err}");
-        let err = install(&[zip, "--root".into(), root, "--trusted-key".into(), "not-hex".into()]).unwrap_err();
+        let err = install(&[
+            zip,
+            "--root".into(),
+            root,
+            "--trusted-key".into(),
+            "not-hex".into(),
+        ])
+        .unwrap_err();
         assert!(err.contains("公钥 hex"), "{err}");
     }
 
@@ -1777,14 +2214,22 @@ opts_schema = { type = "object", properties = { size = { type = "integer" } } }
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(out[0].starts_with("cli-demo"), "{}", out[0]);
         assert!(out[0].contains(" v0.1.0"), "{}", out[0]);
-        assert!(out[0].contains("source CLI Demo（签名: 未签名）"), "{}", out[0]);
+        assert!(
+            out[0].contains("source CLI Demo（签名: 未签名）"),
+            "{}",
+            out[0]
+        );
 
         // 签过的插件：没给公钥时看得出签发者；给了可信公钥才判有效
         let dir = root.join("cli-demo");
         let seed = sign::parse_key32(&"11".repeat(32)).unwrap();
         let pubkey = sign::sign_dir(&dir, &seed).unwrap();
         let out = list(&[root.to_string_lossy().to_string()]).unwrap();
-        assert!(out[0].contains(&format!("签名: 已签名，签发公钥 {pubkey}")), "{}", out[0]);
+        assert!(
+            out[0].contains(&format!("签名: 已签名，签发公钥 {pubkey}")),
+            "{}",
+            out[0]
+        );
         let out = list(&[
             root.to_string_lossy().to_string(),
             "--trusted-key".into(),

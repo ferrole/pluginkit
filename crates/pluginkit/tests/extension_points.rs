@@ -1,7 +1,9 @@
 //! 扩展点模型：插件撤销自己的登记（`unregister_*`）；宿主自定义扩展点
 //! 种类要求多个权限、按 schema 校验 `opts`。
 
-use pluginkit::{BreakerConfig, ExtensionKind, HostDescriptor, PluginHost, SandboxPolicy, registry};
+use pluginkit::{
+    BreakerConfig, ExtensionKind, HostDescriptor, PluginHost, SandboxPolicy, registry,
+};
 use serde_json::json;
 
 fn load(host: &PluginHost, id: &str, permissions: &[&str], script: &str) {
@@ -15,16 +17,7 @@ fn load(host: &PluginHost, id: &str, permissions: &[&str], script: &str) {
 }
 
 const PERMS: &[&str] = &[
-    "commands",
-    "menu",
-    "tray",
-    "panel",
-    "modal",
-    "page",
-    "chrome",
-    "hooks",
-    "library",
-    "ui",
+    "commands", "menu", "tray", "panel", "modal", "page", "hooks", "ui",
 ];
 
 /// 两个插件用同一份脚本登记同一批名字：b 的都被改成 `<名字>@b`。撤销的
@@ -40,8 +33,6 @@ fn plugin_init() {
     register_menu("工具/清理", "unused");
     register_context_menu("打开", "unused");
     register_tray_item("状态/退出", "unused");
-    register_game_chrome("shell", "unused");
-    register_library_view("arcade", "街机厅", "unused");
     register_hook("startup", "unused");
     register_command("cleanup", "cleanup");
     register_command("swap", "swap");
@@ -58,8 +49,6 @@ fn cleanup() {
        other_menu: unregister_menu("工具/别的", "unused"),
        tray: unregister_tray_item("状态/退出", "unused"),
        context: unregister_context_menu("打开", "unused"),
-       chrome: unregister_game_chrome("shell"),
-       library_view: unregister_library_view("arcade"),
        hooks: unregister_hook("startup", "unused"),
        missing: unregister_command("never-registered") }
 }
@@ -78,21 +67,14 @@ fn again() { "again"; }
 #[test]
 fn unregister_removes_only_the_plugins_own_registrations() {
     let host = two_plugins();
-    assert_eq!(host.registry_snapshot().command("go").unwrap().plugin_id, "a");
+    assert_eq!(
+        host.registry_snapshot().command("go").unwrap().plugin_id,
+        "a"
+    );
 
     let result = host.call_command("cleanup", &[]).unwrap();
     let yes = json!(true);
-    for key in [
-        "cmd",
-        "panel",
-        "modal",
-        "page",
-        "menu",
-        "tray",
-        "context",
-        "chrome",
-        "library_view",
-    ] {
+    for key in ["cmd", "panel", "modal", "page", "menu", "tray", "context"] {
         assert_eq!(result[key], yes, "{key}: {result}");
     }
     for key in ["foreign_cmd", "foreign_panel", "other_menu", "missing"] {
@@ -104,14 +86,32 @@ fn unregister_removes_only_the_plugins_own_registrations() {
     let registry = host.registry_snapshot();
     assert!(registry.command("go").is_none());
     assert!(registry.command("go@b").is_some_and(|e| e.plugin_id == "b"));
-    assert!(registry.panels().iter().all(|p| p.plugin_id == "b" && p.id == "p@b"));
-    assert!(registry.modals().iter().all(|m| m.plugin_id == "b" && m.id == "m@b"));
-    assert!(registry.pages().iter().all(|p| p.plugin_id == "b" && p.id == "pg@b"));
+    assert!(
+        registry
+            .panels()
+            .iter()
+            .all(|p| p.plugin_id == "b" && p.id == "p@b")
+    );
+    assert!(
+        registry
+            .modals()
+            .iter()
+            .all(|m| m.plugin_id == "b" && m.id == "m@b")
+    );
+    assert!(
+        registry
+            .pages()
+            .iter()
+            .all(|p| p.plugin_id == "b" && p.id == "pg@b")
+    );
     assert!(registry.menus().iter().all(|m| m.plugin_id == "b"));
     assert!(registry.context_menus().iter().all(|m| m.plugin_id == "b"));
-    assert!(registry.game_chromes().iter().all(|c| c.plugin_id == "b"));
-    assert!(registry.library_views().iter().all(|v| v.plugin_id == "b"));
-    assert!(registry.hooks_for("startup").iter().all(|h| h.plugin_id == "b"));
+    assert!(
+        registry
+            .hooks_for("startup")
+            .iter()
+            .all(|h| h.plugin_id == "b")
+    );
 }
 
 #[test]
@@ -120,7 +120,10 @@ fn a_freed_name_can_be_registered_again_by_the_plugin_that_freed_it() {
     assert_eq!(host.call_command("swap", &[]).unwrap(), json!(true));
     // 空出来的短名归重新登记的人；b 的 `go@b` 不会改名回去
     assert_eq!(host.call_command("go", &[]).unwrap(), json!("again"));
-    assert_eq!(host.registry_snapshot().command("go@b").unwrap().plugin_id, "b");
+    assert_eq!(
+        host.registry_snapshot().command("go@b").unwrap().plugin_id,
+        "b"
+    );
 }
 
 #[test]
@@ -208,7 +211,7 @@ fn extension_kind_requires_every_permission() {
     let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
     host.register_extension_kind_with(ExtensionKind {
         name: "view".into(),
-        permissions: vec!["library".into(), "ui".into()],
+        permissions: vec!["catalog".into(), "ui".into()],
         opts_schema: None,
         description: String::new(),
     })
@@ -218,15 +221,19 @@ fn plugin_init() { register_command("attempt", "attempt"); }
 fn attempt() { register_extension("view", "v", "unused", #{}); }
 fn unused() { (); }
 "#;
-    load(&host, "half", &["commands", "library"], script);
+    load(&host, "half", &["commands", "catalog"], script);
     let err = host.call_command("attempt", &[]).unwrap_err().to_string();
     assert!(err.contains("需要权限 [\"ui\"]"), "只报缺的那一个: {err}");
 
     // 清单申请了、宿主没授予：同样的报错
-    load(&host, "denied", &["commands", "library", "ui"], script);
+    load(&host, "denied", &["commands", "catalog", "ui"], script);
     host.set_plugin_grants(
         "denied",
-        Some(["commands".to_string(), "library".into()].into_iter().collect()),
+        Some(
+            ["commands".to_string(), "catalog".into()]
+                .into_iter()
+                .collect(),
+        ),
     )
     .unwrap();
     let err = host.call_command("attempt", &[]).unwrap_err().to_string();
@@ -314,7 +321,7 @@ pattern = { type = "string" }
 
 [[extension_kinds]]
 name = "view"
-permissions = ["library", "ui"]
+permissions = ["catalog", "ui"]
 "#,
     )
     .unwrap();
@@ -328,7 +335,7 @@ permissions = ["library", "ui"]
             .collect::<Vec<_>>(),
         [
             ("route", vec!["commands".to_string()]),
-            ("view", vec!["library".to_string(), "ui".to_string()])
+            ("view", vec!["catalog".to_string(), "ui".to_string()])
         ]
     );
     assert_eq!(kinds[0].description, "库页的路由入口");
@@ -345,7 +352,7 @@ permissions = ["library", "ui"]
     load(
         &host,
         "a",
-        &["commands", "library", "ui"],
+        &["commands", "catalog", "ui"],
         r#"
 fn plugin_init() {
     register_extension("view", "v", "unused", #{ anything: 1 });
@@ -355,7 +362,10 @@ fn unused() { (); }
 "#,
     );
     assert_eq!(host.extensions_of("view")[0].opts, json!({ "anything": 1 }));
-    assert_eq!(host.extensions_of("route")[0].opts, json!({ "pattern": "/a" }));
+    assert_eq!(
+        host.extensions_of("route")[0].opts,
+        json!({ "pattern": "/a" })
+    );
 
     for (src, expected) in [
         (

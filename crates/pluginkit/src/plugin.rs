@@ -2,7 +2,7 @@
 //! 外加宿主/引擎共享的句柄 `HostHandles`。二者都线程安全：`PluginHost`
 //! 可跨线程共享，插件间并行、插件内串行（见 `host.rs`）。
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
@@ -19,7 +19,50 @@ use crate::registry::Registry;
 /// 类型本体与后端实现在 [`crate::storage`]；此处 re-export 维持既有
 /// 公开路径不变（嵌入方 `pluginkit::plugin::StorageMap` 照常可用）。
 pub use crate::storage::StorageMap;
-pub type LogRing = VecDeque<LogEntry>;
+
+/// 插件日志环：总量封顶，满了淘汰持有条目最多的插件的最早一条。只留一个
+/// 插件时淘汰的就是全局最早的一条，与普通环形缓冲相同；话多的插件占满
+/// 环之后，别的插件每写一条只挤掉它的一条，安静插件的日志留得住。
+#[derive(Debug, Default)]
+pub(crate) struct LogRing {
+    pub(crate) entries: VecDeque<LogEntry>,
+    per_plugin: HashMap<String, usize>,
+}
+
+impl LogRing {
+    fn push(&mut self, entry: LogEntry, cap: usize) {
+        if cap == 0 {
+            return;
+        }
+        while self.entries.len() >= cap {
+            let greediest = self
+                .per_plugin
+                .iter()
+                .max_by_key(|(_, count)| **count)
+                .map(|(plugin_id, _)| plugin_id.clone());
+            let Some(greediest) = greediest else {
+                break;
+            };
+            let Some(pos) = self.entries.iter().position(|e| e.plugin_id == greediest) else {
+                break;
+            };
+            self.remove(pos);
+        }
+        *self.per_plugin.entry(entry.plugin_id.clone()).or_default() += 1;
+        self.entries.push_back(entry);
+    }
+
+    fn remove(&mut self, pos: usize) {
+        if let Some(removed) = self.entries.remove(pos)
+            && let Some(count) = self.per_plugin.get_mut(&removed.plugin_id)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.per_plugin.remove(&removed.plugin_id);
+            }
+        }
+    }
+}
 
 /// 取锁助手（忽略中毒）：脚本或宿主函数 panic 不该让一把锁从此每次取用
 /// 都连锁 panic——单线程时代 `RefCell` 没有这种永久损伤，换锁后保持同等韧性。
@@ -158,6 +201,10 @@ pub(crate) struct HostHandles {
     /// 宿主已知 hook 事件：事件名 → 投递范围（register_hook 时未知事件给出
     /// 警告；定向事件拒绝 `call_hook` 广播）。
     pub known_events: RwLock<BTreeMap<String, HookScope>>,
+    /// 订阅某个事件所需的权限（事件名 → 权限），宿主经
+    /// `PluginHost::set_hook_permission` 或描述文件 `[[hook_events]] permission`
+    /// 登记；没登记的事件任何持有 `hooks` 权限的插件都能订阅。
+    pub hook_permissions: RwLock<HashMap<String, String>>,
     /// files 能力域的沙箱根目录（roadmap §2.4）。None = 未配置，
     /// 文件函数一律不注册（「没人消费宁可不存在」）。须在加载插件
     /// 前设置——引擎构建期按此条件注册。
@@ -190,6 +237,11 @@ pub(crate) struct HostHandles {
     /// 熔断策略（`PluginHost::set_breaker_policy`）。调用前先克隆 Arc 再
     /// 放锁：策略是宿主代码，不持锁跑。
     pub breaker_policy: RwLock<Arc<dyn crate::policy::BreakerPolicy>>,
+    /// 密钥配置项（`type = "secret"`）的保管后端（`PluginHost::set_secret_store`）。
+    pub secret_store: crate::config::SharedSecretStore,
+    /// 各插件入口脚本定义的顶层函数名（插件 id → 名字表）。登记类宿主
+    /// 函数据此校验 handler 是否存在；表在编译之后、跑顶层之前填好。
+    pub script_fns: RwLock<HashMap<String, Arc<RwLock<HashSet<String>>>>>,
 }
 
 /// hook 事件的投递范围。
@@ -210,24 +262,19 @@ pub fn builtin_hook_events() -> impl Iterator<Item = (&'static str, HookScope)> 
     DEFAULT_HOOK_EVENTS.iter().copied()
 }
 
-/// 宿主默认已知的 hook 事件及其投递范围（嵌入方可在加载插件前经
-/// `PluginHost::set_known_hook_events` / `PluginHost::declare_hook_event` 扩充）。
+/// pluginkit 自带语义的 hook 事件及其投递范围，任何宿主都用得上。宿主
+/// 自己的事件（经 `PluginHost::declare_hook_event` 或描述文件的
+/// `[[hook_events]]` 登记）不在这里：某个领域的事件名对别的宿主没有意义。
 /// 宿主生命周期事件是广播；只属于一个插件的事件是定向——投给全部插件
 /// 等于让别的插件读到它的界面数据和配置改动。
-/// 游戏生命周期/库扫描事件（game_started 等）对游戏宿主是通用语义，触发点
-/// 由嵌入方自定。
 const DEFAULT_HOOK_EVENTS: &[(&str, HookScope)] = &[
-        ("startup", HookScope::Broadcast),
-        ("ui_event", HookScope::Addressed),
-        ("modal_closed", HookScope::Addressed),
-        ("toast_action", HookScope::Addressed),
-        ("game_started", HookScope::Broadcast),
-        ("game_ended", HookScope::Broadcast),
-        ("library_rescanned", HookScope::Broadcast),
-        ("rom_added", HookScope::Broadcast),
-        // 配置改动（宿主设置界面写入后回投；payload 带 plugin/key/value）
-        ("config_changed", HookScope::Addressed),
-    ];
+    ("startup", HookScope::Broadcast),
+    ("ui_event", HookScope::Addressed),
+    ("modal_closed", HookScope::Addressed),
+    ("toast_action", HookScope::Addressed),
+    // 配置改动（宿主设置界面写入后回投；payload 带 plugin/key/value）
+    ("config_changed", HookScope::Addressed),
+];
 
 pub(crate) fn default_known_events() -> BTreeMap<String, HookScope> {
     DEFAULT_HOOK_EVENTS
@@ -259,53 +306,97 @@ pub struct CallStats {
     pub total_time: Duration,
     /// 单次最长执行时间。
     pub max_time: Duration,
+    /// 累计排队时间：调用开始前等该插件执行锁的时间（同插件的调用串行，
+    /// 前一个调用没跑完，后面的就排在它后面）。
+    pub queue_time: Duration,
 }
 
 impl CallStats {
     /// 平均执行时间；没调用过返回 None。
     pub fn avg_time(&self) -> Option<Duration> {
-        (self.calls != 0).then(|| {
-            Duration::from_nanos((self.total_time.as_nanos() / self.calls as u128) as u64)
-        })
+        (self.calls != 0)
+            .then(|| Duration::from_nanos((self.total_time.as_nanos() / self.calls as u128) as u64))
     }
 }
 
 /// 插件的调用统计，按函数名分组：宿主调用的函数，加上跑过的生命周期
-/// 钩子（`plugin_init` 等）。
+/// 钩子（`plugin_init` 等）。带归属的调用（命令、界面、hook 事件）另外按
+/// 归属记在 [`Self::sites`]。
 #[derive(Debug, Clone, Default)]
 pub struct PluginStats {
     pub functions: BTreeMap<String, CallStats>,
+    /// 按扩展点分组的统计，键是调用时给的归属（如 `命令 "save"`、界面 id）。
+    pub sites: BTreeMap<String, CallStats>,
 }
 
 impl PluginStats {
     /// 各函数的合计。
     pub fn total(&self) -> CallStats {
-        self.functions.values().fold(CallStats::default(), |mut sum, s| {
-            sum.calls += s.calls;
-            sum.errors += s.errors;
-            sum.failures += s.failures;
-            sum.total_time += s.total_time;
-            sum.max_time = sum.max_time.max(s.max_time);
-            sum
-        })
+        self.functions
+            .values()
+            .fold(CallStats::default(), |mut sum, s| {
+                sum.calls += s.calls;
+                sum.errors += s.errors;
+                sum.failures += s.failures;
+                sum.total_time += s.total_time;
+                sum.max_time = sum.max_time.max(s.max_time);
+                sum.queue_time += s.queue_time;
+                sum
+            })
     }
 }
 
 /// 调用统计表。锁是叶子：持有它时不取别的锁，所以查询不排在一次进行中
 /// 的脚本调用后面（执行锁 → 统计表，单向）。
 #[derive(Default)]
-pub(crate) struct StatsTable(Mutex<BTreeMap<String, CallStats>>);
+pub(crate) struct StatsTable {
+    functions: Mutex<BTreeMap<String, CallStats>>,
+    /// 按扩展点（命令、界面、hook 事件）分组的统计：一个函数被多个界面
+    /// 共用时，按函数看不出来是哪个界面在慢或在出错。
+    sites: Mutex<BTreeMap<String, CallStats>>,
+}
 
 impl StatsTable {
     pub(crate) fn snapshot(&self) -> PluginStats {
         PluginStats {
-            functions: lock(&self.0).clone(),
+            functions: lock(&self.functions).clone(),
+            sites: lock(&self.sites).clone(),
         }
+    }
+
+    /// 一次执行完的调用排了多久队。调用结束才记：进行中的调用不出现在
+    /// 统计表里（见 [`Self::snapshot`] 的说明）。
+    pub(crate) fn add_queue_time(&self, fn_name: &str, waited: Duration) {
+        if waited.is_zero() {
+            return;
+        }
+        lock(&self.functions)
+            .entry(fn_name.to_string())
+            .or_default()
+            .queue_time += waited;
+    }
+
+    /// 一次带归属的调用结束：记到那个扩展点名下。
+    pub(crate) fn record_site(
+        &self,
+        site: &str,
+        elapsed: Duration,
+        waited: Duration,
+        err: Option<&PluginError>,
+    ) {
+        let mut sites = lock(&self.sites);
+        let stats = sites.entry(site.to_string()).or_default();
+        stats.calls += 1;
+        stats.errors += u64::from(err.is_some());
+        stats.failures += u64::from(err.is_some_and(PluginError::is_runtime_failure));
+        stats.total_time += elapsed;
+        stats.max_time = stats.max_time.max(elapsed);
+        stats.queue_time += waited;
     }
 
     /// 脚本执行完了一次。
     fn record(&self, fn_name: &str, elapsed: Duration, err: Option<&PluginError>) {
-        let mut table = lock(&self.0);
+        let mut table = lock(&self.functions);
         let stats = table.entry(fn_name.to_string()).or_default();
         stats.calls += 1;
         stats.total_time += elapsed;
@@ -319,7 +410,7 @@ impl StatsTable {
     /// 脚本本身跑完了、宿主在它之后报错（内存状态超限）：这次调用按
     /// 运行错误计。
     pub(crate) fn mark_failure(&self, fn_name: &str) {
-        let mut table = lock(&self.0);
+        let mut table = lock(&self.functions);
         let stats = table.entry(fn_name.to_string()).or_default();
         stats.errors += 1;
         stats.failures += 1;
@@ -357,6 +448,9 @@ pub(crate) struct LoadedPlugin {
     pub(crate) breaker_trips: u32,
     pub(crate) tripped_at: Option<Instant>,
     pub(crate) recovered_at: Option<Instant>,
+    /// 上一次重新初始化中途失败：之后的 `enable` 要从头初始化，不能只调
+    /// `plugin_enable`。
+    pub(crate) init_failed: bool,
     /// 各扩展点（命令、界面、hook 事件）自己的熔断簿记。带归属的调用出错
     /// 记在这里，达到阈值只停那个扩展点。
     pub(crate) sites: HashMap<String, SiteBreaker>,
@@ -432,8 +526,7 @@ impl LoadedPlugin {
             }
         };
         let elapsed = started.elapsed();
-        self.stats
-            .record(fn_name, elapsed, result.as_ref().err());
+        self.stats.record(fn_name, elapsed, result.as_ref().err());
         tracing::debug!(
             target: "pluginkit",
             code = result.as_ref().err().map_or("ok", PluginError::code),
@@ -603,19 +696,17 @@ pub(crate) fn push_log_kv(
     msg: &str,
     kv: Option<serde_json::Value>,
 ) {
-    let mut logs = lock(&handles.logs);
-    if logs.len() >= handles.log_cap {
-        logs.pop_front();
-    }
-    logs.push_back(LogEntry {
-        ts_ms: now_ms(),
-        plugin_id: plugin_id.to_string(),
-        level,
-        message: msg.to_string(),
-        // 先克隆再留 kv 供 tracing 桥——日志量级小，克隆可忽略
-        kv: kv.clone(),
-    });
-    drop(logs);
+    lock(&handles.logs).push(
+        LogEntry {
+            ts_ms: now_ms(),
+            plugin_id: plugin_id.to_string(),
+            level,
+            message: msg.to_string(),
+            // 先克隆再留 kv 供 tracing 桥——日志量级小，克隆可忽略
+            kv: kv.clone(),
+        },
+        handles.log_cap,
+    );
     // tracing 桥（devtools P1-D）：插件日志统一进 tracing，宿主侧接任意
     // sink（文件/console/订阅层）都能看到，不必各自手写。kv 有值时以紧凑
     // JSON 附加——tracing 订阅方也能拿到结构化字段，不必再接 take_logs。

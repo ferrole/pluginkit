@@ -25,13 +25,15 @@ use crate::error::PluginError;
 use crate::manifest::{ConfigItem, ConfigType, Distribution, ManifestSection, PluginManifest};
 
 /// 内置的顶层字段名。宿主认领的清单段不能与之重名。
-pub(crate) const BUILTIN_FIELDS: [&str; 11] = [
+pub(crate) const BUILTIN_FIELDS: [&str; 13] = [
     "id",
     "name",
     "version",
     "api_version",
     "entry",
     "distribution",
+    "host",
+    "min_host_version",
     "permissions",
     "net_urls",
     "config",
@@ -46,7 +48,8 @@ pub(crate) fn parse(src: &str, sections: &[String]) -> Result<PluginManifest, Pl
     let mut seen = std::collections::HashSet::new();
     for node in doc.nodes() {
         let name = node.name().value();
-        if !seen.insert(name) {
+        // config 是可重复的节点：每个块是一项（同 TOML 的 [[config]]）
+        if name != "config" && !seen.insert(name) {
             return Err(at(src, node, format!("字段 {name} 写了两次")));
         }
         match name {
@@ -56,6 +59,8 @@ pub(crate) fn parse(src: &str, sections: &[String]) -> Result<PluginManifest, Pl
             "api_version" => m.api_version = api_version(node, src)?,
             "entry" => m.entry = string(node, src, "")?,
             "distribution" => m.distribution = enum_value(node, src, "")?,
+            "host" => m.host = Some(string(node, src, "")?),
+            "min_host_version" => m.min_host_version = Some(string(node, src, "")?),
             "permissions" => m.permissions = strings(node, src, "")?,
             "net_urls" => m.net_urls = strings(node, src, "")?,
             "config" => m.config.push(config_item(node, src)?),
@@ -92,6 +97,12 @@ pub(crate) fn write(m: &PluginManifest) -> String {
             Distribution::Grain => "grain",
         }),
     );
+    if let Some(host) = &m.host {
+        field(&mut out, "", "host", quoted(host));
+    }
+    if let Some(min) = &m.min_host_version {
+        field(&mut out, "", "min_host_version", quoted(min));
+    }
     field(&mut out, "", "permissions", quoted_list(&m.permissions));
     field(&mut out, "", "net_urls", quoted_list(&m.net_urls));
     for item in &m.config {
@@ -107,6 +118,7 @@ pub(crate) fn write(m: &PluginManifest) -> String {
                 ConfigType::Float => "float",
                 ConfigType::String => "string",
                 ConfigType::Enum => "enum",
+                ConfigType::Secret => "secret",
             }),
         );
         field(&mut out, "    ", "default", value(&item.default));
@@ -142,7 +154,11 @@ fn field(out: &mut String, indent: &str, name: &str, value: impl Display) {
 }
 
 fn quoted_list(items: &[String]) -> String {
-    items.iter().map(|s| quoted(s)).collect::<Vec<_>>().join(" ")
+    items
+        .iter()
+        .map(|s| quoted(s))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `default` 的值：整数、浮点（`#inf` 等关键字原样）、布尔 `#true` / `#false`、字符串。
@@ -223,11 +239,7 @@ fn entry<'a>(node: &'a KdlNode, src: &str, where_: &str) -> Result<&'a KdlEntry,
             node,
             format!("{where_}字段 {name} 缺值（写成 `{name} \"…\"`）"),
         )),
-        _ => Err(at(
-            src,
-            node,
-            format!("{where_}字段 {name} 只能有一个值"),
-        )),
+        _ => Err(at(src, node, format!("{where_}字段 {name} 只能有一个值"))),
     }
 }
 
@@ -284,8 +296,13 @@ fn enum_value<T: DeserializeOwned>(
     where_: &str,
 ) -> Result<T, PluginError> {
     let s = string(node, src, where_)?;
-    serde_json::from_value(serde_json::Value::String(s))
-        .map_err(|e| at(src, node, format!("{where_}字段 {}: {e}", node.name().value())))
+    serde_json::from_value(serde_json::Value::String(s)).map_err(|e| {
+        at(
+            src,
+            node,
+            format!("{where_}字段 {}: {e}", node.name().value()),
+        )
+    })
 }
 
 fn number(node: &KdlNode, src: &str) -> Result<f64, PluginError> {
@@ -329,8 +346,8 @@ fn config_item(node: &KdlNode, src: &str) -> Result<ConfigItem, PluginError> {
             "key" => item.key = string(field, src, "config 项的")?,
             "type" => item.kind = enum_value(field, src, "config 项的")?,
             "default" => {
-                item.default = toml_value(entry(field, src, "config 项的")?.value())
-                    .ok_or_else(|| {
+                item.default =
+                    toml_value(entry(field, src, "config 项的")?.value()).ok_or_else(|| {
                         at(
                             src,
                             field,
@@ -347,7 +364,8 @@ fn config_item(node: &KdlNode, src: &str) -> Result<ConfigItem, PluginError> {
             other => return Err(at(src, field, format!("config 项的未知字段 {other:?}"))),
         }
     }
-    if !has_default {
+    // 密钥没有默认值：`default` 可以不写
+    if !has_default && item.kind != ConfigType::Secret {
         return Err(at(src, node, "config 项缺 default"));
     }
     Ok(item)

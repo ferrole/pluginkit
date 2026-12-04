@@ -2,37 +2,134 @@
 //!
 //! 清单（`[[config]]`）声明 schema，见 [`crate::manifest::ConfigItem`]；
 //! 本模块管运行期的值：脚本 `config_set` 与宿主设置界面的写入都经
-//! [`validate_value`] 过一遍，持久化落在插件私有 KV 存储的保留前缀
-//! `cfg.` 下——与 storage_* 共用同一后端（配额/持久化/检查器全复用），
-//! 但键名空间隔离，`storage_keys` 看不到也不该看到配置键。
+//! [`validate_value`] 过一遍。普通配置落在插件私有 KV 存储的保留前缀
+//! `cfg.` 下；`type = "secret"` 的密钥只经 [`SecretStore`] 进出，宿主没
+//! 注入时同样落 KV（保留前缀 `sec.`，明文）。
+
+use std::sync::{Arc, RwLock};
 
 use serde_json::Value;
 
 use crate::manifest::{ConfigItem, ConfigType};
+use crate::plugin::{lock, lock_read};
+use crate::storage::SharedStorage;
 
 /// KV 存储里配置键的保留前缀。
 pub const CONFIG_KEY_PREFIX: &str = "cfg.";
+/// KV 存储里密钥配置键的保留前缀（宿主没注入 [`SecretStore`] 时用）。
+pub const SECRET_KEY_PREFIX: &str = "sec.";
 
 /// 配置键 → KV 存储键。
 pub fn storage_key(key: &str) -> String {
     format!("{CONFIG_KEY_PREFIX}{key}")
 }
 
-/// KV 存储键是否是配置键（storage_keys / 存储检查器过滤展示用）。
-pub fn is_config_storage_key(storage_key: &str) -> bool {
-    storage_key.starts_with(CONFIG_KEY_PREFIX)
+/// 密钥配置键 → KV 存储键。
+pub fn secret_storage_key(key: &str) -> String {
+    format!("{SECRET_KEY_PREFIX}{key}")
 }
 
-/// 从 KV 存储键还原配置键（`cfg.columns` → `columns`）。
+/// 这个配置项在 KV 存储里的键：密钥用 `sec.` 前缀，其余用 `cfg.`。
+pub fn storage_key_of(item: &ConfigItem) -> String {
+    match item.kind {
+        ConfigType::Secret => secret_storage_key(&item.key),
+        _ => storage_key(&item.key),
+    }
+}
+
+/// KV 存储键是否是配置键（普通配置或密钥）。
+pub fn is_config_storage_key(storage_key: &str) -> bool {
+    storage_key.starts_with(CONFIG_KEY_PREFIX) || is_secret_storage_key(storage_key)
+}
+
+/// KV 存储键是否是密钥配置键：存储检查器、导出界面据此打码。
+pub fn is_secret_storage_key(storage_key: &str) -> bool {
+    storage_key.starts_with(SECRET_KEY_PREFIX)
+}
+
+/// 从 KV 存储键还原配置键（`cfg.columns` / `sec.api_key` → 去掉前缀）。
 pub fn config_key_of(storage_key: &str) -> &str {
     storage_key
         .strip_prefix(CONFIG_KEY_PREFIX)
+        .or_else(|| storage_key.strip_prefix(SECRET_KEY_PREFIX))
         .unwrap_or(storage_key)
+}
+
+/// 密钥的保管后端：宿主接系统钥匙串、加密文件之类。pluginkit 不规定
+/// 怎么加密，只保证 `type = "secret"` 的配置值不经过别的路径；没注入时
+/// 密钥落在插件 KV 存储里，和普通 storage 一样是明文。三个方法在脚本的
+/// `config_*` 调用里同步执行，不要慢。
+pub trait SecretStore: Send + Sync {
+    /// 写入或覆盖；出错时原值不动，返回原因。
+    fn set(&self, plugin_id: &str, key: &str, value: &str) -> Result<(), String>;
+    /// 没设过返回 None。
+    fn get(&self, plugin_id: &str, key: &str) -> Option<String>;
+    /// 返回是否确实删过。
+    fn delete(&self, plugin_id: &str, key: &str) -> bool;
+}
+
+/// 宿主注入的密钥保管后端（`PluginHost::set_secret_store`）。
+pub(crate) type SharedSecretStore = RwLock<Option<Arc<dyn SecretStore>>>;
+
+/// 读一个配置项的当前值；没写入过返回声明默认值。
+pub(crate) fn read(
+    storage: &SharedStorage,
+    secrets: &SharedSecretStore,
+    plugin_id: &str,
+    item: &ConfigItem,
+) -> Value {
+    if let Some(store) = secret_store(secrets, item) {
+        return store
+            .get(plugin_id, &item.key)
+            .map(Value::String)
+            .unwrap_or_else(|| default_json(item));
+    }
+    lock(storage)
+        .get(&(plugin_id.to_string(), storage_key_of(item)))
+        .unwrap_or_else(|| default_json(item))
+}
+
+/// 写一个配置项（已校验的值）。
+pub(crate) fn write(
+    storage: &SharedStorage,
+    secrets: &SharedSecretStore,
+    plugin_id: &str,
+    item: &ConfigItem,
+    value: Value,
+) -> Result<(), String> {
+    if let Some(store) = secret_store(secrets, item) {
+        return store
+            .set(plugin_id, &item.key, value.as_str().unwrap_or_default())
+            .map_err(|e| format!("密钥保管后端写入失败: {e}"));
+    }
+    lock(storage).set((plugin_id.to_string(), storage_key_of(item)), value);
+    Ok(())
+}
+
+/// 删一个配置项的写入值，返回是否删过。
+pub(crate) fn delete(
+    storage: &SharedStorage,
+    secrets: &SharedSecretStore,
+    plugin_id: &str,
+    item: &ConfigItem,
+) -> bool {
+    if let Some(store) = secret_store(secrets, item) {
+        return store.delete(plugin_id, &item.key);
+    }
+    lock(storage).delete(&(plugin_id.to_string(), storage_key_of(item)))
+}
+
+/// 密钥项且宿主注入了后端时取出后端句柄；不在持锁时调宿主代码。
+fn secret_store(secrets: &SharedSecretStore, item: &ConfigItem) -> Option<Arc<dyn SecretStore>> {
+    item.is_secret()
+        .then(|| lock_read(secrets).clone())
+        .flatten()
 }
 
 /// 声明的默认值 → JSON（KV 存储与脚本侧的统一值形态）。
 pub fn default_json(item: &ConfigItem) -> Value {
     match item.kind {
+        ConfigType::Secret => Value::String(String::new()),
         ConfigType::Bool => Value::Bool(item.default.as_bool().unwrap_or(false)),
         ConfigType::Int => Value::from(item.default.as_integer().unwrap_or(0)),
         ConfigType::Float => Value::from(
@@ -98,7 +195,7 @@ pub fn validate_value(item: &ConfigItem, value: &Value) -> Result<(), String> {
                 return Err(format!("config {}: {d} 超过上界 {max}", item.key));
             }
         }
-        ConfigType::String => {
+        ConfigType::String | ConfigType::Secret => {
             if !value.is_string() {
                 return Err(format!(
                     "config {}: 需要字符串，得到 {}",

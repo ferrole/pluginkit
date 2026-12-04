@@ -7,16 +7,9 @@
 use serde_json::Value;
 
 const TYPES: [&str; 7] = [
-    "object",
-    "array",
-    "string",
-    "number",
-    "integer",
-    "boolean",
-    "null",
+    "object", "array", "string", "number", "integer", "boolean", "null",
 ];
-const KEYWORDS: &str =
-    "type、enum、required、properties、additionalProperties、items、description";
+const KEYWORDS: &str = "type、enum、required、properties、additionalProperties、items、description";
 
 /// schema 里只有受支持的关键字。登记扩展点种类时调。
 pub fn check_supported(schema: &Value) -> Result<(), String> {
@@ -74,6 +67,12 @@ fn check(schema: &Value, path: &str) -> Result<(), String> {
 /// 都受支持时才会走到这里，没写关键字的方面不校验。
 pub fn validate(schema: &Value, value: &Value) -> Result<(), String> {
     validate_at(schema, value, "opts")
+}
+
+/// [`validate`]，但报错里的根名字用 `root`（不叫 `opts` 的值用它，如任务的
+/// payload）。
+pub fn validate_named(schema: &Value, value: &Value, root: &str) -> Result<(), String> {
+    validate_at(schema, value, root)
 }
 
 fn validate_at(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
@@ -201,13 +200,34 @@ mod tests {
     fn rejects_and_names_the_offending_item() {
         let cases = [
             (json!({}), "opts 缺少必填项 pattern"),
-            (json!({ "pattern": 1 }), "opts.pattern 应为 string，实际是 number"),
-            (json!({ "pattern": "x", "priority": 3 }), "opts.priority 的值 3 不在可选范围内 [0, 1, 2]"),
-            (json!({ "pattern": "x", "priority": 1.5 }), "opts.priority 应为 integer，实际是 number"),
-            (json!({ "pattern": "x", "tags": ["a", 1] }), "opts.tags[1] 应为 string，实际是 number"),
-            (json!({ "pattern": "x", "match": { "port": "80" } }), "opts.match 缺少必填项 host"),
-            (json!({ "pattern": "x", "match": { "host": 7, "port": 80 } }), "opts.match.host 应为 string，实际是 number"),
-            (json!({ "pattern": "x", "other": 1 }), "opts.other 不在 schema 里（additionalProperties = false）"),
+            (
+                json!({ "pattern": 1 }),
+                "opts.pattern 应为 string，实际是 number",
+            ),
+            (
+                json!({ "pattern": "x", "priority": 3 }),
+                "opts.priority 的值 3 不在可选范围内 [0, 1, 2]",
+            ),
+            (
+                json!({ "pattern": "x", "priority": 1.5 }),
+                "opts.priority 应为 integer，实际是 number",
+            ),
+            (
+                json!({ "pattern": "x", "tags": ["a", 1] }),
+                "opts.tags[1] 应为 string，实际是 number",
+            ),
+            (
+                json!({ "pattern": "x", "match": { "port": "80" } }),
+                "opts.match 缺少必填项 host",
+            ),
+            (
+                json!({ "pattern": "x", "match": { "host": 7, "port": 80 } }),
+                "opts.match.host 应为 string，实际是 number",
+            ),
+            (
+                json!({ "pattern": "x", "other": 1 }),
+                "opts.other 不在 schema 里（additionalProperties = false）",
+            ),
         ];
         for (value, expected) in cases {
             assert_eq!(validate(&schema(), &value), Err(expected.to_string()));

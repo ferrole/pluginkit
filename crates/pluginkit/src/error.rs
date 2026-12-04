@@ -12,6 +12,10 @@ pub enum PluginError {
     Manifest(String),
     #[error("api_version 不兼容: 插件要求 {need}, 宿主最高支持 {have}")]
     ApiVersion { need: u32, have: u32 },
+    /// 插件清单声明了面向的宿主（`host` / `min_host_version`），与当前宿主
+    /// 在描述文件里声明的 id / 版本不符。装载和安装都拒绝。
+    #[error("插件面向的宿主不符: 需要 {wanted}，当前宿主 {have}")]
+    HostMismatch { wanted: String, have: String },
     #[error("脚本编译失败: {0}")]
     Compile(String),
     #[error("脚本运行错误: {0}")]
@@ -126,7 +130,7 @@ impl PluginError {
     }
 
     /// 稳定的机器可读错误码（日志、指标标签用），不要去匹配 Display 文案。
-    /// 取值：`manifest`、`api_version`、`compile`、`runtime`、`timeout`、
+    /// 取值：`manifest`、`api_version`、`host_mismatch`、`compile`、`runtime`、`timeout`、
     /// `limit.operations` / `limit.data` / `limit.resource` / `limit.state`、
     /// `permission`、`signature`、`fn_missing`、`not_loaded`、`tripped`、
     /// `io`、`storage`。`At` 包装取内层的码。
@@ -134,6 +138,7 @@ impl PluginError {
         match self {
             PluginError::Manifest(_) => "manifest",
             PluginError::ApiVersion { .. } => "api_version",
+            PluginError::HostMismatch { .. } => "host_mismatch",
             PluginError::Compile(_) => "compile",
             PluginError::Runtime(_) => "runtime",
             PluginError::Timeout { .. } => "timeout",

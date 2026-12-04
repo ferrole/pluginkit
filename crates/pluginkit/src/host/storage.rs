@@ -69,11 +69,7 @@ impl PluginHost {
     /// 把某插件的存储整体换成 `rows`：先清空该插件的键，再逐键写入，走
     /// 后端自己的提交路径（对任何存储后端都成立）。覆盖安装回滚时用它
     /// 撤掉新版本 `plugin_migrate` 的改动；宿主导入、撤销也可以用。
-    pub fn replace_plugin_storage(
-        &self,
-        plugin_id: &str,
-        rows: Vec<(String, serde_json::Value)>,
-    ) {
+    pub fn replace_plugin_storage(&self, plugin_id: &str, rows: Vec<(String, serde_json::Value)>) {
         let mut store = lock(&self.handles.storage);
         store.retain_plugin(plugin_id);
         for (key, value) in rows {
@@ -106,11 +102,12 @@ impl PluginHost {
     pub fn config_value_of(&self, plugin_id: &str, key: &str) -> Option<serde_json::Value> {
         let manifest = self.manifest_of(plugin_id)?;
         let item = manifest.config.iter().find(|i| i.key == key)?;
-        Some(
-            lock(&self.handles.storage)
-                .get(&(plugin_id.to_string(), crate::config::storage_key(key)))
-                .unwrap_or_else(|| crate::config::default_json(item)),
-        )
+        Some(crate::config::read(
+            &self.handles.storage,
+            &self.handles.secret_store,
+            plugin_id,
+            item,
+        ))
     }
 
     /// 全部已声明配置键的当前值（未写入的回默认值），按声明顺序。
@@ -147,11 +144,13 @@ impl PluginHost {
             ));
         };
         crate::config::validate_value(&item, &value)?;
-        lock(&self.handles.storage).set(
-            (plugin_id.to_string(), crate::config::storage_key(key)),
+        crate::config::write(
+            &self.handles.storage,
+            &self.handles.secret_store,
+            plugin_id,
+            &item,
             value,
-        );
-        Ok(())
+        )
     }
 
     /// 恢复某插件全部声明配置键的默认值，返回删除的写入数（0 = 本就
@@ -160,12 +159,50 @@ impl PluginHost {
         let Some(items) = self.manifest_of(plugin_id).map(|m| m.config.clone()) else {
             return 0;
         };
-        let mut store = lock(&self.handles.storage);
         items
             .iter()
             .filter(|item| {
-                store.delete(&(plugin_id.to_string(), crate::config::storage_key(&item.key)))
+                crate::config::delete(
+                    &self.handles.storage,
+                    &self.handles.secret_store,
+                    plugin_id,
+                    item,
+                )
             })
             .count()
+    }
+
+    /// 换密钥（`type = "secret"` 的配置项）的保管后端：宿主接系统钥匙串、
+    /// 加密文件之类，见 [`crate::config::SecretStore`]。此前的密钥写在插件
+    /// KV 存储里，这次一并搬进新后端；搬到一半出错时返回错误，搬过去的
+    /// 已经生效，剩下的还在 KV 里。之后所有密钥的读写都走新后端，对已加载
+    /// 的插件立即生效，不用重建引擎。
+    pub fn set_secret_store(
+        &self,
+        store: Arc<dyn crate::config::SecretStore>,
+    ) -> Result<(), String> {
+        *lock_write(&self.handles.secret_store) = Some(Arc::clone(&store));
+        let stored: Vec<((String, String), serde_json::Value)> = lock(&self.handles.storage)
+            .snapshot()
+            .into_iter()
+            .filter(|((_, storage_key), _)| crate::config::is_secret_storage_key(storage_key))
+            .collect();
+        for (namespace, value) in stored {
+            let value = value.as_str().unwrap_or_default().to_string();
+            store
+                .set(
+                    &namespace.0,
+                    crate::config::config_key_of(&namespace.1),
+                    &value,
+                )
+                .map_err(|e| {
+                    format!(
+                        "密钥搬进新后端失败（{} / {}）: {e}",
+                        namespace.0, namespace.1
+                    )
+                })?;
+            lock(&self.handles.storage).delete(&namespace);
+        }
+        Ok(())
     }
 }

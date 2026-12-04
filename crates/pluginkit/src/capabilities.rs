@@ -6,7 +6,8 @@
 //! - API 面枚举与文档生成（[`crate::api_surface`]）。
 //!
 //! 两张表：内置的 [`CAPABILITIES`] 是常量、随 crate 发布，只放任何宿主都用
-//! 得上的能力；宿主自己的权限（引擎钩子注册的原生函数、host_call 处理器、
+//! 得上的能力，某个宿主专属的扩展点（如游戏界面、媒体库视图）由宿主自己
+//! 登记成扩展点种类和权限，不进这张表；宿主自己的权限（引擎钩子注册的原生函数、host_call 处理器、
 //! 自定义扩展点种类）在 [`HostPermissions`] 里运行期登记，通常写在宿主描述
 //! 文件里（见 [`crate::host_descriptor`]），静态工具读同一份文件校验拼写。
 //! 宿主没登记的自定义权限只警告不拒绝。
@@ -73,11 +74,6 @@ pub const CAPABILITIES: &[Capability] = &[
         description: "声明平铺页面（整页视图，宿主提供返回按钮，支持手柄导航）并可在脚本里主动打开/关闭",
     },
     Capability {
-        permission: "chrome",
-        functions: &["register_game_chrome", "unregister_game_chrome"],
-        description: "注册游戏界面 chrome 槽位（宿主在游戏运行页渲染插件返回的描述树，画布占位 x_game_canvas 由宿主替换渲染）",
-    },
-    Capability {
         permission: "hooks",
         functions: &["register_hook", "unregister_hook"],
         description: "订阅宿主生命周期/事件钩子",
@@ -122,14 +118,9 @@ pub const CAPABILITIES: &[Capability] = &[
         description: "网络出站：task_run(\"http\", …) 及 runner 声明为网络类的全部后台任务（net_decl 统一门；宿主需装任务执行器，如 HttpTaskRunner + HttpxPolicy：白名单/超时/大小限额 + manifest net_urls 声明）",
     },
     Capability {
-        permission: "library",
-        functions: &["register_library_view", "unregister_library_view"],
-        description: "游戏库联动（宿主自定义，host_call 处理器按此权限 gating）：library_selected（库页当前选中）、open_rom（启动缓存目录内的 cart，或 library_path 精确命中游戏库索引的条目）、close_game（结束当前游戏）、save_to_library（导出到游戏库目录）。register_library_view（注册游戏库列表视图提供者）另需同时申请 ui 权限（双门）",
-    },
-    Capability {
         permission: "ui",
         functions: &["ui_toast", "ui_toast_actions", "ui_refresh"],
-        description: "主动弹 toast 通知（可带动作按钮，点击经 toast_action hook 回投）、请求宿主重渲染本插件 UI（需宿主已注册 UI 回调桥）。register_library_view（库列表视图提供者）还须同时申请 library 权限（双门，登记在 library 名下）",
+        description: "主动弹 toast 通知（可带动作按钮，点击经 toast_action hook 回投）、请求宿主重渲染本插件 UI（需宿主已注册 UI 回调桥）",
     },
 ];
 
@@ -271,8 +262,6 @@ mod tests {
             "ui_open_modal",
             "ui_close_modal",
             "register_page",
-            "register_game_chrome",
-            "register_library_view",
             "ui_open_page",
             "ui_close_page",
             "register_hook",

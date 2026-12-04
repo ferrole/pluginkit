@@ -207,14 +207,8 @@ fn register_extension_absent_until_a_kind_is_registered() {
     .unwrap();
     let err = h.call_plugin_fn("demo", "f", &[]).unwrap_err();
     assert!(err.to_string().contains("register_extension"), "{err}");
-    // 登记种类后对已加载的插件不追溯：重载才生效
+    // 登记第一个种类后，已加载的插件重建引擎，register_extension 出现
     h.register_extension_kind("route", "commands");
-    assert!(h.call_plugin_fn("demo", "f", &[]).is_err());
-    h.reload_script(
-        "demo",
-        r#"fn f() { register_extension("route", "f", #{}); }"#,
-    )
-    .unwrap();
     h.call_plugin_fn("demo", "f", &[]).unwrap();
     assert_eq!(h.extensions_of("route").len(), 1);
 }

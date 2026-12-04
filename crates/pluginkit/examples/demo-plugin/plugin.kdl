@@ -4,7 +4,7 @@ name "HTTP 抓取演示"
 version "0.1.0"
 api_version 1
 entry "main.rhai"
-author "anyemu"
+author "pluginkit"
 description "演示 net/tasks 能力：task_run(\"http\") 后台抓取 + on_task_done 回投 + 策略白名单拒绝"
 permissions "tasks" "net" "storage" "ui"
 // 网络出站声明：安装/启用时宿主把这份清单展示给用户确认。

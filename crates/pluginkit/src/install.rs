@@ -183,14 +183,13 @@ impl PluginHost {
                 .to_string();
             names.push(name);
         }
-        let (root_prefix, manifest_path, manifest_src) =
-            match zip_manifest_name(&names, "")? {
-                Some(path) => (
-                    PathBuf::new(),
-                    path.clone(),
-                    read_manifest_from(&mut archive, &path)?,
-                ),
-                None => {
+        let (root_prefix, manifest_path, manifest_src) = match zip_manifest_name(&names, "")? {
+            Some(path) => (
+                PathBuf::new(),
+                path.clone(),
+                read_manifest_from(&mut archive, &path)?,
+            ),
+            None => {
                 // 找唯一顶层目录里的清单（plugin.toml / plugin.kdl），并要求
                 // 所有条目都在该目录下
                 let top = names
@@ -204,7 +203,8 @@ impl PluginHost {
                     .collect::<std::collections::HashSet<_>>();
                 if top.len() != 1 {
                     return Err(PluginError::Manifest(
-                        "zip 需包含根级清单（plugin.toml 或 plugin.kdl），或所有文件在同一顶层目录".into(),
+                        "zip 需包含根级清单（plugin.toml 或 plugin.kdl），或所有文件在同一顶层目录"
+                            .into(),
                     ));
                 }
                 let top_dir = top.into_iter().next().unwrap();
@@ -231,6 +231,7 @@ impl PluginHost {
             &self.manifest_sections(),
         )?;
         manifest.validate()?;
+        self.check_plugin_host(&manifest)?;
 
         // staging 目录：解压 → 校验 → rename
         std::fs::create_dir_all(plugins_root)?;
@@ -455,6 +456,54 @@ fn read_manifest_from(
     zf.read_to_string(&mut src)
         .map_err(|e| PluginError::Manifest(format!("读 {path} 失败: {e}")))?;
     Ok(src)
+}
+
+/// 安装中途崩溃留下的目录最小要多久才清：正在进行的安装（别的进程）的
+/// staging 目录总是在最近改动过的。
+const LEFTOVER_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// 清掉安装中途崩溃留下的 `.staging-*`、`.old-*` 目录，返回删掉的路径。
+/// 宿主启动时、装载插件之前调一次。只动改动时间早于十分钟前的那种：别的
+/// 进程正在往同一个目录装插件时，它正在用的 staging 目录不会被误删。
+/// 单个目录删不掉只告警、跳过；读不了 `plugins_root` 才报错。
+pub fn sweep_install_leftovers(plugins_root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(LEFTOVER_MIN_AGE)
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let mut removed = Vec::new();
+    for entry in std::fs::read_dir(plugins_root)? {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) => {
+                tracing::warn!(target: "pluginkit", error = %e, "读取插件目录失败");
+                continue;
+            }
+        };
+        let is_leftover = path.is_dir()
+            && path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with(".staging-") || name.starts_with(".old-")
+            });
+        if !is_leftover {
+            continue;
+        }
+        let stale = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified < cutoff);
+        if !stale {
+            continue;
+        }
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => removed.push(path),
+            Err(e) => tracing::warn!(
+                target: "pluginkit",
+                path = %path.display(),
+                error = %e,
+                "安装残留目录删不掉，跳过"
+            ),
+        }
+    }
+    Ok(removed)
 }
 
 fn now_pid() -> u128 {
