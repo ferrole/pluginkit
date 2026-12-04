@@ -835,3 +835,107 @@ fn hits() { hits; }
         });
     }
 }
+
+/// stack 的 `padding`：数字是四边各留的像素数，`true` 用宿主主题的标准留白。
+/// 量的是探针 item 在窗口里的实际位置，对照没有 padding 的同一棵树。
+mod stack_padding {
+    use super::*;
+
+    /// 带自定义主题的探针：宿主的留白档位要能换掉才算可配置。
+    struct ThemedProbe {
+        tree: UiNode,
+        theme: Theme,
+    }
+
+    impl Render for ThemedProbe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let sink = Sink::new("probe", &cx.entity());
+            let items = RefCell::new(Vec::new());
+            let mut nav = NavRegistry {
+                items: &items,
+                focus: &None,
+                zone: None,
+                focused_bounds: None,
+            };
+            div()
+                .size_full()
+                .child(render_node(&self.tree, &sink, &self.theme, &mut nav, None))
+        }
+    }
+
+    impl UiEventTarget for ThemedProbe {
+        fn on_ui_event(&mut self, _ev: UiEvent, _cx: &mut Context<Self>) {}
+    }
+
+    /// 画一棵「容器包一个 id 为 probe 的 item」，返回 item 左上角相对容器的偏移。
+    fn offset(kind: &str, padding: Option<Value>, theme: Theme) -> (f32, f32) {
+        let mut cx = TestAppContext::single();
+        let mut node = json!({
+            "type": kind,
+            "gap": 0,
+            "children": [
+                { "type": "item", "id": "probe", "children": [ { "type": "text", "text": "探针" } ] }
+            ]
+        });
+        if let Some(padding) = padding {
+            node["padding"] = padding;
+        }
+        let handle = cx.add_window(|_, _| ThemedProbe {
+            tree: tree_from_json(node),
+            theme,
+        });
+        let mut visual = VisualTestContext::from_window(handle.into(), &cx);
+        visual.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let origin = visual
+            .debug_bounds("ui-item-probe")
+            .expect("探针 item 应可定位")
+            .origin;
+        (origin.x.into(), origin.y.into())
+    }
+
+    fn assert_offset(actual: (f32, f32), want: f32) {
+        let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(
+            close(actual.0, want) && close(actual.1, want),
+            "四边应各留 {want}px，实际偏移 {actual:?}"
+        );
+    }
+
+    #[test]
+    fn padding_offsets_the_stack_content_on_all_four_sides() {
+        for kind in ["vstack", "hstack"] {
+            // 缺省、false、0：与从前一样没有留白
+            for padding in [None, Some(json!(false)), Some(json!(0))] {
+                assert_offset(offset(kind, padding, Theme::default()), 0.0);
+            }
+            assert_offset(offset(kind, Some(json!(20)), Theme::default()), 20.0);
+        }
+    }
+
+    #[test]
+    fn padding_true_follows_the_host_theme() {
+        // 宿主把标准留白定成 24：写 true 的容器跟着变
+        let roomy = Theme {
+            padding: 24.0,
+            ..Theme::default()
+        };
+        assert_offset(offset("vstack", Some(json!(true)), roomy.clone()), 24.0);
+        assert_offset(offset("hstack", Some(json!(true)), roomy.clone()), 24.0);
+        // 脚本给了数字就以脚本的为准，不看主题
+        assert_offset(offset("vstack", Some(json!(6)), roomy), 6.0);
+        // 没要留白的容器不受宿主调档影响
+        assert_offset(
+            offset(
+                "vstack",
+                None,
+                Theme {
+                    padding: 24.0,
+                    ..Theme::default()
+                },
+            ),
+            0.0,
+        );
+    }
+}

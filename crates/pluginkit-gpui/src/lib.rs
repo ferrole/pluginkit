@@ -22,4 +22,4 @@ pub use render::{NavActivate, NavItem, NodeCtx, NodeEmit, NodeRenderer, Sink, Ui
 pub use theme::Theme;
 #[cfg(feature = "tray")]
 pub use tray::TrayBridge;
-pub use tree::{ButtonKind, TreeError, UiEvent, UiEventKind, UiNode, parse_tree};
+pub use tree::{ButtonKind, TreeError, UiEvent, UiEventKind, UiNode, UiPadding, parse_tree};

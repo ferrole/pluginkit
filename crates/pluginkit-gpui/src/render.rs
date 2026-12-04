@@ -370,6 +370,7 @@ pub(crate) fn build_container(
             align,
             justify,
             wrap,
+            padding,
             ..
         } => {
             // w_full：stack 根按容器宽拉伸——滚动容器里不约束宽度的
@@ -377,6 +378,9 @@ pub(crate) fn build_container(
             // 交叉轴对齐（v1.4）缺省居中（历史行为）；主轴分布（v1.5）
             // 缺省 start（历史行为）。wrap → flex_wrap（自然宽 item）。
             let mut row = div().flex().flex_row().gap(px(*gap)).w_full();
+            if let Some(padding) = padding {
+                row = row.p(px(padding.px(theme.padding)));
+            }
             row = match align {
                 Some(UiAlign::Start) => row.items_start(),
                 Some(UiAlign::End) => row.items_end(),
@@ -400,10 +404,14 @@ pub(crate) fn build_container(
             gap,
             align,
             justify,
+            padding,
             ..
         } => {
             // 同上：交叉轴（水平）缺省拉伸；主轴（垂直）缺省 start。
             let mut col = div().flex().flex_col().gap(px(*gap)).w_full();
+            if let Some(padding) = padding {
+                col = col.p(px(padding.px(theme.padding)));
+            }
             col = match align {
                 Some(UiAlign::Start) => col.items_start(),
                 Some(UiAlign::Center) => col.items_center(),

@@ -95,6 +95,25 @@ impl UiJustify {
     }
 }
 
+/// 容器的内边距（`vstack` / `hstack` 的 `padding`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UiPadding {
+    /// 宿主主题的标准留白（脚本写 `true`，具体多少由宿主的 `Theme::padding` 定）。
+    Theme,
+    /// 脚本给的像素数。
+    Px(f32),
+}
+
+impl UiPadding {
+    /// 这一层实际用的内边距（px）；`theme_padding` 是宿主主题的标准留白。
+    pub fn px(&self, theme_padding: f32) -> f32 {
+        match self {
+            Self::Theme => theme_padding,
+            Self::Px(px) => *px,
+        }
+    }
+}
+
 /// 类型化 UI 节点。控件集一期从紧（够写设置页/信息面板/小型工具页）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiNode {
@@ -104,6 +123,8 @@ pub enum UiNode {
         align: Option<UiAlign>,
         /// 主轴（垂直）分布：start/center/end/between，缺省 start（历史行为）。
         justify: Option<UiJustify>,
+        /// 四边内边距。None = 没有（历史行为）。
+        padding: Option<UiPadding>,
         children: Vec<UiNode>,
     },
     HStack {
@@ -114,6 +135,8 @@ pub enum UiNode {
         justify: Option<UiJustify>,
         /// 主轴放不下时换行（flex_wrap）——自然宽 item 的 chips 行用。
         wrap: bool,
+        /// 四边内边距。None = 没有（历史行为）。
+        padding: Option<UiPadding>,
         children: Vec<UiNode>,
     },
     Text {
@@ -446,11 +469,22 @@ fn parse_node(v: &Value, path: &str) -> Result<UiNode, TreeError> {
                     }
                 },
             };
+            let padding = match map.get("padding") {
+                None | Some(Value::Bool(false)) | Some(Value::Null) => None,
+                Some(Value::Bool(true)) => Some(UiPadding::Theme),
+                Some(v) if v.is_number() => {
+                    Some(UiPadding::Px(v.as_f64().unwrap_or_default() as f32))
+                }
+                Some(_) => {
+                    return Err(err("padding 只接受像素数或 true（宿主的标准留白）", path));
+                }
+            };
             if ty == "vstack" {
                 Ok(UiNode::VStack {
                     gap,
                     align,
                     justify,
+                    padding,
                     children: kids,
                 })
             } else {
@@ -459,6 +493,7 @@ fn parse_node(v: &Value, path: &str) -> Result<UiNode, TreeError> {
                     align,
                     justify,
                     wrap: map.get("wrap").and_then(Value::as_bool).unwrap_or(false),
+                    padding,
                     children: kids,
                 })
             }
@@ -874,6 +909,7 @@ mod tests {
                 align: None,
                 justify: None,
                 wrap: false,
+                padding: None,
                 children: vec![
                     UiNode::Button {
                         id: "go".into(),
@@ -1011,6 +1047,36 @@ mod tests {
         assert!(matches!(node, UiNode::HStack { wrap: true, .. }));
         let node = parse_tree(&json!({ "type": "hstack", "children": [] })).unwrap();
         assert!(matches!(node, UiNode::HStack { wrap: false, .. }));
+
+        // stack.padding：像素数，或 true 表示宿主主题的标准留白；缺省、
+        // false、null 都是没有。
+        let node = parse_tree(&json!({ "type": "vstack", "padding": 12, "children": [] })).unwrap();
+        assert!(matches!(
+            node,
+            UiNode::VStack {
+                padding: Some(UiPadding::Px(12.0)),
+                ..
+            }
+        ));
+        let node =
+            parse_tree(&json!({ "type": "hstack", "padding": true, "children": [] })).unwrap();
+        assert!(matches!(
+            node,
+            UiNode::HStack {
+                padding: Some(UiPadding::Theme),
+                ..
+            }
+        ));
+        for raw in [json!(null), json!(false)] {
+            let node =
+                parse_tree(&json!({ "type": "vstack", "padding": raw, "children": [] })).unwrap();
+            assert!(matches!(node, UiNode::VStack { padding: None, .. }));
+        }
+        let err =
+            parse_tree(&json!({ "type": "vstack", "padding": "12", "children": [] })).unwrap_err();
+        assert!(err.message.contains("padding"), "{err:?}");
+        assert_eq!(UiPadding::Theme.px(24.0), 24.0);
+        assert_eq!(UiPadding::Px(3.0).px(24.0), 3.0);
 
         // v1.5：stack.justify（主轴分布）。
         for (raw, want) in [

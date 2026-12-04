@@ -29,6 +29,7 @@ The full documentation below is in Chinese.
 | 宿主私有 | `x_` 前缀的任意类型名，由宿主登记的渲染闭包处理 |
 
 - 可交互的控件必须带 `id`，事件靠它定位。
+- `vstack` / `hstack` 可以带 `padding`：数字是四边各留的像素数，`true` 表示用宿主主题的标准留白（`Theme.padding`，缺省 8）。不写就没有内边距。宿主改 `Theme.padding` 就能统一调整所有要了标准留白的插件界面，脚本自己给数字的以脚本为准。`margin` 没有对应的属性，兄弟之间的间距用 `gap`。
 - 未知的 `type` 算插件错误：面板原位显示错误信息，也写进插件日志，`error_for` 可以取到。
 - 渲染函数在熔断窗口内出错达到阈值（默认 60 秒内 5 次），只有这个面板、modal 或页面熔断：原位显示「已熔断」，不再执行脚本，同插件的其他界面和命令照常。宿主用 `PluginHost::clear_tripped` 让它重试。
 - 控件事件回投给所在面板、modal 或页面**归属的插件**用 `register_hook("ui_event", …)` 登记的函数，别的插件收不到。参数是 `#{ panel, control, kind: #{ kind, value }, data }`：`panel` 是所在面板、modal 或页面的 id，`control` 是控件 id，`kind.kind` 是 `"Click"`、`"Toggle"`、`"Change"` 或 `"Slide"`，后三种在 `kind.value` 里带新值；控件声明了 `data` 属性时原样带回。
@@ -165,7 +166,7 @@ let content = render_docked(
 | `publish_nav_items`、`drain_nav_sink_from` | 渲染期登记的可聚焦控件表，宿主用它做手柄和方向键导航 |
 | `forget_plugin(plugin_id)` | 插件卸载或停用后调用，清掉它留下的控件状态 |
 | `set_render_timeout` | 渲染调用单独的墙钟时间片；不设就用 `SandboxPolicy::call_timeout` |
-| `Theme::default()`、`dark()`、`light()`，`set_theme` | 配色；不绑定主题库，换主题不用重建桥 |
+| `Theme::default()`、`dark()`、`light()`，`set_theme` | 配色、圆角和间距档位，含 `padding`（容器写 `"padding": true` 时用的标准留白）；不绑定主题库，换主题不用重建桥 |
 
 ## 托盘：`tray` feature
 

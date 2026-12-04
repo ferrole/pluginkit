@@ -224,6 +224,7 @@
 | 17 UI 协议独立成 crate | 未开始 | 等确定要支持多前端再动 |
 | 七、较小的几处 | 大部分已做 | 见下文「较小的几处：第二批」；本地化和无障碍元数据未做，要先定方案 |
 | 工具链：pluginkit-build 独立成 crate | 已做 | 见下文「pluginkit-build 拆成独立 crate」；错误类型仍是 `String`，check 的各项结论只有文字 |
+| 容器的内边距 | 已做 | 见下文「容器的内边距」；只有四边同值的 `padding`，没有 `margin` |
 | 八、工程问题 | 宿主专属内容已移出 | 见下文「宿主专属内容移出核心」；`redb`、`zip` 仍是必选依赖，MSRV 跟随 GPUI，域分离串未动 |
 
 ### 已做的部分对宿主的行为变化
@@ -600,3 +601,12 @@ schema 的取舍：
 - `rand_core` 和 ed25519-dalek 的 `rand_core` feature 从 `pluginkit` 的依赖移到它的 dev-dependencies：只有 keygen 和测试要随机生成密钥。
 
 没做的部分：错误类型仍是 `String`（文字就是命令行打印的那句），没有按子命令分错误种类；`check` 的各项结论只有文字，不带位置（文件、行号）或问题种类，宿主要按种类筛选只能自己匹配文字；`pluginkit-build` 这个 crate 还没有 README。
+
+### 容器的内边距
+
+- `vstack` / `hstack` 新增 `padding`：数字是四边各留的像素数；`true` 表示用宿主主题的标准留白；不写、`false`、`null` 都是没有内边距，已有的插件界面不变。
+- 宿主经 `Theme.padding` 配置标准留白（缺省 8），`set_theme` 换主题即生效。它只影响写了 `"padding": true` 的容器，脚本给了数字的以脚本为准。
+- `UiNode::VStack` / `HStack` 多了 `padding: Option<UiPadding>` 字段，`UiPadding::px(主题留白)` 给出实际像素数；渲染在 `render::build_container` 里做，面板、modal、页面和纯渲染器路径共用。没有内边距时不调 `.p()`，布局与从前逐像素相同。
+- 无头窗口测试量了子元素的实际位置：数字按像素偏移，`true` 跟着主题走。
+
+没做的部分：只有四边同值，没有分边写法和 `margin`；`card` 的内边距（10）仍是写死的；`list` / `grid` / `scroll` 和面板根节点没有 `padding`；负数和不合理的值不校验（与 `gap` 一致）。
