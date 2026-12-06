@@ -19,8 +19,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::{
-    AppContext, Context, HeadlessAppContext, IntoElement, ParentElement, Pixels, Render, Size,
-    Styled, Window, div, px, rgb, size,
+    AppContext, Context, Entity, HeadlessAppContext, IntoElement, ParentElement, Pixels, Render,
+    Size, Styled, Window, div, px, rgb, size,
 };
 use pluginkit::{BreakerConfig, PluginHost, SandboxPolicy};
 use pluginkit_gpui::render::{NavRegistry, Sink, render_node};
@@ -492,6 +492,91 @@ fn render_status() {
     println!("快照: {}", path.display());
 }
 
+/// 扩展点的页签组：每条贡献一页，看页签行、内容框和插件内容合不合。
+struct TabsHostView {
+    bridge: UiBridge,
+    tabs: Entity<pluginkit_gpui::ExtensionTabs<TabsHostView>>,
+}
+
+impl Render for TabsHostView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.tabs.clone())
+    }
+}
+
+impl UiEventTarget for TabsHostView {
+    fn on_ui_event(&mut self, ev: UiEvent, cx: &mut Context<Self>) {
+        self.bridge.dispatch_standard(ev, cx);
+    }
+}
+
+impl pluginkit_gpui::HostView for TabsHostView {
+    fn bridge(&self) -> &UiBridge {
+        &self.bridge
+    }
+    fn bridge_mut(&mut self) -> &mut UiBridge {
+        &mut self.bridge
+    }
+}
+
+fn extension_tabs() {
+    let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
+    host.register_extension_kind("settings_section", "panel");
+    host.load_source(
+        "id = \"tools\"\nname = \"工具箱\"\npermissions = [\"panel\"]\n",
+        r#"
+fn plugin_init() {
+    register_extension("settings_section", "general", "render_general", #{ label: "通用" });
+    register_extension("settings_section", "hotkeys", "render_hotkeys", #{});
+    register_extension("settings_section", "", "render_about", #{});
+}
+fn render_general() {
+    #{ type: "vstack", gap: 10, padding: true, children: [
+        #{ type: "text", text: "通用", strong: true },
+        #{ type: "toggle", id: "auto", label: "启动时自动扫描", checked: true },
+        #{ type: "slider", id: "volume", value: 30, min: 0, max: 100 },
+        #{ type: "button", id: "rescan", label: "重新扫描", kind: "primary" },
+    ] }
+}
+fn render_hotkeys() {
+    #{ type: "vstack", gap: 8, padding: true, children: [
+        #{ type: "text", text: "快捷键", strong: true },
+    ] }
+}
+fn render_about() { #{ type: "text", text: "关于" } }
+"#,
+    )
+    .expect("加载快照插件");
+    let bridge = UiBridge::new(host, snapshot_theme());
+    let mut cx = context();
+    let handle = cx
+        .open_window(size(px(680.0), px(420.0)), |_, cx| {
+            let bridge = bridge;
+            cx.new(|cx| {
+                let this = cx.entity();
+                let palette = pluginkit_gpui::portal_palette(&bridge.theme());
+                let tabs = cx.new(|cx| {
+                    pluginkit_gpui::ExtensionTabs::new("settings_section", palette, &this, cx)
+                });
+                TabsHostView { bridge, tabs }
+            })
+        })
+        .expect("打开无头窗口");
+    for _ in 0..2 {
+        cx.update_window(handle.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("绘制一帧");
+    }
+    let image = cx
+        .capture_screenshot(handle.into())
+        .expect("离屏渲染不可用");
+    let path = snapshot_dir().join("extension-tabs.png");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    image.save(&path).expect("写 PNG");
+    println!("快照: {}", path.display());
+}
+
 fn main() {
     // 平时的 cargo test 不出图；带了 --ignored（或 --include-ignored）才跑
     let wanted = std::env::args().skip(1).any(|arg| {
@@ -504,4 +589,5 @@ fn main() {
     stack_padding_and_margin();
     extension_point();
     portal_panels();
+    extension_tabs();
 }

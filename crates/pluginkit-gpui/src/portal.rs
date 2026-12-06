@@ -64,21 +64,22 @@ use anycms_gpui::{Palette, PortalPanel};
 use gpui_kit::base::dock::{Panel, PanelEvent};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, Render, SharedString, WeakEntity, Window, div, px, rgb,
+    IntoElement, Render, SharedString, WeakEntity, Window, px, rgb,
 };
 use pluginkit::PanelEntry;
 
 use crate::bridge::UiBridge;
 use crate::dock::DockZone;
-use crate::render::{HostView, NavItem};
+use crate::render::HostView;
+use crate::surface::{self, Draw};
 use crate::theme::Theme;
+
+type Nav = Rc<RefCell<Vec<crate::render::NavItem>>>;
 
 pub use anycms_gpui::portal::{
     DockAreaState, DockPlacement, Portal, PortalDock, PortalGroup, PortalLayout, PortalOptions,
     PortalPanelView,
 };
-
-type Nav = Rc<RefCell<Vec<NavItem>>>;
 
 /// 插件主题换成 portal 的调色板。portal 的页签行、内容框和停靠区读这份
 /// 颜色；Theme 里没有的语义色用相近的 token 顶上：底色都是面板色，页签
@@ -181,8 +182,7 @@ impl<H: HostView> PluginPanel<H> {
         portal: Option<Portal>,
         cx: &mut Context<Self>,
     ) -> Self {
-        // 宿主视图重绘（事件泵派发完、宿主自己改了状态）时面板跟着重绘
-        cx.observe(host, |_, _, cx| cx.notify()).detach();
+        surface::follow(cx, host);
         Self {
             name,
             title: entry.plugin_id.clone().into(),
@@ -222,18 +222,6 @@ impl<H: HostView> PluginPanel<H> {
         }
     }
 
-    /// 摘导航条目要改桥，而面板被告知不显示时宿主视图可能正被租用（对账
-    /// 把面板移出排布就跑在宿主的更新里），挪到这一轮更新之后。
-    fn hide_nav(&self, cx: &mut App) {
-        let Some(host) = self.host.upgrade() else {
-            return;
-        };
-        let key = self.key();
-        cx.defer(move |cx| {
-            host.update(cx, |host, _| host.bridge_mut().hide_surface(&key));
-        });
-    }
-
     /// 面板现在在哪条区域（导航条目的分区）。
     fn zone(this: &Entity<Self>, portal: Option<&Portal>, cx: &App) -> &'static str {
         let placement = portal.and_then(|portal| portal.region_of(Portal::panel_id(this), cx));
@@ -258,12 +246,12 @@ impl<H: HostView> Panel for PluginPanel<H> {
 
     fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
         if !active {
-            self.hide_nav(cx);
+            surface::hide_nav(&self.host, &self.key(), cx);
         }
     }
 
     fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.hide_nav(cx);
+        surface::hide_nav(&self.host, &self.key(), cx);
     }
 
     /// 哪块插件面板：对账靠它把重建出来的页签认回去。
@@ -289,25 +277,11 @@ impl<H: HostView> Focusable for PluginPanel<H> {
 
 impl<H: HostView> Render for PluginPanel<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(host) = self.host.upgrade() else {
-            return div().into_any_element();
-        };
-        let zone = Self::zone(&cx.entity(), self.portal.as_ref(), cx);
-        let key = self.key();
         let entry = self.entry.clone();
-        let (content, title) = host.update(cx, |host, cx| {
-            let title = title_of(host.bridge(), &entry);
-            let content = host.bridge_mut().render_surface(
-                &key,
-                Rc::clone(&self.nav),
-                window,
-                cx,
-                |bridge, window, cx| bridge.render_panel(&entry, zone, window, cx),
-            );
-            (content, title)
-        });
-        self.title = title;
-        content
+        let zone = Self::zone(&cx.entity(), self.portal.as_ref(), cx);
+        let draw: Rc<Draw<H>> =
+            Rc::new(move |bridge, window, cx| bridge.render_panel(&entry, zone, window, cx));
+        surface::draw(&self.host, &self.key(), &self.nav, window, cx, &draw)
     }
 }
 
@@ -339,8 +313,6 @@ pub struct HostPanel<H: HostView> {
     focus: FocusHandle,
 }
 
-type Draw<H> = dyn Fn(&mut UiBridge, &mut Window, &mut Context<H>) -> AnyElement;
-
 impl<H: HostView> HostPanel<H> {
     pub fn new(
         name: &'static str,
@@ -349,7 +321,7 @@ impl<H: HostView> HostPanel<H> {
         draw: impl Fn(&mut UiBridge, &mut Window, &mut Context<H>) -> AnyElement + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(host, |_, _, cx| cx.notify()).detach();
+        surface::follow(cx, host);
         Self {
             name,
             title: title.into(),
@@ -391,23 +363,9 @@ impl<H: HostView> HostPanel<H> {
             });
             // 载入是宿主自己调的，这时它还在
             if let Some(host) = host.upgrade() {
-                view.update(cx, |_, cx| {
-                    cx.observe(&host, |_, _, cx| cx.notify()).detach()
-                });
+                view.update(cx, |_, cx| surface::follow(cx, &host));
             }
             view
-        });
-    }
-
-    /// 摘导航条目要改桥，而被告知不显示时宿主视图可能正被租用，挪到这一轮
-    /// 更新之后（同 [`PluginPanel`]）。
-    fn hide_nav(&self, cx: &mut App) {
-        let Some(host) = self.host.upgrade() else {
-            return;
-        };
-        let surface = self.surface.clone();
-        cx.defer(move |cx| {
-            host.update(cx, |host, _| host.bridge_mut().hide_surface(&surface));
         });
     }
 }
@@ -419,12 +377,12 @@ impl<H: HostView> Panel for HostPanel<H> {
 
     fn set_active(&mut self, active: bool, _window: &mut Window, cx: &mut Context<Self>) {
         if !active {
-            self.hide_nav(cx);
+            surface::hide_nav(&self.host, &self.surface, cx);
         }
     }
 
     fn on_removed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.hide_nav(cx);
+        surface::hide_nav(&self.host, &self.surface, cx);
     }
 
     fn dump(&self, _cx: &App) -> PanelState {
@@ -446,20 +404,7 @@ impl<H: HostView> Focusable for HostPanel<H> {
 
 impl<H: HostView> Render for HostPanel<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(host) = self.host.upgrade() else {
-            return div().into_any_element();
-        };
-        let surface = self.surface.clone();
-        let draw = Rc::clone(&self.draw);
-        host.update(cx, |host, cx| {
-            host.bridge_mut().render_surface(
-                &surface,
-                Rc::clone(&self.nav),
-                window,
-                cx,
-                |bridge, window, cx| draw(bridge, window, cx),
-            )
-        })
+        surface::draw(&self.host, &self.surface, &self.nav, window, cx, &self.draw)
     }
 }
 

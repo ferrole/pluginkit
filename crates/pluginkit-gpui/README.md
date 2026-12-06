@@ -159,12 +159,14 @@ let content = render_docked(
 | `render_docked(bridge, state, panels, logs, center, window, cx)` | 左、右、底三区停靠壳；尺寸和开合记在 `PanelDockState`，可以用 `to_json` / `from_json` 持久化 |
 | `render_modal`、`render_page` | 渲染插件声明的 modal 和整页视图，返回 `Result` |
 | `render_extension_point(kind, window, cx)` | 宿主界面里的扩展点：把插件登记到这个种类的贡献排进一个滚动区，见下文 |
+| `render_extension(kind, entry, window, cx)` | 扩展点的单条贡献，整条是一个滚动区 |
 | `set_node_renderer(ty, renderer)` | 登记 `x_*` 私有控件的渲染闭包 |
 | `set_modal_opener`、`set_modal_closer` | 打开 modal 前的确认、关闭后的收尾，都可以不设 |
 | `open_modals`、`close_modal` | 读当前打开的 modal 栈、主动关闭 |
 | `menu_items`、`tray_items`、`build_menu_tree` | 插件登记的菜单项变成 GPUI 菜单；动作是 `PluginMenuAction { plugin_id, fn_name }`，宿主在 `.on_action` 里调 `call_plugin_fn` |
 | `LogsView::new(cap)` | 插件日志视图，每帧把 `host.take_logs()` 推进去 |
 | `publish_nav_items`、`drain_nav_sink_from` | 渲染期登记的可聚焦控件表，宿主用它做手柄和方向键导航 |
+| `render_surface(surface, nav, window, cx, render)` | 把一次渲染登记的可聚焦控件收进界面自己的导航表，给单独重绘的界面用，见下文 |
 | `forget_plugin(plugin_id)` | 插件卸载或停用后调用，清掉它留下的控件状态 |
 | `set_render_timeout` | 渲染调用单独的墙钟时间片；不设就用 `SandboxPolicy::call_timeout` |
 | `Theme::default()`、`dark()`、`light()`，`set_theme` | 配色、圆角和间距档位，含 `padding`（容器写 `"padding": true` 时用的标准留白）；不绑定主题库，换主题不用重建桥 |
@@ -242,6 +244,28 @@ impl Render for AppView {
 - 手柄导航：显示着的面板登记的可聚焦控件排在宿主本帧的表之后，按左、中、右、下的区域次序排；页签切走，它的条目就摘掉。
 - 页签行、内容框和停靠区的颜色由 `portal_palette` 从 `Theme` 换算。换主题时用 `Portal::set_palette` 重新换算一份交给 portal。
 
+### 扩展点的页签组
+
+竖着排不适合条目多的扩展点时，换成页签组：插件登记到这个种类的每条贡献各占一页。
+
+```rust,ignore
+use pluginkit_gpui::tabs::ExtensionTabs;
+
+// cx 是宿主视图的 Context，this 是宿主视图的实体
+let palette = pluginkit_gpui::portal_palette(&self.bridge.theme());
+let sections: Entity<ExtensionTabs<AppView>> =
+    cx.new(|cx| ExtensionTabs::new("settings_section", palette, &this, cx));
+
+// 放进高度受限的容器，页里的内容才会滚动
+div().flex_1().min_h_0().child(sections.clone())
+```
+
+- 页签的标题：登记时 `opts` 里的 `label`（种类的 `opts` schema 要放行这个字段），没有就是登记 id，匿名登记是插件名加序号。
+- 只有当前页画在屏幕上，也只有当前页的可聚焦控件在导航表里。控件事件的 `panel` 和竖着排时一样，是 `<种类>/<插件 id>/<登记 id>`。
+- 选中的页按贡献记：插件卸载之后别的页不会被选错；当前页没了就落到第一页。`select(ix, cx)` 可以由宿主选页，它不读宿主视图，在宿主自己的更新里调也行。
+- 换页签行的样子用 `ExtensionTabs::style(TabVariant::Pill)`。页签行的点击和键盘操作由 anycms-gpui 的 `TabSet` 负责，它的页签和内容框不进手柄导航表。
+- 宿主视图重绘时它跟着重绘。它渲染时要读宿主视图的桥，所以同样要求宿主视图实现 `HostView`。
+
 ## 托盘：`tray` feature
 
 `tray` feature 引入 `tray-icon` 依赖，启用后多出 `TrayBridge`：
@@ -268,7 +292,7 @@ cargo run -p pluginkit-gpui --example plugin_demo --features tray
 cargo test -p pluginkit-gpui
 ```
 
-示例宿主 `plugin_demo` 的插件区是一块 portal：中间是宿主自己的内容，底下那条停靠区放着插件日志，插件面板按 zone 停靠在左、右、下，可以拖着页签换组、分割，或者浮出成独立窗口。它自带两个插件：`demo-tools` 是全控件交互面板，`bad-plugin` 故意出错，演示错误占位和熔断。宿主的主内容区里放了一个扩展点 `home_card`：`demo-tools` 往里注入一张计数卡片（`padding: 12`），`bad-plugin` 注入的那条出错，只占它自己的位置；`demo-tools` 的左区面板用了 `padding: true`，留白跟宿主主题走（示例里定为 12）。测试使用 GPUI 无头测试窗口绘制并注入真实的鼠标事件，面向 macOS，其他平台没有验证过。
+示例宿主 `plugin_demo` 的插件区是一块 portal：中间是宿主自己的内容（一块扩展点和一个扩展点的页签组 `settings_section`），底下那条停靠区放着插件日志，插件面板按 zone 停靠在左、右、下，可以拖着页签换组、分割，或者浮出成独立窗口。它自带两个插件：`demo-tools` 是全控件交互面板，`bad-plugin` 故意出错，演示错误占位和熔断；两个插件都往页签组里放了页，`bad-plugin` 的那一页出错，只占它自己的页签。宿主的主内容区里放了一个扩展点 `home_card`：`demo-tools` 往里注入一张计数卡片（`padding: 12`），`bad-plugin` 注入的那条出错，只占它自己的位置；`demo-tools` 的左区面板用了 `padding: true`，留白跟宿主主题走（示例里定为 12）。测试使用 GPUI 无头测试窗口绘制并注入真实的鼠标事件，面向 macOS，其他平台没有验证过。
 
 ## 依赖
 

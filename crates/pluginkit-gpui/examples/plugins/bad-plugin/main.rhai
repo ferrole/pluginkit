@@ -7,6 +7,8 @@
 fn plugin_init() {
     register_panel("boom-panel", "render", "right");
     register_extension("home_card", "boom-card", "render", #{});
+    // 页签组（settings_section）里也放一页，同样出错：只占它自己的页签。
+    register_extension("settings_section", "boom-section", "render", #{ label: "坏页" });
     register_command("boom", "do_boom");
     log_warn("坏插件已加载，别指望它好好干活");
 }

@@ -1,7 +1,8 @@
 //! plugin-demo：P2 验收 example app（M4 modal/菜单/tray 桥、M5 异步任务）。
 //!
-//! 布局：左侧固定管理面板 + 右侧一块 portal：中间是宿主自己的内容，插件
-//! 面板按 zone 停靠在左、右、下，页签可以拖着换组、分割、浮出窗口；
+//! 布局：左侧固定管理面板 + 右侧一块 portal：中间是宿主自己的内容（一块
+//! 扩展点 + 一个扩展点的页签组），插件面板按 zone 停靠在左、右、下，页签
+//! 可以拖着换组、分割、浮出窗口；
 //! 插件可注入原生菜单条目（宿主可给条目配快捷键）、tray 菜单、
 //! modal（宿主 overlay 渲染描述树）；耗时任务经 task_run 后台执行，
 //! poll_tasks 回投 on_task_done。notify 监听脚本变化热重载；坏插件演示熔断。
@@ -11,6 +12,7 @@
 //! 自动化验收：PLUGIN_DEMO_AUTOTEST=1 cargo run … --example plugin_demo
 //! （定时注入真实 UI 事件路径，状态写 /tmp/plugin_demo_state.json）
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -20,16 +22,16 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::theme::{Theme as ComponentTheme, ThemeMode};
 use gpui_kit::{
-    App, AppContext, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
-    Menu, MenuItem, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, actions, div, px, rgb, rgba,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyBinding, Menu, MenuItem, MouseButton, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, actions, div, px, rgb, rgba,
 };
 use pluginkit::{BreakerConfig, PluginHost, PluginState, SandboxPolicy, TaskRunner};
 use pluginkit_gpui::portal::{
     DockPlacement, HostPanel, PluginPanels, Portal, PortalDock, PortalLayout,
 };
 use pluginkit_gpui::render::UiEventTarget;
-use pluginkit_gpui::{HostView, Theme, UiBridge, UiEvent, UiEventKind};
+use pluginkit_gpui::{ExtensionTabs, HostView, Theme, UiBridge, UiEvent, UiEventKind};
 
 /// 存盘的排布里认插件面板用的名字。
 const PLUGIN_PANEL: &str = "demo-plugin-panel";
@@ -94,8 +96,11 @@ struct AppView {
     portal: Option<Portal>,
     /// 插件面板的对账：新登记的放进 portal，撤掉的拿掉。
     panels: Option<PluginPanels<AppView>>,
-    /// 插件日志视图（devtools：portal 底下那条停靠区里的一页）。日志页
-    /// 渲染时借的是宿主视图，拿不到宿主的字段，所以单独握一份共享引用。
+    /// 扩展点 `settings_section` 的页签组（每条贡献一页）。和日志一样：
+    /// 页里渲染时借的是宿主视图，拿不到宿主的字段，握一份共享引用；
+    /// 第一帧才有宿主视图的实体，所以先空着。
+    settings: Rc<RefCell<Option<Entity<ExtensionTabs<AppView>>>>>,
+    /// 插件日志视图（devtools：portal 底下那条停靠区里的一页）。
     logs: Rc<pluginkit_gpui::LogsView>,
     /// tray 桥（feature = "tray" 时构建；无条目/构建失败时是空桥）。
     #[cfg(feature = "tray")]
@@ -170,9 +175,13 @@ impl AppView {
             }),
         );
         // 宿主界面里的扩展点：种类要先于插件加载登记，插件在 plugin_init
-        // 里用 register_extension("home_card", …) 登记自己的卡片；主内容区
-        // render 里的 render_extension_point("home_card") 把它们排出来。
+        // 里用 register_extension 登记自己的贡献。home_card 在主内容区竖着排
+        // （render_extension_point）；settings_section 是一个页签组，每条贡献
+        // 一页（ExtensionTabs）。
         bridge.host.register_extension_kind("home_card", "panel");
+        bridge
+            .host
+            .register_extension_kind("settings_section", "panel");
         let loaded = load_all(&mut bridge.host);
 
         // 插件菜单键位（roadmap §4.6，宿主 opt-in）：按 path 配键，桥在
@@ -314,6 +323,7 @@ impl AppView {
             menus_dirty: true,
             portal: None,
             panels: None,
+            settings: Rc::new(RefCell::new(None)),
             logs: Rc::new(pluginkit_gpui::LogsView::new(400)),
             #[cfg(feature = "tray")]
             tray,
@@ -622,15 +632,23 @@ impl HostView for AppView {
     }
 }
 
-/// 中间那一页：宿主自己的内容。真实应用这里是库页 / 播放器；demo 放宿主
-/// 自己的标题 + 一块扩展点（插件在 plugin_init 里用 register_extension
-/// ("home_card", …) 把卡片登记进来）。
+/// 中间那一页：宿主自己的内容。真实应用这里是库页 / 播放器；demo 放两样
+/// 东西：一块扩展点（卡片竖着排）和一个扩展点的页签组（每条贡献一页）。
 fn host_center(
     bridge: &mut UiBridge,
+    settings: &Rc<RefCell<Option<Entity<ExtensionTabs<AppView>>>>>,
     window: &mut Window,
     cx: &mut Context<AppView>,
 ) -> gpui_kit::AnyElement {
     let cards = bridge.render_extension_point("home_card", window, cx);
+    let palette = pluginkit_gpui::portal_palette(&bridge.theme());
+    let this = cx.entity();
+    let tabs = settings
+        .borrow_mut()
+        .get_or_insert_with(|| {
+            cx.new(|cx| ExtensionTabs::new("settings_section", palette, &this, cx))
+        })
+        .clone();
     div()
         .flex()
         .flex_col()
@@ -676,6 +694,22 @@ fn host_center(
                 )
                 .child(div().flex_1().min_h_0().child(cards)),
         )
+        .child(
+            // 高度定死的容器：页签组连页签行带内容框一起占满它
+            div()
+                .h(px(230.0))
+                .px(px(12.0))
+                .pb(px(12.0))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(THEME.text_muted))
+                        .child("扩展点的页签组 settings_section（每条贡献一页）"),
+                )
+                .child(div().flex_1().min_h_0().child(tabs)),
+        )
         .into_any_element()
 }
 
@@ -715,11 +749,27 @@ impl Render for AppView {
             .get_or_insert_with(|| {
                 let palette = pluginkit_gpui::portal_palette(&self.bridge.theme());
                 let portal = Portal::new("demo", palette, window, cx);
-                let center =
-                    cx.new(|cx| HostPanel::new("demo-center", "主内容", &this, host_center, cx));
+                let settings = Rc::clone(&self.settings);
+                let center = cx.new(|cx| {
+                    HostPanel::new(
+                        "demo-center",
+                        "主内容",
+                        &this,
+                        move |bridge, window, cx| host_center(bridge, &settings, window, cx),
+                        cx,
+                    )
+                });
                 portal.set_center(PortalLayout::single(center), window, cx);
                 // 登记了，排布存盘再载入时这两页才认得回来
-                HostPanel::register("demo-center", "主内容", &this, host_center, &portal, cx);
+                let settings = Rc::clone(&self.settings);
+                HostPanel::register(
+                    "demo-center",
+                    "主内容",
+                    &this,
+                    move |bridge, window, cx| host_center(bridge, &settings, window, cx),
+                    &portal,
+                    cx,
+                );
                 let logs = Rc::clone(&self.logs);
                 let page = cx.new(|cx| {
                     HostPanel::new(

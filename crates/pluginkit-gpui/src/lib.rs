@@ -10,6 +10,8 @@ pub mod logs;
 pub mod menu;
 pub mod portal;
 pub mod render;
+pub mod surface;
+pub mod tabs;
 pub mod theme;
 #[cfg(feature = "tray")]
 pub mod tray;
@@ -23,6 +25,8 @@ pub use portal::{HostPanel, PluginPanels, palette as portal_palette};
 pub use render::{
     HostView, NavActivate, NavItem, NodeCtx, NodeEmit, NodeRenderer, Sink, UiEventTarget,
 };
+pub use surface::Surface;
+pub use tabs::ExtensionTabs;
 pub use theme::Theme;
 #[cfg(feature = "tray")]
 pub use tray::TrayBridge;

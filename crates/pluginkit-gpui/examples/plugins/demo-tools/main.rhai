@@ -19,6 +19,9 @@ fn plugin_init() {
     // 宿主界面里的扩展点：宿主登记了种类 home_card，主内容区放了一块
     // render_extension_point("home_card")，登记到这个种类的卡片按顺序排进去。
     register_extension("home_card", "counter", "render_card", #{ title: "计数器" });
+    // 页签组里的两页：opts 的 label 是页签标题（不给就用登记 id）。
+    register_extension("settings_section", "general", "render_general_section", #{ label: "通用" });
+    register_extension("settings_section", "hotkeys", "render_hotkeys_section", #{});
     storage_set("count", 0);
     storage_set("auto", false);
     storage_set("volume", 30);
@@ -259,5 +262,28 @@ fn on_task_done(res) {
         log_info(`任务 #${res.task_id} 完成`);
     } else {
         storage_set("fetch_result", "抓取失败: " + res.error);
+    }
+}
+
+// 页签组（settings_section）里的「通用」页。
+fn render_general_section() {
+    #{
+        type: "vstack", gap: 10, padding: true,
+        children: [
+            #{ type: "text", text: "通用设置", strong: true },
+            #{ type: "toggle", id: "section-auto", label: "启动时自动扫描", checked: storage_get_or("auto", false) },
+            #{ type: "slider", id: "section-volume", value: storage_get_or("volume", 30), min: 0, max: 100 },
+        ],
+    }
+}
+
+// 页签组里没给 label 的一页：页签标题就是登记 id。
+fn render_hotkeys_section() {
+    #{
+        type: "vstack", gap: 8, padding: true,
+        children: [
+            #{ type: "text", text: "快捷键", strong: true },
+            #{ type: "button", id: "section-clear", label: "清零计数器", kind: "primary" },
+        ],
     }
 }

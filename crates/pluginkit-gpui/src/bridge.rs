@@ -627,37 +627,62 @@ impl UiBridge {
             .flex_col()
             .gap(px(self.theme().gap_lg))
             .w_full();
-        for (index, entry) in entries.into_iter().enumerate() {
-            let id = if entry.id.is_empty() {
-                format!("#{index}")
-            } else {
-                entry.id.clone()
-            };
-            let key = format!("{kind}/{}/{id}", entry.plugin_id);
-            let content = self.render_fn_tree(
-                ScrolledFn {
-                    plugin_id: &entry.plugin_id,
-                    fn_name: &entry.fn_name,
-                    args: &[],
-                    id: &key,
-                    kind: "扩展点",
-                },
-                window,
-                cx,
-            );
-            stack = stack.child(match content {
-                Ok(content) => content,
-                Err(err) => {
-                    let theme = self.theme();
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(rgb(theme.danger))
-                        .child(format!("⚠ 扩展点 {key} 出错: {err}"))
-                        .into_any_element()
-                }
-            });
+        for entry in &entries {
+            stack = stack.child(self.render_extension(kind, entry, window, cx));
         }
         self.in_scroll_area(&format!("ext:{kind}"), stack.into_any_element())
+    }
+
+    /// 扩展点的一条贡献，整条是一个滚动区。[`Self::render_extension_point`]
+    /// 把它们竖着排；`ExtensionTabs` 把每条画成一页。
+    pub fn render_extension<V: UiEventTarget>(
+        &mut self,
+        kind: &str,
+        entry: &pluginkit::ExtensionEntry,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> gpui_kit::AnyElement {
+        let id = if entry.id.is_empty() {
+            // 匿名登记按它在表里的序号认
+            format!(
+                "#{}",
+                self.host
+                    .extensions_of(kind)
+                    .iter()
+                    .position(|e| {
+                        e.plugin_id == entry.plugin_id
+                            && e.id == entry.id
+                            && e.fn_name == entry.fn_name
+                    })
+                    .unwrap_or(0)
+            )
+        } else {
+            entry.id.clone()
+        };
+        let key = format!("{kind}/{}/{id}", entry.plugin_id);
+        let content = self.render_fn_tree(
+            ScrolledFn {
+                plugin_id: &entry.plugin_id,
+                fn_name: &entry.fn_name,
+                args: &[],
+                id: &key,
+                kind: "扩展点",
+            },
+            window,
+            cx,
+        );
+        let content = match content {
+            Ok(content) => content,
+            Err(err) => {
+                let theme = self.theme();
+                div()
+                    .text_size(px(13.0))
+                    .text_color(rgb(theme.danger))
+                    .child(format!("⚠ 扩展点 {key} 出错: {err}"))
+                    .into_any_element()
+            }
+        };
+        self.in_scroll_area(&format!("ext:{key}"), content)
     }
 
     /// 按 [`ScrolledFn`] 定位：调插件函数取描述树并渲染（Input/Slider
