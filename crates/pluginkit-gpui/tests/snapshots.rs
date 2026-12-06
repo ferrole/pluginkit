@@ -315,6 +315,183 @@ fn render_actions() {
     );
 }
 
+/// 插件面板放进 portal：左、右、下各一块，中间是宿主自己的内容加一块
+/// 扩展点。看的是页签行、停靠区和插件内容的配色合不合。
+struct PortalHostView {
+    bridge: UiBridge,
+    portal: Option<pluginkit_gpui::portal::Portal>,
+    panels: Option<pluginkit_gpui::PluginPanels<PortalHostView>>,
+}
+
+impl Render for PortalHostView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        let panels = self.panels.get_or_insert_with(|| {
+            pluginkit_gpui::PluginPanels::new("snapshot-plugin-panel", &this)
+        });
+        let portal = self
+            .portal
+            .get_or_insert_with(|| {
+                let palette = pluginkit_gpui::portal_palette(&self.bridge.theme());
+                let portal = pluginkit_gpui::portal::Portal::new("snapshot", palette, window, cx);
+                let center = cx.new(|cx| {
+                    pluginkit_gpui::HostPanel::new(
+                        "snapshot-center",
+                        "主内容",
+                        &this,
+                        |bridge, window, cx| bridge.render_extension_point("home_card", window, cx),
+                        cx,
+                    )
+                });
+                portal.set_center(
+                    pluginkit_gpui::portal::PortalLayout::single(center),
+                    window,
+                    cx,
+                );
+                panels.register(&portal, cx);
+                portal
+            })
+            .clone();
+        panels.sync(&self.bridge, &portal, window, cx);
+        div().size_full().child(portal.view())
+    }
+}
+
+impl UiEventTarget for PortalHostView {
+    fn on_ui_event(&mut self, ev: UiEvent, cx: &mut Context<Self>) {
+        self.bridge.dispatch_standard(ev, cx);
+    }
+}
+
+impl pluginkit_gpui::HostView for PortalHostView {
+    fn bridge(&self) -> &UiBridge {
+        &self.bridge
+    }
+    fn bridge_mut(&mut self) -> &mut UiBridge {
+        &mut self.bridge
+    }
+}
+
+fn portal_panels() {
+    let host = PluginHost::new(SandboxPolicy::default(), BreakerConfig::default());
+    host.register_extension_kind("home_card", "panel");
+    for (id, name) in [
+        ("library", "游戏库"),
+        ("tasks", "下载任务"),
+        // 右区的两页：后登记的是当前页，这里没有事件循环，换不了页
+        ("broken", "坏插件"),
+        ("cover", "封面详情"),
+    ] {
+        host.load_source(
+            &format!("id = \"{id}\"\nname = \"{name}\"\npermissions = [\"panel\"]\n"),
+            match id {
+                "library" => {
+                    r#"
+fn plugin_init() { register_panel("main", "render", "left"); }
+fn render() {
+    let n = 128;
+    #{ type: "vstack", gap: 10, padding: 12, children: [
+        #{ type: "text", text: "最近玩过", strong: true },
+        #{ type: "card", children: [
+            #{ type: "item", id: "game-1", children: [
+                #{ type: "text", text: "星之卡比" },
+                #{ type: "chip", text: "动作" },
+            ] },
+            #{ type: "item", id: "game-2", children: [
+                #{ type: "text", text: "塞尔达传说" },
+                #{ type: "chip", text: "冒险", tone: "accent" },
+            ] },
+        ] },
+        #{ type: "hstack", gap: 8, children: [
+            #{ type: "button", id: "rescan", label: "重新扫描", kind: "primary" },
+            #{ type: "button", id: "open", label: "打开目录" },
+        ] },
+        #{ type: "progress", id: "disk", value: 0.62, label: "磁盘已用 " + n + " GB" },
+    ] }
+}
+"#
+                }
+                "cover" => {
+                    r#"
+fn plugin_init() { register_panel("main", "render", "right"); }
+fn render() {
+    #{ type: "vstack", gap: 10, padding: 12, children: [
+        #{ type: "text", text: "封面详情", strong: true },
+        #{ type: "vstack", gap: 6, padding: true, children: [
+            #{ type: "text", text: "标题", muted: true },
+            #{ type: "input", id: "title", value: "星之卡比 Wii 豪华版", placeholder: "标题" },
+        ] },
+        #{ type: "vstack", gap: 6, padding: true, children: [
+            #{ type: "text", text: "评分", muted: true },
+            #{ type: "slider", id: "rating", value: 4, min: 0, max: 5 },
+        ] },
+        #{ type: "toggle", id: "favorite", label: "收藏", checked: true },
+        #{ type: "select", id: "region", label: "区域", value: "ntsc",
+            options: [#{ value: "ntsc", label: "NTSC" }, #{ value: "pal", label: "PAL" }] },
+    ] }
+}
+"#
+                }
+                "tasks" => {
+                    r#"
+fn plugin_init() { register_panel("main", "render", "bottom"); }
+fn render() {
+    #{ type: "vstack", gap: 6, padding: true, children: [
+        #{ type: "text", text: "3 个任务排队中，1 个正在下载（36.2 MB/s）" },
+        #{ type: "progress", id: "t1", value: 0.47, label: "银河战士.zip · 47%" },
+    ] }
+}
+"#
+                }
+                _ => {
+                    r#"
+fn plugin_init() { register_panel("main", "render", "right"); }
+fn render() { throw "这条故意出错，只占自己的页签"; }
+"#
+                }
+            },
+        )
+        .expect("加载快照插件");
+    }
+    host.load_source(
+        "id = \"cards\"\nname = \"状态卡片\"\npermissions = [\"panel\"]\n",
+        r#"
+fn plugin_init() { register_extension("home_card", "status", "render_status", #{}); }
+fn render_status() {
+    #{ type: "vstack", gap: 6, padding: true, children: [
+        #{ type: "text", text: "状态卡片", strong: true },
+        #{ type: "text", text: "由插件注入到宿主自己的那一页", muted: true },
+    ] }
+}
+"#,
+    )
+    .expect("加载快照插件");
+    let bridge = UiBridge::new(host, snapshot_theme());
+    let mut cx = context();
+    let root = cx.new(|_| PortalHostView {
+        bridge,
+        portal: None,
+        panels: None,
+    });
+    let handle = cx
+        .open_window(size(px(1100.0), px(700.0)), |_, _| root.clone())
+        .expect("打开无头窗口");
+    // 第一帧里宿主才建 portal，画两帧才稳
+    for _ in 0..2 {
+        cx.update_window(handle.into(), |_, window, cx| {
+            let _ = window.draw(cx);
+        })
+        .expect("绘制一帧");
+    }
+    let image = cx
+        .capture_screenshot(handle.into())
+        .expect("离屏渲染不可用");
+    let path = snapshot_dir().join("portal.png");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    image.save(&path).expect("写 PNG");
+    println!("快照: {}", path.display());
+}
+
 fn main() {
     // 平时的 cargo test 不出图；带了 --ignored（或 --include-ignored）才跑
     let wanted = std::env::args().skip(1).any(|arg| {
@@ -326,4 +503,5 @@ fn main() {
     }
     stack_padding_and_margin();
     extension_point();
+    portal_panels();
 }

@@ -29,6 +29,16 @@ pub struct PanelError {
     pub error: String,
 }
 
+/// 单独重绘的界面在导航表里的先后：按所在区域。
+fn zone_rank(zone: Option<&str>) -> u8 {
+    match zone {
+        Some("left") => 0,
+        Some("right") => 2,
+        Some("bottom") => 3,
+        _ => 1,
+    }
+}
+
 /// 已建过订阅的控件标记：(kind, plugin_id, control_id)。
 type SubKey = (String, String, String);
 
@@ -162,8 +172,15 @@ pub struct UiBridge {
     /// dock apply_action，与鼠标点击同一命令路径（padnav 惯例）。
     pub nav_items: Vec<crate::render::NavItem>,
     /// 渲染期收集缓冲（RefCell：dock 部件与树控件交错登记，避开借用
-    /// 冲突）；render_docked 结尾 take 进 nav_items。
-    pub(crate) nav_sink: std::cell::RefCell<Vec<crate::render::NavItem>>,
+    /// 冲突）；render_docked 结尾 take 进 nav_items。Rc 是为了单独重绘的
+    /// 界面能临时换上自己的表（[`UiBridge::render_surface`]），换的时候
+    /// 登记路径不用分叉。
+    pub(crate) nav_sink: Rc<std::cell::RefCell<Vec<crate::render::NavItem>>>,
+    /// 单独重绘的界面（portal 里的插件面板等）的导航表：界面 → 它最近一帧
+    /// 登记的条目。这些界面不在宿主的帧里，条目由界面自己交进来。
+    surface_nav: Vec<(String, Vec<crate::render::NavItem>)>,
+    /// `nav_items` 末尾有几条来自上面的界面表（重算时先截掉）。
+    surface_nav_len: usize,
     /// 本帧聚焦条目的绘制 bounds（窗口绝对坐标）：聚焦元素渲染期用
     /// on_children_prepainted 捕获（(panel, bounds)），宿主拿它与自己的
     /// 滚动视口比较、越界调 offset——插件树滚动跟随（内容跟手柄光标）
@@ -197,7 +214,9 @@ impl UiBridge {
             subs: HashMap::new(),
             errors: HashMap::new(),
             nav_items: Vec::new(),
-            nav_sink: std::cell::RefCell::new(Vec::new()),
+            nav_sink: Rc::new(std::cell::RefCell::new(Vec::new())),
+            surface_nav: Vec::new(),
+            surface_nav_len: 0,
             focused_item_bounds: std::rc::Rc::new(std::cell::RefCell::new(None)),
             nav_focus: None,
             menu_keys: HashMap::new(),
@@ -372,9 +391,9 @@ impl UiBridge {
             .map(|m| m.plugin_id)
             .or_else(|| self.surface_owners.get(&id).cloned());
         if let Some(owner) = owner {
-            let _ = self
-                .host
-                .call_hook_to(&owner, "modal_closed", serde_json::json!({ "modal": id }));
+            let _ =
+                self.host
+                    .call_hook_to(&owner, "modal_closed", serde_json::json!({ "modal": id }));
         }
         Some(id)
     }
@@ -1470,6 +1489,60 @@ impl UiBridge {
     /// 自渲染插件树（如平铺页面）各自调用——谁渲染谁发布。
     pub fn publish_nav_items(&mut self) {
         self.nav_items = self.nav_sink.take();
+        self.refresh_surface_nav();
+    }
+
+    /// 渲染一个单独重绘的界面：这一次登记的可聚焦控件收进界面自己的导航表
+    /// `nav`，不进宿主本帧的表，渲染完由桥并进 [`Self::nav_items`] 的末尾。
+    /// 界面不再显示（页签切走、离开排布）时调 [`Self::hide_surface`]。
+    pub fn render_surface<V: UiEventTarget>(
+        &mut self,
+        surface: &str,
+        nav: Rc<std::cell::RefCell<Vec<crate::render::NavItem>>>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        render: impl FnOnce(&mut Self, &mut Window, &mut Context<V>) -> gpui_kit::AnyElement,
+    ) -> gpui_kit::AnyElement {
+        let frame = std::mem::replace(&mut self.nav_sink, Rc::clone(&nav));
+        let content = render(self, window, cx);
+        self.nav_sink = frame;
+        self.set_surface_nav(surface, nav.borrow_mut().drain(..).collect());
+        content
+    }
+
+    /// 一个单独重绘的界面最近一帧登记的条目。空表 = 它现在不显示。
+    /// 界面按头一回交条目的先后排，重交不改位置。
+    pub fn set_surface_nav(&mut self, surface: &str, items: Vec<crate::render::NavItem>) {
+        let at = self.surface_nav.iter().position(|(key, _)| key == surface);
+        match (at, items.is_empty()) {
+            (Some(at), true) => {
+                self.surface_nav.remove(at);
+            }
+            (Some(at), false) => self.surface_nav[at].1 = items,
+            (None, false) => self.surface_nav.push((surface.to_string(), items)),
+            (None, true) => {}
+        }
+        self.refresh_surface_nav();
+    }
+
+    /// 界面不显示了：摘掉它的导航条目。
+    pub fn hide_surface(&mut self, surface: &str) {
+        self.set_surface_nav(surface, Vec::new());
+    }
+
+    /// 界面的条目总排在表尾：宿主在发布之后并进表头的条目（anyemu 库视图）
+    /// 原样保留。界面之间按所在区域排（左、中、右、下，同手柄从左到右、
+    /// 从上到下走的次序），同一区域里按头一回交条目的先后。
+    fn refresh_surface_nav(&mut self) {
+        self.surface_nav.sort_by_key(|(_, items)| {
+            zone_rank(items.first().and_then(|item| item.zone.as_deref()))
+        });
+        let own = self.nav_items.len().saturating_sub(self.surface_nav_len);
+        self.nav_items.truncate(own);
+        for (_, items) in &self.surface_nav {
+            self.nav_items.extend(items.iter().cloned());
+        }
+        self.surface_nav_len = self.nav_items.len() - own;
     }
 
     /// 帧内摘走自 `start` 起新登记的导航条目（宿主自管树的收集通道）。
@@ -1500,9 +1573,12 @@ impl UiBridge {
     /// 随插件移除：闭包持有旧 Input/Slider 实体的强引用，留着会让
     /// 反复装卸插件的会话持续泄漏实体。
     pub fn forget_plugin(&mut self, plugin_id: &str) {
-        self.surface_owners
-            .retain(|_, owner| owner != plugin_id);
+        self.surface_owners.retain(|_, owner| owner != plugin_id);
         self.noticed.retain(|key| !key.starts_with(plugin_id));
+        let prefix = format!("{plugin_id}\0");
+        self.surface_nav
+            .retain(|(key, _)| !key.starts_with(&prefix));
+        self.refresh_surface_nav();
         let keys: Vec<(String, String)> = self
             .inputs
             .keys()
@@ -1754,11 +1830,67 @@ fn closed() { storage_get_or("closed", "none"); }
     fn ui_event_for_unknown_surface_is_dropped() {
         let host = two_plugin_host();
         let bridge = UiBridge::new(host, Theme::default());
-        assert!(bridge
-            .deliver_ui_event("never-rendered", serde_json::Value::Null)
-            .is_empty());
+        assert!(
+            bridge
+                .deliver_ui_event("never-rendered", serde_json::Value::Null)
+                .is_empty()
+        );
         assert_eq!(seen(&bridge, "a", "ui"), serde_json::json!("none"));
         assert_eq!(seen(&bridge, "b", "ui"), serde_json::json!("none"));
+    }
+
+    /// 单独重绘的界面：条目排在帧表之后，界面不显示了就摘掉，插件卸载时
+    /// 一并清掉；宿主并进表头的条目不受重算影响。
+    #[test]
+    fn surface_nav_follows_the_frame_table() {
+        let host = PluginHost::new(Default::default(), Default::default());
+        let mut bridge = UiBridge::new(host, Theme::default());
+        let item = |panel: &str, zone: Option<&str>| crate::render::NavItem {
+            panel: panel.into(),
+            control: "c".into(),
+            zone: zone.map(str::to_string),
+            activate: crate::render::NavActivate::Click,
+            data: None,
+            nav_cols: None,
+        };
+        let panels = |bridge: &UiBridge| {
+            bridge
+                .nav_items
+                .iter()
+                .map(|item| item.panel.clone())
+                .collect::<Vec<_>>()
+        };
+
+        bridge.nav_sink.borrow_mut().push(item("frame", None));
+        bridge.publish_nav_items();
+        // 交进来的先后是 左、中、右；换一轮重绘之后变成 左、右、中，表里的次序不变
+        bridge.set_surface_nav("a\0p", vec![item("a", Some("left"))]);
+        bridge.set_surface_nav("h\0c", vec![item("c", None)]);
+        bridge.set_surface_nav("b\0q", vec![item("b", Some("right"))]);
+        bridge.set_surface_nav("b\0q", vec![item("b", Some("right"))]);
+        bridge.set_surface_nav("d\0b", vec![item("d", Some("bottom"))]);
+        assert_eq!(panels(&bridge), ["frame", "a", "c", "b", "d"]);
+
+        // 重交条目不改同区域里的位置
+        bridge.set_surface_nav("a2\0p", vec![item("a2", Some("left"))]);
+        bridge.set_surface_nav("a\0p", vec![item("a", Some("left"))]);
+        assert_eq!(panels(&bridge), ["frame", "a", "a2", "c", "b", "d"]);
+        // 面板被拖到了另一条区域：跟着挪
+        bridge.set_surface_nav("a\0p", vec![item("a", Some("bottom"))]);
+        assert_eq!(panels(&bridge), ["frame", "a2", "c", "b", "a", "d"]);
+
+        // 宿主在发布之后并进表头的条目：界面重算表尾时原样保留
+        bridge.nav_items.insert(0, item("host", None));
+        bridge.set_surface_nav("a\0p", Vec::new());
+        assert_eq!(panels(&bridge), ["host", "frame", "a2", "c", "b", "d"]);
+        bridge.hide_surface("never-rendered");
+        assert_eq!(panels(&bridge), ["host", "frame", "a2", "c", "b", "d"]);
+
+        bridge.forget_plugin("b");
+        assert_eq!(panels(&bridge), ["host", "frame", "a2", "c", "d"]);
+        // 重新发布只换掉帧里的条目，还显示着的界面留在表尾
+        bridge.publish_nav_items();
+        assert_eq!(panels(&bridge), ["a2", "c", "d"]);
     }
 
     #[test]
@@ -1767,9 +1899,11 @@ fn closed() { storage_get_or("closed", "none"); }
         let mut bridge = UiBridge::new(host, Theme::default());
         bridge.track_surface("panel-a", "a");
         bridge.forget_plugin("a");
-        assert!(bridge
-            .deliver_ui_event("panel-a", serde_json::Value::Null)
-            .is_empty());
+        assert!(
+            bridge
+                .deliver_ui_event("panel-a", serde_json::Value::Null)
+                .is_empty()
+        );
         assert_eq!(seen(&bridge, "a", "ui"), serde_json::json!("none"));
     }
 

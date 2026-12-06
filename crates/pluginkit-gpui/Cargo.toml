@@ -30,6 +30,7 @@ tracing = "0.1"
 gpui-kit = "0.12"
 # tray 桥依赖（feature = "tray" 门控；默认不编，见 [features] 注释）
 tray-icon = { version = "0.26", optional = true }
+anycms-gpui = "0.1.1"
 
 [dev-dependencies]
 # example：脚本文件热重载监听

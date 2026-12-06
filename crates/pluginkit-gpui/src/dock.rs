@@ -749,7 +749,7 @@ pub fn render_docked<V: UiEventTarget>(
         .into_any_element();
 
     // 发布本帧导航登记表（含 dock 部件 + 插件树控件）
-    bridge.nav_items = std::mem::take(&mut *bridge.nav_sink.borrow_mut());
+    bridge.publish_nav_items();
     shell
 }
 

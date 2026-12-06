@@ -30,6 +30,14 @@ pub trait UiEventTarget: Render + 'static {
     fn on_ui_event(&mut self, ev: UiEvent, cx: &mut Context<Self>);
 }
 
+/// 单独重绘的插件界面（portal 里的面板、宿主放进 portal 的内容）借它渲染
+/// 的宿主视图。界面在自己的更新里借宿主视图：插件函数、控件实体、事件
+/// 回投都和宿主自己渲染时一样，宿主的 `on_ui_event` 照常收到事件。
+pub trait HostView: UiEventTarget {
+    fn bridge(&self) -> &crate::bridge::UiBridge;
+    fn bridge_mut(&mut self) -> &mut crate::bridge::UiBridge;
+}
+
 /// 事件回环句柄：渲染期闭包捕获，点击/变化时把事件送回宿主视图。
 pub struct Sink<V: UiEventTarget> {
     /// 面板 id（事件路由 + 导航登记表键）。

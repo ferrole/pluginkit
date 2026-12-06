@@ -8,6 +8,7 @@ pub mod bridge;
 pub mod dock;
 pub mod logs;
 pub mod menu;
+pub mod portal;
 pub mod render;
 pub mod theme;
 #[cfg(feature = "tray")]
@@ -18,7 +19,10 @@ pub use bridge::{ModalCloser, ModalOpener, PanelError, UiBridge};
 pub use dock::{DockAction, DockZone, PanelDockState, render_docked};
 pub use logs::{LOGS_TAB_ID, LogsView};
 pub use menu::{PluginMenuAction, build_menu_tree, menu_items, tray_items};
-pub use render::{NavActivate, NavItem, NodeCtx, NodeEmit, NodeRenderer, Sink, UiEventTarget};
+pub use portal::{HostPanel, PluginPanels, palette as portal_palette};
+pub use render::{
+    HostView, NavActivate, NavItem, NodeCtx, NodeEmit, NodeRenderer, Sink, UiEventTarget,
+};
 pub use theme::Theme;
 #[cfg(feature = "tray")]
 pub use tray::TrayBridge;

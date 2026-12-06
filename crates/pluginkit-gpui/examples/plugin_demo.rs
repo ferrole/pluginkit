@@ -1,6 +1,7 @@
 //! plugin-demo：P2 验收 example app（M4 modal/菜单/tray 桥、M5 异步任务）。
 //!
-//! 布局：左侧固定管理面板 + h_resizable splitter + 右侧插件面板区；
+//! 布局：左侧固定管理面板 + 右侧一块 portal：中间是宿主自己的内容，插件
+//! 面板按 zone 停靠在左、右、下，页签可以拖着换组、分割、浮出窗口；
 //! 插件可注入原生菜单条目（宿主可给条目配快捷键）、tray 菜单、
 //! modal（宿主 overlay 渲染描述树）；耗时任务经 task_run 后台执行，
 //! poll_tasks 回投 on_task_done。notify 监听脚本变化热重载；坏插件演示熔断。
@@ -12,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::button::Button;
@@ -23,7 +25,14 @@ use gpui_kit::{
     Styled, Window, actions, div, px, rgb, rgba,
 };
 use pluginkit::{BreakerConfig, PluginHost, PluginState, SandboxPolicy, TaskRunner};
-use pluginkit_gpui::{PanelDockState, Theme, UiBridge, UiEvent, UiEventKind, UiEventTarget};
+use pluginkit_gpui::portal::{
+    DockPlacement, HostPanel, PluginPanels, Portal, PortalDock, PortalLayout,
+};
+use pluginkit_gpui::render::UiEventTarget;
+use pluginkit_gpui::{HostView, Theme, UiBridge, UiEvent, UiEventKind};
+
+/// 存盘的排布里认插件面板用的名字。
+const PLUGIN_PANEL: &str = "demo-plugin-panel";
 
 actions!(plugin_demo, [Quit, ReloadAll, CloseModal]);
 
@@ -81,10 +90,13 @@ struct AppView {
     activity: Vec<String>,
     /// 插件装卸/重载后需重建原生菜单。
     menus_dirty: bool,
-    /// 插件面板停靠状态（尺寸/开合，宿主持有）。
-    dock: PanelDockState,
-    /// 插件日志视图（devtools：dock 底区内置 tab）。
-    logs: pluginkit_gpui::LogsView,
+    /// 插件面板和宿主内容所在的区域，第一帧渲染时建（要有窗口）。
+    portal: Option<Portal>,
+    /// 插件面板的对账：新登记的放进 portal，撤掉的拿掉。
+    panels: Option<PluginPanels<AppView>>,
+    /// 插件日志视图（devtools：portal 底下那条停靠区里的一页）。日志页
+    /// 渲染时借的是宿主视图，拿不到宿主的字段，所以单独握一份共享引用。
+    logs: Rc<pluginkit_gpui::LogsView>,
     /// tray 桥（feature = "tray" 时构建；无条目/构建失败时是空桥）。
     #[cfg(feature = "tray")]
     tray: pluginkit_gpui::TrayBridge,
@@ -300,8 +312,9 @@ impl AppView {
             dirs: loaded.into_iter().collect(),
             activity,
             menus_dirty: true,
-            dock: PanelDockState::new(),
-            logs: pluginkit_gpui::LogsView::new(400),
+            portal: None,
+            panels: None,
+            logs: Rc::new(pluginkit_gpui::LogsView::new(400)),
             #[cfg(feature = "tray")]
             tray,
         }
@@ -599,6 +612,83 @@ impl UiEventTarget for AppView {
     }
 }
 
+/// portal 里的插件面板和宿主内容渲染时借这个视图（见 `HostView`）。
+impl HostView for AppView {
+    fn bridge(&self) -> &UiBridge {
+        &self.bridge
+    }
+    fn bridge_mut(&mut self) -> &mut UiBridge {
+        &mut self.bridge
+    }
+}
+
+/// 中间那一页：宿主自己的内容。真实应用这里是库页 / 播放器；demo 放宿主
+/// 自己的标题 + 一块扩展点（插件在 plugin_init 里用 register_extension
+/// ("home_card", …) 把卡片登记进来）。
+fn host_center(
+    bridge: &mut UiBridge,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> gpui_kit::AnyElement {
+    let cards = bridge.render_extension_point("home_card", window, cx);
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.0))
+                .pt(px(16.0))
+                .pb(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(THEME.text_muted))
+                        .child("宿主主内容区"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(THEME.text_muted))
+                        .child(
+                            "插件面板按 register_panel 的 zone 停靠在左、右、下：拖着页签可以换组、分割，页签行尾的按钮把它浮出成独立窗口",
+                        ),
+                ),
+        )
+        .child(
+            // 放进高度受限的容器，扩展点才会滚动
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .px(px(12.0))
+                .pb(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(THEME.text_muted))
+                        .child("宿主界面里的扩展点 home_card（插件注入的卡片，可滚动）"),
+                )
+                .child(div().flex_1().min_h_0().child(cards)),
+        )
+        .into_any_element()
+}
+
+/// 底下那条停靠区里的一页：插件日志（devtools）。
+fn host_logs(
+    bridge: &mut UiBridge,
+    logs: &pluginkit_gpui::LogsView,
+    window: &mut Window,
+    cx: &mut Context<AppView>,
+) -> gpui_kit::AnyElement {
+    logs.render(&bridge.theme(), &cx.entity(), window, cx)
+}
+
 impl Render for AppView {
     fn render(
         &mut self,
@@ -612,69 +702,55 @@ impl Render for AppView {
             self.tray.sync_tray(&self.bridge.host);
         }
 
-        let panels = self.bridge.panels();
         // 插件日志 → 面板缓冲（devtools P1-C）
         self.logs.push(self.bridge.host.take_logs());
-        // 宿主主内容（center）：真实应用这里是库页/播放器；demo 放宿主自己的
-        // 标题 + 一块扩展点。扩展点先于 render_docked 渲染：它登记的可聚焦
-        // 控件由 render_docked 结尾统一发布到手柄导航。
-        let cards = self.bridge.render_extension_point("home_card", window, cx);
-        let center = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.0))
-                    .pt(px(16.0))
-                    .pb(px(12.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(rgb(THEME.text_muted))
-                            .child("宿主主内容区（center）"),
+
+        let this = cx.entity();
+        let panels = self
+            .panels
+            .get_or_insert_with(|| PluginPanels::new(PLUGIN_PANEL, &this));
+        // 克隆一个句柄：对 self.portal 的借用到此为止，后面还要借 self 画侧栏
+        let portal = self
+            .portal
+            .get_or_insert_with(|| {
+                let palette = pluginkit_gpui::portal_palette(&self.bridge.theme());
+                let portal = Portal::new("demo", palette, window, cx);
+                let center =
+                    cx.new(|cx| HostPanel::new("demo-center", "主内容", &this, host_center, cx));
+                portal.set_center(PortalLayout::single(center), window, cx);
+                // 登记了，排布存盘再载入时这两页才认得回来
+                HostPanel::register("demo-center", "主内容", &this, host_center, &portal, cx);
+                let logs = Rc::clone(&self.logs);
+                let page = cx.new(|cx| {
+                    HostPanel::new(
+                        "demo-logs",
+                        "插件日志",
+                        &this,
+                        move |bridge, window, cx| host_logs(bridge, &logs, window, cx),
+                        cx,
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(THEME.text_muted))
-                            .child(
-                                "插件面板按 register_panel 的 zone 停靠在四周，可拖拽分隔条 / 收起 / 重开",
-                            ),
-                    ),
-            )
-            .child(
-                // 放进高度受限的容器，扩展点才会滚动
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .px(px(12.0))
-                    .pb(px(12.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(THEME.text_muted))
-                            .child("宿主界面里的扩展点 home_card（插件注入的卡片，可滚动）"),
-                    )
-                    .child(div().flex_1().min_h_0().child(cards)),
-            )
-            .into_any_element();
-        // 插件面板停靠壳：左/右/底三区，尺寸与开合在 self.dock
-        let docked = pluginkit_gpui::render_docked(
-            &mut self.bridge,
-            &self.dock,
-            &panels,
-            Some(&self.logs),
-            center,
-            window,
-            cx,
-        );
+                });
+                portal.set_dock(
+                    DockPlacement::Bottom,
+                    PortalDock::new(PortalLayout::tabs().panel(page)).size(180.0),
+                    window,
+                    cx,
+                );
+                let logs = Rc::clone(&self.logs);
+                HostPanel::register(
+                    "demo-logs",
+                    "插件日志",
+                    &this,
+                    move |bridge, window, cx| host_logs(bridge, &logs, window, cx),
+                    &portal,
+                    cx,
+                );
+                panels.register(&portal, cx);
+                portal
+            })
+            .clone();
+        // 每帧对账：新登记的面板按 zone 放进停靠区（底下的并进插件日志那条），撤掉的拿掉
+        panels.sync(&self.bridge, &portal, window, cx);
 
         let mut root = div()
             .id("root")
@@ -727,7 +803,7 @@ impl Render for AppView {
                                         .child(self.render_sidebar(cx)),
                                 ),
                         )
-                        .child(resizable_panel().child(docked)),
+                        .child(resizable_panel().child(portal.view())),
                 ),
             );
 

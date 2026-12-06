@@ -190,6 +190,58 @@ div().flex_1().min_h_0().child(self.bridge.render_extension_point("settings_sect
 - 导航登记表不在这里发布：宿主在同一帧的末尾调 `publish_nav_items`（同页面、modal）。
 - `opts` 只在登记时按种类的 schema 校验，渲染时不会传给函数；要给渲染函数带数据，把数据写进插件自己的存储，或直接用 `render_scrolled_fn` 指定函数和入参。
 
+### 插件面板放进 portal
+
+`render_docked` 的三区是固定的。想让插件面板由用户自己排，就用 [anycms-gpui](https://crates.io/crates/anycms-gpui) 的 portal：面板各成一页，页签可以拖着换组、分割、调大小，浮出自己的窗口，排布能存能取。插件的脚本不用改，还是 `register_panel(id, fn, zone)`，`zone` 决定面板一开始放在左、右、下哪条停靠区。
+
+宿主视图多实现一个 `HostView`，再持有一份 `PluginPanels`，每帧渲染时对一次账：
+
+```rust,ignore
+use pluginkit_gpui::portal::{self, HostPanel, PluginPanels};
+use pluginkit_gpui::HostView;
+
+struct AppView {
+    bridge: UiBridge,
+    portal: Option<portal::Portal>,
+    panels: Option<PluginPanels<AppView>>,
+}
+
+impl HostView for AppView {
+    fn bridge(&self) -> &UiBridge { &self.bridge }
+    fn bridge_mut(&mut self) -> &mut UiBridge { &mut self.bridge }
+}
+
+impl Render for AppView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity();
+        let panels = self.panels.get_or_insert_with(|| PluginPanels::new("app-plugin-panel", &this));
+        let portal = self.portal.get_or_insert_with(|| {
+            let palette = pluginkit_gpui::portal_palette(&self.bridge.theme());
+            let portal = portal::Portal::new("main", palette, window, cx);
+            // 中间是宿主自己的内容：HostPanel 里可以放扩展点
+            let center = cx.new(|cx| HostPanel::new(
+                "app-center", "主内容", &this,
+                |bridge, window, cx| bridge.render_extension_point("home_card", window, cx),
+                cx,
+            ));
+            portal.set_center(portal::PortalLayout::single(center), window, cx);
+            HostPanel::register("app-center", "主内容", &this, /* 同上的闭包 */, &portal, cx);
+            panels.register(&portal, cx);
+            portal
+        }).clone();
+        panels.sync(&self.bridge, &portal, window, cx);
+        div().size_full().child(portal.view())
+    }
+}
+```
+
+- 面板和宿主内容都是在自己的更新里借宿主视图渲染的：插件函数、控件实体、事件回投和宿主自己渲染时一样，宿主的 `on_ui_event` 照常收到事件。宿主视图重绘时它们跟着重绘。
+- `PluginPanels::new` 的名字是存盘的排布里认插件面板用的，一个应用里建了几套就各起一个。`register` 让 `portal.load` 认得它们，要在 `load` 之前调一次；宿主自己的内容用 `HostPanel::register`。
+- 面板跟着登记走，不能在页签上关掉：停用或卸载插件，下一帧它就离开排布。插件已经不在了的页签，载入旧排布时会被拿掉。
+- `PluginPanels::get(plugin_id, panel_id)` 取面板的视图，想把它选到前面、浮出去或挪个地方时交给 portal。
+- 手柄导航：显示着的面板登记的可聚焦控件排在宿主本帧的表之后，按左、中、右、下的区域次序排；页签切走，它的条目就摘掉。
+- 页签行、内容框和停靠区的颜色由 `portal_palette` 从 `Theme` 换算。换主题时用 `Portal::set_palette` 重新换算一份交给 portal。
+
 ## 托盘：`tray` feature
 
 `tray` feature 引入 `tray-icon` 依赖，启用后多出 `TrayBridge`：
@@ -216,11 +268,11 @@ cargo run -p pluginkit-gpui --example plugin_demo --features tray
 cargo test -p pluginkit-gpui
 ```
 
-示例宿主 `plugin_demo` 自带两个插件：`demo-tools` 是全控件交互面板，`bad-plugin` 故意出错，演示错误占位和熔断。宿主的主内容区里放了一个扩展点 `home_card`：`demo-tools` 往里注入一张计数卡片（`padding: 12`），`bad-plugin` 注入的那条出错，只占它自己的位置；`demo-tools` 的左区面板用了 `padding: true`，留白跟宿主主题走（示例里定为 12）。测试使用 GPUI 无头测试窗口绘制并注入真实的鼠标事件，面向 macOS，其他平台没有验证过。
+示例宿主 `plugin_demo` 的插件区是一块 portal：中间是宿主自己的内容，底下那条停靠区放着插件日志，插件面板按 zone 停靠在左、右、下，可以拖着页签换组、分割，或者浮出成独立窗口。它自带两个插件：`demo-tools` 是全控件交互面板，`bad-plugin` 故意出错，演示错误占位和熔断。宿主的主内容区里放了一个扩展点 `home_card`：`demo-tools` 往里注入一张计数卡片（`padding: 12`），`bad-plugin` 注入的那条出错，只占它自己的位置；`demo-tools` 的左区面板用了 `padding: true`，留白跟宿主主题走（示例里定为 12）。测试使用 GPUI 无头测试窗口绘制并注入真实的鼠标事件，面向 macOS，其他平台没有验证过。
 
 ## 依赖
 
-依赖 `pluginkit` 和 [gpui-kit](https://crates.io/crates/gpui-kit) 0.12，控件用 gpui-kit 的组件渲染，`gpui_kit::*` 就是 GPUI。`Theme` 是本 crate 自己的配色结构体，经 `UiBridge::new` 或 `set_theme` 注入。
+依赖 `pluginkit`、[gpui-kit](https://crates.io/crates/gpui-kit) 0.12 和 [anycms-gpui](https://crates.io/crates/anycms-gpui) 0.1（portal）。控件用 gpui-kit 的组件渲染，`gpui_kit::*` 就是 GPUI。`Theme` 是本 crate 自己的配色结构体，经 `UiBridge::new` 或 `set_theme` 注入。
 
 脚本里的 `ui_toast`、`ui_open_modal`、`ui_refresh` 走 pluginkit 的 `UiDelegate`，要宿主自己实现并 `set_ui_delegate`，这个 crate 不代劳。toast 按钮点击用 `host.call_hook_to(plugin_id, "toast_action", …)` 回投，不要广播。
 
