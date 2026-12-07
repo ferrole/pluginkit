@@ -240,9 +240,11 @@ impl Render for AppView {
 - 面板和宿主内容都是在自己的更新里借宿主视图渲染的：插件函数、控件实体、事件回投和宿主自己渲染时一样，宿主的 `on_ui_event` 照常收到事件。宿主视图重绘时它们跟着重绘。
 - `PluginPanels::new` 的名字是存盘的排布里认插件面板用的，一个应用里建了几套就各起一个。`register` 让 `portal.load` 认得它们，要在 `load` 之前调一次；宿主自己的内容用 `HostPanel::register`。
 - 面板跟着登记走，不能在页签上关掉：停用或卸载插件，下一帧它就离开排布。插件已经不在了的页签，载入旧排布时会被拿掉。
-- `PluginPanels::get(plugin_id, panel_id)` 取面板的视图，想把它选到前面、浮出去或挪个地方时交给 portal。
-- 手柄导航：显示着的面板登记的可聚焦控件排在宿主本帧的表之后，按左、中、右、下的区域次序排；页签切走，它的条目就摘掉。
+- `HostPanel::borrow` / `HostPanel::register_borrow` 是另一种画法：把整个宿主视图借给闭包，要用宿主自己的状态画时用这个（anyemu 的游戏库就是这么当中间一页的）。这时调桥的渲染入口登记的可聚焦控件进宿主本帧的表，要自己 `publish_nav_items`；想收进这一页自己的表，用 `render_surface` 配 `host_surface(name)`。
+- `PluginPanels::get(plugin_id, panel_id)`、`PluginPanels::at(panel_id)` 取面板的视图，想把它选到前面、浮出去或挪个地方时交给 portal。
+- 手柄导航：单独重绘的界面各有一份导航表，并进 `nav_items` 的表尾——宿主内容（`HostPanel`）排最前，其余按左、中、右、下的区域，同一区域里停靠区自己的部件排在面板前面。页签切走，它的条目就摘掉。宿主盖了一层自己发布导航表的整页（插件 Page）时调 `hide_surfaces` 把它们收起来，整页关了再 `show_surfaces`。
 - 页签行、内容框和停靠区的颜色由 `portal_palette` 从 `Theme` 换算。换主题时用 `Portal::set_palette` 重新换算一份交给 portal。
+- 停靠区自己的手柄导航：每帧 `sync` 之后调 `PluginPanels::sync_dock_nav`，每条有面板的停靠区有一项收起 / 重开，页签组里不是当前页的各有一项，归属是 `"dock"`，动作是 `NavActivate::Dock`。宿主确认时调 `PluginPanels::apply(portal, action, window, cx)`，它要窗口。
 
 ### 扩展点的页签组
 

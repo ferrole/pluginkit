@@ -58,7 +58,7 @@ fn hairline_alpha(theme: &Theme) -> gpui_kit::Rgba {
 }
 
 /// dock 自身部件的导航动作（宿主 confirm 时调 [`PanelDockState::apply_action`]）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DockAction {
     /// 收起/展开一个区（标题条 chevron 与重开条同一动作）。
     ToggleZone(DockZone),

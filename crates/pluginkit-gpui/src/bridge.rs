@@ -181,6 +181,8 @@ pub struct UiBridge {
     surface_nav: Vec<(String, Vec<crate::render::NavItem>)>,
     /// `nav_items` 末尾有几条来自上面的界面表（重算时先截掉）。
     surface_nav_len: usize,
+    /// 单独重绘的界面的条目此刻在不在 `nav_items` 里（[`UiBridge::hide_surfaces`]）。
+    surfaces_shown: bool,
     /// 本帧聚焦条目的绘制 bounds（窗口绝对坐标）：聚焦元素渲染期用
     /// on_children_prepainted 捕获（(panel, bounds)），宿主拿它与自己的
     /// 滚动视口比较、越界调 offset——插件树滚动跟随（内容跟手柄光标）
@@ -217,6 +219,7 @@ impl UiBridge {
             nav_sink: Rc::new(std::cell::RefCell::new(Vec::new())),
             surface_nav: Vec::new(),
             surface_nav_len: 0,
+            surfaces_shown: true,
             focused_item_bounds: std::rc::Rc::new(std::cell::RefCell::new(None)),
             nav_focus: None,
             menu_keys: HashMap::new(),
@@ -1543,6 +1546,8 @@ impl UiBridge {
             (Some(at), true) => {
                 self.surface_nav.remove(at);
             }
+            // 宿主每帧重交一遍的条目没变就不重算
+            (Some(at), false) if self.surface_nav[at].1 == items => {}
             (Some(at), false) => self.surface_nav[at].1 = items,
             (None, false) => self.surface_nav.push((surface.to_string(), items)),
             (None, true) => {}
@@ -1555,17 +1560,51 @@ impl UiBridge {
         self.set_surface_nav(surface, Vec::new());
     }
 
+    /// 单独重绘的界面暂时不进导航表：宿主盖了一层自己发布导航表的整页
+    /// （插件 Page）或者不再显示这些界面的时候用，免得光标走出整页。
+    /// 各界面的条目留着，[`Self::show_surfaces`] 放回来。
+    pub fn hide_surfaces(&mut self) {
+        if !self.surfaces_shown {
+            return;
+        }
+        self.surfaces_shown = false;
+        self.refresh_surface_nav();
+    }
+
+    pub fn show_surfaces(&mut self) {
+        if self.surfaces_shown {
+            return;
+        }
+        self.surfaces_shown = true;
+        self.nav_items.clear();
+        self.surface_nav_len = 0;
+        self.refresh_surface_nav();
+    }
+
     /// 界面的条目总排在表尾：宿主在发布之后并进表头的条目（anyemu 库视图）
-    /// 原样保留。界面之间按所在区域排（左、中、右、下，同手柄从左到右、
-    /// 从上到下走的次序），同一区域里按头一回交条目的先后。
+    /// 原样保留。界面之间：宿主的内容（`HostPanel`，界面名以 `host` 起头）
+    /// 排最前，其余按所在区域（左、中、右、下，同手柄从左到右、从上到下
+    /// 走的次序）；同一区域里停靠区自己的部件（界面名以 `dock` 起头）排在
+    /// 面板前面，其余按头一回交条目的先后。
     fn refresh_surface_nav(&mut self) {
-        self.surface_nav.sort_by_key(|(_, items)| {
-            zone_rank(items.first().and_then(|item| item.zone.as_deref()))
+        self.surface_nav.sort_by_key(|(key, items)| {
+            let lead = match key.split_once('\0') {
+                Some(("host", _)) => 0,
+                Some(("dock", _)) => 1,
+                _ => 2,
+            };
+            (
+                usize::from(lead != 0),
+                zone_rank(items.first().and_then(|item| item.zone.as_deref())),
+                lead,
+            )
         });
         let own = self.nav_items.len().saturating_sub(self.surface_nav_len);
         self.nav_items.truncate(own);
-        for (_, items) in &self.surface_nav {
-            self.nav_items.extend(items.iter().cloned());
+        if self.surfaces_shown {
+            for (_, items) in &self.surface_nav {
+                self.nav_items.extend(items.iter().cloned());
+            }
         }
         self.surface_nav_len = self.nav_items.len() - own;
     }
@@ -1888,34 +1927,48 @@ fn closed() { storage_get_or("closed", "none"); }
 
         bridge.nav_sink.borrow_mut().push(item("frame", None));
         bridge.publish_nav_items();
-        // 交进来的先后是 左、中、右；换一轮重绘之后变成 左、右、中，表里的次序不变
+        // 宿主的内容排最前（哪怕它在中间的页签组里、后交进来）；其余按区域：
+        // 左、中、右、下；同一区域里停靠区自己的部件排在面板前面
         bridge.set_surface_nav("a\0p", vec![item("a", Some("left"))]);
-        bridge.set_surface_nav("h\0c", vec![item("c", None)]);
-        bridge.set_surface_nav("b\0q", vec![item("b", Some("right"))]);
         bridge.set_surface_nav("b\0q", vec![item("b", Some("right"))]);
         bridge.set_surface_nav("d\0b", vec![item("d", Some("bottom"))]);
-        assert_eq!(panels(&bridge), ["frame", "a", "c", "b", "d"]);
+        bridge.set_surface_nav("dock\0left", vec![item("dock", Some("left"))]);
+        bridge.set_surface_nav("host\0c", vec![item("c", None)]);
+        assert_eq!(panels(&bridge), ["frame", "c", "dock", "a", "b", "d"]);
 
-        // 重交条目不改同区域里的位置
+        // 同一区域里重交条目不改位置
         bridge.set_surface_nav("a2\0p", vec![item("a2", Some("left"))]);
         bridge.set_surface_nav("a\0p", vec![item("a", Some("left"))]);
-        assert_eq!(panels(&bridge), ["frame", "a", "a2", "c", "b", "d"]);
+        assert_eq!(panels(&bridge), ["frame", "c", "dock", "a", "a2", "b", "d"]);
         // 面板被拖到了另一条区域：跟着挪
         bridge.set_surface_nav("a\0p", vec![item("a", Some("bottom"))]);
-        assert_eq!(panels(&bridge), ["frame", "a2", "c", "b", "a", "d"]);
+        assert_eq!(panels(&bridge), ["frame", "c", "dock", "a2", "b", "a", "d"]);
+
+        // 整页盖上来：界面的条目先收起来，还收着的时候交进来的也先留着
+        bridge.hide_surfaces();
+        assert_eq!(panels(&bridge), ["frame"]);
+        bridge.set_surface_nav("dock\0left", Vec::new());
+        bridge.set_surface_nav("e\0p", vec![item("e", Some("left"))]);
+        assert_eq!(panels(&bridge), ["frame"]);
+        bridge.nav_items.insert(0, item("page", None));
+        bridge.show_surfaces();
+        assert_eq!(
+            panels(&bridge),
+            ["c", "a2", "e", "b", "a", "d"],
+            "放回来的时候，收着期间整页用的条目清掉"
+        );
 
         // 宿主在发布之后并进表头的条目：界面重算表尾时原样保留
         bridge.nav_items.insert(0, item("host", None));
         bridge.set_surface_nav("a\0p", Vec::new());
-        assert_eq!(panels(&bridge), ["host", "frame", "a2", "c", "b", "d"]);
+        assert_eq!(panels(&bridge), ["host", "c", "a2", "e", "b", "d"]);
         bridge.hide_surface("never-rendered");
-        assert_eq!(panels(&bridge), ["host", "frame", "a2", "c", "b", "d"]);
+        assert_eq!(panels(&bridge), ["host", "c", "a2", "e", "b", "d"]);
 
         bridge.forget_plugin("b");
-        assert_eq!(panels(&bridge), ["host", "frame", "a2", "c", "d"]);
-        // 重新发布只换掉帧里的条目，还显示着的界面留在表尾
+        assert_eq!(panels(&bridge), ["host", "c", "a2", "e", "d"]);
         bridge.publish_nav_items();
-        assert_eq!(panels(&bridge), ["a2", "c", "d"]);
+        assert_eq!(panels(&bridge), ["c", "a2", "e", "d"]);
     }
 
     #[test]

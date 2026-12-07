@@ -243,7 +243,7 @@ impl NavRegistry<'_> {
 /// 一条可导航控件的确认行为：confirm 时宿主按它构造 UiEventKind。
 /// Button 的 opens_modal 已在点击时转 OpenModal（宿主拦截），导航确认
 /// 走 Click 同样会被拦截，无需单列。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NavItem {
     pub panel: String,
     pub control: String,
@@ -259,7 +259,7 @@ pub struct NavItem {
     pub nav_cols: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NavActivate {
     Click,
     /// 开关：确认 = 取反。携带树里当前的 checked（状态唯一真源是树）。

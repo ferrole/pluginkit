@@ -12,10 +12,8 @@
 //! 自动化验收：PLUGIN_DEMO_AUTOTEST=1 cargo run … --example plugin_demo
 //! （定时注入真实 UI 事件路径，状态写 /tmp/plugin_demo_state.json）
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::button::Button;
@@ -96,12 +94,11 @@ struct AppView {
     portal: Option<Portal>,
     /// 插件面板的对账：新登记的放进 portal，撤掉的拿掉。
     panels: Option<PluginPanels<AppView>>,
-    /// 扩展点 `settings_section` 的页签组（每条贡献一页）。和日志一样：
-    /// 页里渲染时借的是宿主视图，拿不到宿主的字段，握一份共享引用；
-    /// 第一帧才有宿主视图的实体，所以先空着。
-    settings: Rc<RefCell<Option<Entity<ExtensionTabs<AppView>>>>>,
+    /// 扩展点 `settings_section` 的页签组（每条贡献一页），第一帧才有宿主
+    /// 视图的实体，所以先空着。
+    settings: Option<Entity<ExtensionTabs<AppView>>>,
     /// 插件日志视图（devtools：portal 底下那条停靠区里的一页）。
-    logs: Rc<pluginkit_gpui::LogsView>,
+    logs: pluginkit_gpui::LogsView,
     /// tray 桥（feature = "tray" 时构建；无条目/构建失败时是空桥）。
     #[cfg(feature = "tray")]
     tray: pluginkit_gpui::TrayBridge,
@@ -323,8 +320,8 @@ impl AppView {
             menus_dirty: true,
             portal: None,
             panels: None,
-            settings: Rc::new(RefCell::new(None)),
-            logs: Rc::new(pluginkit_gpui::LogsView::new(400)),
+            settings: None,
+            logs: pluginkit_gpui::LogsView::new(400),
             #[cfg(feature = "tray")]
             tray,
         }
@@ -634,19 +631,20 @@ impl HostView for AppView {
 
 /// 中间那一页：宿主自己的内容。真实应用这里是库页 / 播放器；demo 放两样
 /// 东西：一块扩展点（卡片竖着排）和一个扩展点的页签组（每条贡献一页）。
+/// 整个宿主视图借给这个函数（`HostPanel::borrow`）：页签组存在宿主自己的
+/// 字段里。
 fn host_center(
-    bridge: &mut UiBridge,
-    settings: &Rc<RefCell<Option<Entity<ExtensionTabs<AppView>>>>>,
+    this: &mut AppView,
     window: &mut Window,
     cx: &mut Context<AppView>,
 ) -> gpui_kit::AnyElement {
-    let cards = bridge.render_extension_point("home_card", window, cx);
-    let palette = pluginkit_gpui::portal_palette(&bridge.theme());
-    let this = cx.entity();
-    let tabs = settings
-        .borrow_mut()
+    let cards = this.bridge.render_extension_point("home_card", window, cx);
+    let palette = pluginkit_gpui::portal_palette(&this.bridge.theme());
+    let host = cx.entity();
+    let tabs = this
+        .settings
         .get_or_insert_with(|| {
-            cx.new(|cx| ExtensionTabs::new("settings_section", palette, &this, cx))
+            cx.new(|cx| ExtensionTabs::new("settings_section", palette, &host, cx))
         })
         .clone();
     div()
@@ -715,12 +713,12 @@ fn host_center(
 
 /// 底下那条停靠区里的一页：插件日志（devtools）。
 fn host_logs(
-    bridge: &mut UiBridge,
-    logs: &pluginkit_gpui::LogsView,
+    this: &mut AppView,
     window: &mut Window,
     cx: &mut Context<AppView>,
 ) -> gpui_kit::AnyElement {
-    logs.render(&bridge.theme(), &cx.entity(), window, cx)
+    this.logs
+        .render(&this.bridge.theme(), &cx.entity(), window, cx)
 }
 
 impl Render for AppView {
@@ -749,52 +747,27 @@ impl Render for AppView {
             .get_or_insert_with(|| {
                 let palette = pluginkit_gpui::portal_palette(&self.bridge.theme());
                 let portal = Portal::new("demo", palette, window, cx);
-                let settings = Rc::clone(&self.settings);
-                let center = cx.new(|cx| {
-                    HostPanel::new(
-                        "demo-center",
-                        "主内容",
-                        &this,
-                        move |bridge, window, cx| host_center(bridge, &settings, window, cx),
-                        cx,
-                    )
-                });
+                let center =
+                    cx.new(|cx| HostPanel::borrow("demo-center", "主内容", &this, host_center, cx));
                 portal.set_center(PortalLayout::single(center), window, cx);
                 // 登记了，排布存盘再载入时这两页才认得回来
-                let settings = Rc::clone(&self.settings);
-                HostPanel::register(
+                HostPanel::register_borrow(
                     "demo-center",
                     "主内容",
                     &this,
-                    move |bridge, window, cx| host_center(bridge, &settings, window, cx),
+                    host_center,
                     &portal,
                     cx,
                 );
-                let logs = Rc::clone(&self.logs);
-                let page = cx.new(|cx| {
-                    HostPanel::new(
-                        "demo-logs",
-                        "插件日志",
-                        &this,
-                        move |bridge, window, cx| host_logs(bridge, &logs, window, cx),
-                        cx,
-                    )
-                });
+                let page =
+                    cx.new(|cx| HostPanel::borrow("demo-logs", "插件日志", &this, host_logs, cx));
                 portal.set_dock(
                     DockPlacement::Bottom,
                     PortalDock::new(PortalLayout::tabs().panel(page)).size(180.0),
                     window,
                     cx,
                 );
-                let logs = Rc::clone(&self.logs);
-                HostPanel::register(
-                    "demo-logs",
-                    "插件日志",
-                    &this,
-                    move |bridge, window, cx| host_logs(bridge, &logs, window, cx),
-                    &portal,
-                    cx,
-                );
+                HostPanel::register_borrow("demo-logs", "插件日志", &this, host_logs, &portal, cx);
                 panels.register(&portal, cx);
                 portal
             })

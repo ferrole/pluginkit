@@ -59,8 +59,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use anycms_gpui::PortalPanel;
 use anycms_gpui::portal::{PanelInfo, PanelState, PortalTarget};
-use anycms_gpui::{Palette, PortalPanel};
 use gpui_kit::base::dock::{Panel, PanelEvent};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -69,17 +69,18 @@ use gpui_kit::{
 use pluginkit::PanelEntry;
 
 use crate::bridge::UiBridge;
-use crate::dock::DockZone;
-use crate::render::HostView;
-use crate::surface::{self, Draw};
+use crate::dock::{DockAction, DockZone};
+use crate::render::{HostView, NavItem};
+use crate::surface::{self, Draw, Whole};
 use crate::theme::Theme;
 
 type Nav = Rc<RefCell<Vec<crate::render::NavItem>>>;
 
 pub use anycms_gpui::portal::{
-    DockAreaState, DockPlacement, Portal, PortalDock, PortalGroup, PortalLayout, PortalOptions,
-    PortalPanelView,
+    DockAreaState, DockPlacement, PanelId, Portal, PortalDock, PortalGroup, PortalLayout,
+    PortalOptions, PortalPanelView,
 };
+pub use anycms_gpui::{FloatingWindow, Palette};
 
 /// 插件主题换成 portal 的调色板。portal 的页签行、内容框和停靠区读这份
 /// 颜色；Theme 里没有的语义色用相近的 token 顶上：底色都是面板色，页签
@@ -300,14 +301,38 @@ impl<H: HostView> PortalPanel for PluginPanel<H> {
     }
 }
 
-/// 宿主自己的内容放进 portal 的一页。和插件面板同一个办法：渲染时借宿主
-/// 视图，`draw` 里拿得到宿主的桥，可以放扩展点、日志这类要回投事件的
-/// 内容。
+/// 宿主内容在导航表里的界面名：`draw` 里用 [`UiBridge::render_surface`]
+/// 收可聚焦控件时交给它，页签切走时这一页才会把条目摘掉。
+pub fn host_surface(name: &str) -> String {
+    key_of("host", name)
+}
+
+enum HostDraw<H: HostView> {
+    Bridge(Rc<Draw<H>>),
+    Whole(Rc<Whole<H>>),
+}
+
+// 手写 Clone：derive 会给 impl 加上 `H: Clone` 约束（同 Sink）。
+impl<H: HostView> Clone for HostDraw<H> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Bridge(draw) => Self::Bridge(Rc::clone(draw)),
+            Self::Whole(draw) => Self::Whole(Rc::clone(draw)),
+        }
+    }
+}
+
+/// 宿主自己的内容放进 portal 的一页。两种画法：
+///
+/// - [`HostPanel::new`]：和插件面板一样只借到宿主的桥，`draw` 里可以放
+///   扩展点、日志这类要回投事件的内容，可聚焦控件自动收进这一页自己的导航表。
+/// - [`HostPanel::borrow`]：把整个宿主视图借给 `draw`，要用宿主自己的状态
+///   画时用这个；插件相关的条目由 `draw` 自己调桥渲染、自己收。
 pub struct HostPanel<H: HostView> {
     name: &'static str,
     title: SharedString,
     surface: String,
-    draw: Rc<Draw<H>>,
+    draw: HostDraw<H>,
     host: WeakEntity<H>,
     nav: Nav,
     focus: FocusHandle,
@@ -322,14 +347,48 @@ impl<H: HostView> HostPanel<H> {
         cx: &mut Context<Self>,
     ) -> Self {
         surface::follow(cx, host);
+        Self::build(
+            name,
+            title.into(),
+            host.downgrade(),
+            HostDraw::Bridge(Rc::new(draw)),
+            cx.focus_handle(),
+        )
+    }
+
+    /// 把整个宿主视图借给 `draw`。宿主在 `draw` 里可以随便用自己的字段。
+    pub fn borrow(
+        name: &'static str,
+        title: impl Into<SharedString>,
+        host: &Entity<H>,
+        draw: impl Fn(&mut H, &mut Window, &mut Context<H>) -> AnyElement + 'static,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        surface::follow(cx, host);
+        Self::build(
+            name,
+            title.into(),
+            host.downgrade(),
+            HostDraw::Whole(Rc::new(draw)),
+            cx.focus_handle(),
+        )
+    }
+
+    fn build(
+        name: &'static str,
+        title: SharedString,
+        host: WeakEntity<H>,
+        draw: HostDraw<H>,
+        focus: FocusHandle,
+    ) -> Self {
         Self {
             name,
-            title: title.into(),
+            title,
             surface: key_of("host", name),
-            draw: Rc::new(draw),
-            host: host.downgrade(),
+            draw,
+            host,
             nav: Rc::new(RefCell::new(Vec::new())),
-            focus: cx.focus_handle(),
+            focus,
         }
     }
 
@@ -343,8 +402,44 @@ impl<H: HostView> HostPanel<H> {
         portal: &Portal,
         cx: &mut App,
     ) {
+        Self::register_draw(
+            name,
+            title,
+            host,
+            HostDraw::Bridge(Rc::new(draw)),
+            portal,
+            cx,
+        );
+    }
+
+    /// [`Self::borrow`] 那种画法的登记，同 [`Self::register`]。
+    pub fn register_borrow(
+        name: &'static str,
+        title: impl Into<SharedString>,
+        host: &Entity<H>,
+        draw: impl Fn(&mut H, &mut Window, &mut Context<H>) -> AnyElement + 'static,
+        portal: &Portal,
+        cx: &mut App,
+    ) {
+        Self::register_draw(
+            name,
+            title,
+            host,
+            HostDraw::Whole(Rc::new(draw)),
+            portal,
+            cx,
+        );
+    }
+
+    fn register_draw(
+        name: &'static str,
+        title: impl Into<SharedString>,
+        host: &Entity<H>,
+        draw: HostDraw<H>,
+        portal: &Portal,
+        cx: &mut App,
+    ) {
         let title: SharedString = title.into();
-        let draw: Rc<Draw<H>> = Rc::new(draw);
         let host = host.downgrade();
         portal.register_panel(cx, name, move |state, _window, cx| {
             let saved = match &state.info {
@@ -352,15 +447,8 @@ impl<H: HostView> HostPanel<H> {
                 _ => None,
             };
             let title: SharedString = saved.unwrap_or_else(|| title.as_ref().to_owned()).into();
-            let view = cx.new(|cx| HostPanel {
-                name,
-                title,
-                surface: key_of("host", name),
-                draw: Rc::clone(&draw),
-                host: host.clone(),
-                nav: Rc::new(RefCell::new(Vec::new())),
-                focus: cx.focus_handle(),
-            });
+            let view = cx
+                .new(|cx| Self::build(name, title, host.clone(), draw.clone(), cx.focus_handle()));
             // 载入是宿主自己调的，这时它还在
             if let Some(host) = host.upgrade() {
                 view.update(cx, |_, cx| surface::follow(cx, &host));
@@ -404,7 +492,12 @@ impl<H: HostView> Focusable for HostPanel<H> {
 
 impl<H: HostView> Render for HostPanel<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        surface::draw(&self.host, &self.surface, &self.nav, window, cx, &self.draw)
+        match &self.draw {
+            HostDraw::Bridge(draw) => {
+                surface::draw(&self.host, &self.surface, &self.nav, window, cx, draw)
+            }
+            HostDraw::Whole(draw) => surface::borrow(&self.host, window, cx, draw),
+        }
     }
 }
 
@@ -416,12 +509,25 @@ impl<H: HostView> PortalPanel for HostPanel<H> {
 
 /// 把登记着的插件面板对进 portal：新登记的建视图放进去，撤掉的拿掉。
 /// 宿主每帧渲染时调一次 [`Self::sync`]。
+///
+/// 克隆它只是多一个句柄，指的是同一份对账。
 pub struct PluginPanels<H: HostView> {
     host: WeakEntity<H>,
     /// 存盘的排布里认面板用的名字，一个应用里各建一套时别重名。
     name: &'static str,
     /// 排布键 → 视图。面板离开排布之后视图留着：存盘的排布靠它重建。
     views: Rc<RefCell<HashMap<String, Entity<PluginPanel<H>>>>>,
+}
+
+// 手写 Clone：derive 会给 impl 加上 `H: Clone` 约束（同 Sink）。
+impl<H: HostView> Clone for PluginPanels<H> {
+    fn clone(&self) -> Self {
+        Self {
+            host: self.host.clone(),
+            name: self.name,
+            views: Rc::clone(&self.views),
+        }
+    }
 }
 
 impl<H: HostView> PluginPanels<H> {
@@ -463,6 +569,93 @@ impl<H: HostView> PluginPanels<H> {
                 view
             })
         });
+    }
+
+    /// 停靠区自己的手柄导航，并进导航表：每条有面板的停靠区一项收起 / 重开，
+    /// 页签组里不是当前页的各一项。条目的归属是 `"dock"`，控件名是
+    /// `collapse-zone-<区>`、`expand-<区>`、`tab-<区>-<面板 id>`，动作是
+    /// [`NavActivate::Dock`](crate::render::NavActivate::Dock)，宿主确认时调
+    /// [`Self::apply`]。宿主每帧在 [`Self::sync`] 之后调。
+    pub fn sync_dock_nav(&self, portal: &Portal, bridge: &mut UiBridge, cx: &App) {
+        for (zone, placement, name) in [
+            (DockZone::Left, DockPlacement::Left, "left"),
+            (DockZone::Right, DockPlacement::Right, "right"),
+            (DockZone::Bottom, DockPlacement::Bottom, "bottom"),
+        ] {
+            let panels = portal.panels(placement, cx);
+            let mut items = Vec::new();
+            if !panels.is_empty() {
+                // 收着的停靠区不画面板，这一项是重开它唯一的入口，所以不看开没开都在
+                let open = portal.dock(placement, cx).is_none_or(|dock| dock.open);
+                items.push(NavItem {
+                    panel: "dock".into(),
+                    control: if open {
+                        format!("collapse-zone-{name}")
+                    } else {
+                        format!("expand-{name}")
+                    },
+                    zone: Some(name.into()),
+                    activate: crate::render::NavActivate::Dock(DockAction::ToggleZone(zone)),
+                    data: None,
+                    nav_cols: None,
+                });
+                // 收着的停靠区不画面板，也没有页签可切
+                for id in panels.into_iter().filter(|_| open) {
+                    let shown = portal
+                        .group_of(id, cx)
+                        .is_some_and(|group| portal.active_panel(group, cx) == Some(id));
+                    // 只有页签组里还有别的页时才有「切过去」这回事
+                    if shown {
+                        continue;
+                    }
+                    let Some(view) = self.at(id) else {
+                        continue;
+                    };
+                    let title = view.read(cx).entry().id.clone();
+                    items.push(NavItem {
+                        panel: "dock".into(),
+                        control: format!("tab-{name}-{title}"),
+                        zone: Some(name.into()),
+                        activate: crate::render::NavActivate::Dock(DockAction::Tab(
+                            zone,
+                            view.read(cx).key(),
+                        )),
+                        data: None,
+                        nav_cols: None,
+                    });
+                }
+            }
+            bridge.set_surface_nav(&key_of("dock", name), items);
+        }
+    }
+
+    /// 手柄确认落在停靠区的部件上：收起 / 重开一条停靠区，或者切到一块面板。
+    /// `DockAction::Tab` 带的是面板的排布键（[`PluginPanel::key`]）。
+    pub fn apply(&self, portal: &Portal, action: &DockAction, window: &mut Window, cx: &mut App) {
+        let placement = |zone| match zone {
+            DockZone::Left => DockPlacement::Left,
+            DockZone::Right => DockPlacement::Right,
+            DockZone::Bottom => DockPlacement::Bottom,
+        };
+        match action {
+            DockAction::ToggleZone(zone) => portal.toggle_dock(placement(*zone), window, cx),
+            DockAction::Tab(_, key) => {
+                if let Some((plugin_id, panel_id)) = key.split_once('\0')
+                    && let Some(view) = self.get(plugin_id, panel_id)
+                {
+                    portal.select_panel(&view, window, cx);
+                }
+            }
+        }
+    }
+
+    /// 排布里的这块面板是哪个视图（[`Portal::panels`] 给的编号）。
+    pub fn at(&self, panel: PanelId) -> Option<Entity<PluginPanel<H>>> {
+        self.views
+            .borrow()
+            .values()
+            .find(|view| Portal::panel_id(view) == panel)
+            .cloned()
     }
 
     /// 一块面板的视图：想把它选到前面、浮出去或者挪个地方时用。

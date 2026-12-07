@@ -13,8 +13,11 @@ use gpui_kit::{AnyElement, App, Context, Entity, IntoElement, Render, WeakEntity
 use crate::bridge::UiBridge;
 use crate::render::{HostView, NavItem};
 
-/// 借到宿主视图之后画什么：拿得到宿主的桥，`cx` 是宿主视图的上下文。
+/// 借到桥之后画什么：拿得到宿主的桥，`cx` 是宿主视图的上下文。
 pub type Draw<H> = dyn Fn(&mut UiBridge, &mut Window, &mut Context<H>) -> AnyElement;
+
+/// 借到整个宿主视图之后画什么：要用宿主自己的状态画时用这个。
+pub(crate) type Whole<H> = dyn Fn(&mut H, &mut Window, &mut Context<H>) -> AnyElement;
 
 /// 借宿主视图画的一块界面，放进哪儿都行（页签的内容框、宿主界面的某一块）。
 pub struct Surface<H: HostView> {
@@ -96,4 +99,18 @@ pub(crate) fn hide_nav<H: HostView>(host: &WeakEntity<H>, surface: &str, cx: &mu
     cx.defer(move |cx| {
         host.update(cx, |host, _| host.bridge_mut().hide_surface(&surface));
     });
+}
+
+/// 借整个宿主视图画：`draw` 里宿主的字段随便用，插件相关的条目由它自己
+/// 调桥渲染、自己收（[`UiBridge::render_surface`]）。
+pub(crate) fn borrow<H: HostView>(
+    host: &WeakEntity<H>,
+    window: &mut Window,
+    cx: &mut App,
+    draw: &Rc<Whole<H>>,
+) -> AnyElement {
+    let Some(host) = host.upgrade() else {
+        return div().into_any_element();
+    };
+    host.update(cx, |host, cx| draw(host, window, cx))
 }

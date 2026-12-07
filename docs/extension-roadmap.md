@@ -229,8 +229,9 @@
 | 宿主界面里的扩展点 | 已做 | 见下文「宿主界面里的扩展点」；贡献只能按登记顺序排，渲染函数无参 |
 | 八、工程问题 | 宿主专属内容已移出 | 见下文「宿主专属内容移出核心」；`redb`、`zip` 仍是必选依赖，MSRV 跟随 GPUI，域分离串未动 |
 | 修复：订阅回投重复租用宿主视图 | 已做 | 见下文「订阅回投不再重复租用宿主视图」；`Sink::emit` 自己不检测重入 |
-| 插件面板放进 portal（anycms-gpui） | 已做 | 见下文「插件面板放进 portal」；面板不能在页签上关掉，浮出的窗口里没有验证过，示例不做排布持久化，`render_docked` 没有下线 |
+| 插件面板放进 portal（anycms-gpui） | 已做 | 见下文「插件面板放进 portal」；面板不能在页签上关掉，浮出的窗口里没有验证过，示例不做排布持久化，`render_docked` 没有下线（anyemu 已迁移，靠路径补丁用未发布的版本） |
 | 扩展点的页签组（tabset） | 已做 | 见下文「扩展点的页签组」；页签行自己不进手柄导航表，没有排序、关闭、徽标，选中状态不存盘 |
+| portal：手柄操作停靠区、宿主内容借整个视图 | 已做 | 见下文「portal：停靠区的手柄导航与宿主内容借整个视图」；浮出、放大、锁上没有手柄入口，手柄切不了页签组之间的拖动 |
 
 ### 已做的部分对宿主的行为变化
 
@@ -662,7 +663,7 @@ schema 的取舍：
 - 示例 `plugin_demo` 的插件区换成一块 portal：中间是宿主内容，底下那条停靠区放插件日志，插件面板并进四周。
 - 测试：`tests/portal.rs` 在无头窗口里钉住面板按 zone 落位、控件事件回到宿主和插件、宿主重绘后面板跟着重绘、只有当前页的条目在导航表里、停用的插件离开排布、排布存取之后还在。快照多了一张 `portal.png`。
 
-没做的部分：面板不能在页签上关掉（对账每帧都做，关掉会立刻放回来），浮出的窗口里控件的表现没有验证过；示例不做排布持久化；`render_docked` 没有下线，anyemu 迁移到 portal 之后再定；portal 自己的页签行、按钮不进手柄导航表；换主题时 portal 的调色板要宿主自己用 `set_palette` 重设。
+没做的部分：面板不能在页签上关掉（对账每帧都做，关掉会立刻放回来），浮出的窗口里控件的表现没有验证过；示例不做排布持久化；`render_docked` 没有下线，等 pluginkit-gpui 发布、anyemu 去掉路径补丁之后再定；portal 自己的页签行、按钮不进手柄导航表（停靠区部件另有一套导航，见「portal：停靠区的手柄导航与宿主内容借整个视图」）；换主题时 portal 的调色板要宿主自己重设。
 
 ### 扩展点的页签组
 
@@ -676,4 +677,17 @@ schema 的取舍：
 - 测试：`tests/tabs.rs` 钉住只有当前页在屏幕上和在导航表里、页里的控件事件回到宿主和归属插件、选中跟着贡献走、当前页的插件停用后落到第一页、贡献全没了不留条目。快照多了一张 `extension-tabs.png`。
 
 没做的部分：页签行自己（页签、关闭）不进手柄导航表；没有排序、关闭、徽标；选中状态不存盘；页签换页的点击和键盘操作没有在本仓库测（anycms-gpui 自己测过），这里测的是 `select` 之后各页和导航表怎么变。
+
+### portal：停靠区的手柄导航与宿主内容借整个视图
+
+为 anyemu 迁移到 portal 补的（anyemu 的库页靠手柄导航，三区停靠的时候能收起区域、切页签）：
+
+- **停靠区自己的导航**：`PluginPanels::sync_dock_nav(portal, bridge, cx)`，每帧在 `sync` 之后调。每条有面板的停靠区有一项收起 / 重开（控件名 `collapse-zone-<区>`、`expand-<区>`，收着的时候这一项是重开它唯一的入口），页签组里不是当前页的各有一项（`tab-<区>-<面板 id>`）；归属是 `"dock"`，动作是 `NavActivate::Dock`，和三区停靠时同一套约定（anyemu 的光标重定位不用改）。宿主确认时调 `PluginPanels::apply(portal, action, window, cx)`；`DockAction::Tab` 带的改成面板的排布键。新增 `PluginPanels::at(panel_id)`。
+- **导航表的次序**：宿主内容（`HostPanel`，界面名以 `host` 起头）排最前，其余按左、中、右、下，同一区域里停靠区自己的部件（界面名以 `dock` 起头）排在面板前面。anyemu 的 ROM 卡片原来靠「帧内摘走再并回表头」排在最前，现在它是游戏库那一页自己的条目，自然在前。
+- **整页盖上来**：`UiBridge::hide_surfaces` / `show_surfaces`。收着的时候各界面的条目留着不进表，放回来时帧里原有的条目先清掉（收着的时候是整页在用这张表）。
+- **宿主内容借整个视图**：`HostPanel::borrow` / `HostPanel::register_borrow` 把宿主视图整个交给闭包（`&mut H`），要用宿主自己的状态画时用；只借到桥的 `HostPanel::new` 不变。借整个视图时桥的可聚焦控件登记进宿主本帧的表，要自己发布，或者用 `render_surface` 配 `host_surface(name)` 收进这一页自己的表。示例 `plugin_demo` 的两页宿主内容改用这种写法，去掉了共享引用的绕法。
+- **每帧重复调用不重算**：`set_surface_nav` 收到没变的条目、`show_surfaces` / `hide_surfaces` 状态没变时直接返回（anyemu 每帧都调）。`NavItem`、`NavActivate`、`DockAction` 因此多了 `PartialEq`；`PluginPanels` 可以克隆（多个句柄指同一份对账），`pluginkit_gpui::portal` 再导出 `Palette`、`PanelId`、`FloatingWindow`，宿主不必为了这几个类型直接依赖 anycms-gpui。
+- anyemu 的迁移记在它自己的 `docs/plugin-system/design/architecture.md`（2026-12-07 一节）。
+
+没做的部分：浮出、放大、锁上没有手柄入口；手柄只能在同一个页签组里切页，不能把面板拖到别的组或区域；收起的停靠区里只有「重开」一项；anyemu 实机没有跑过（只做了编译、clippy、fmt）。
 
