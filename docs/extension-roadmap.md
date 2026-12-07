@@ -229,9 +229,10 @@
 | 宿主界面里的扩展点 | 已做 | 见下文「宿主界面里的扩展点」；贡献只能按登记顺序排，渲染函数无参 |
 | 八、工程问题 | 宿主专属内容已移出 | 见下文「宿主专属内容移出核心」；`redb`、`zip` 仍是必选依赖，MSRV 跟随 GPUI，域分离串未动 |
 | 修复：订阅回投重复租用宿主视图 | 已做 | 见下文「订阅回投不再重复租用宿主视图」；`Sink::emit` 自己不检测重入 |
-| 插件面板放进 portal（anycms-gpui） | 已做 | 见下文「插件面板放进 portal」；面板不能在页签上关掉，浮出的窗口里没有验证过，示例不做排布持久化，`render_docked` 没有下线（anyemu 已迁移，靠路径补丁用未发布的版本） |
+| 插件面板放进 portal（anycms-gpui） | 已做 | 见下文「插件面板放进 portal」；面板不能在页签上关掉，浮出的窗口里没有验证过，示例不做排布持久化，`render_docked` 没有下线（anyemu 仍用它） |
 | 扩展点的页签组（tabset） | 已做 | 见下文「扩展点的页签组」；页签行自己不进手柄导航表，没有排序、关闭、徽标，选中状态不存盘 |
-| portal：手柄操作停靠区、宿主内容借整个视图 | 已做 | 见下文「portal：停靠区的手柄导航与宿主内容借整个视图」；浮出、放大、锁上没有手柄入口，手柄切不了页签组之间的拖动 |
+| portal：手柄操作停靠区、宿主内容借整个视图 | 已做 | 见下文「portal：停靠区的手柄导航与宿主内容借整个视图」；锁上没有手柄入口，手柄切不了页签组之间的拖动 |
+| portal：下划线页签，不带放大和浮动 | 已做 | 见下文「portal：下划线页签，不带放大和浮动」；只有 `portal::open` 建的 portal 是这套默认，直接 `Portal::new` 还是 anycms-gpui 的默认 |
 
 ### 已做的部分对宿主的行为变化
 
@@ -654,8 +655,8 @@ schema 的取舍：
 
 ### 插件面板放进 portal
 
-- `pluginkit-gpui` 依赖 `anycms-gpui` 0.1，新增 `portal` 模块：插件用 `register_panel` 登记的面板各是 portal 里的一页，页签换组、分割、拖动、浮出窗口、排布存取都是 portal 的。`zone` 决定面板一开始放进左、右、下哪条停靠区，宽高沿用三区停靠的默认值（280 / 320 / 180）。
-- 宿主接入：视图实现 `HostView`（`bridge` / `bridge_mut` 两个方法），持有一份 `PluginPanels`，每帧渲染时调 `sync` 对账：新登记的面板建视图放进去，撤掉的拿掉；已经在排布里的（含浮出去的）不动。`PluginPanels::get` 取面板的视图。
+- `pluginkit-gpui` 依赖 `anycms-gpui` 0.1，新增 `portal` 模块：插件用 `register_panel` 登记的面板各是 portal 里的一页，页签换组、分割、拖动、排布存取都是 portal 的。`zone` 决定面板一开始放进左、右、下哪条停靠区，宽高沿用三区停靠的默认值（280 / 320 / 180）。
+- 宿主接入：视图实现 `HostView`（`bridge` / `bridge_mut` 两个方法），持有一份 `PluginPanels`，每帧渲染时调 `sync` 对账：新登记的面板建视图放进去，撤掉的拿掉；已经在排布里的不动。`PluginPanels::get` 取面板的视图。
 - 面板和宿主内容（`HostPanel`）都在自己的更新里借宿主视图渲染（`HostView`），桥不用改成共享的：插件函数、控件实体、事件回投和宿主自己渲染时完全一样，宿主的 `on_ui_event` 照常收到事件。它们观察宿主视图，宿主重绘时跟着重绘（`Sink::notify`、`dispatch_standard` 结尾的 `cx.notify()` 都算）。子视图是在布局阶段各自渲染的，那时宿主视图没有被租用。
 - 排布存取：`PluginPanels::register` 让 `portal.load` 认得插件面板，重建出来的是原来那块视图（视图离开排布后留着）。存盘之后才没了的插件，载入时由构造函数建一块查不到登记的空面板，下一帧对账把它拿掉，不留空页。宿主自己的内容用 `HostPanel::register`，载入时照原样再建一块。
 - 手柄导航：单独重绘的界面不在宿主的帧里，所以各有一份导航表。桥新增 `render_surface`（把一次渲染登记的可聚焦控件收进界面自己的表）和 `set_surface_nav` / `hide_surface`；`nav_items` 末尾并上这些条目，按左、中、右、下的区域次序排，同一区域里按头一回交条目的先后，宿主在发布之后并进表头的条目原样保留。页签切走、面板离开排布时摘掉；这个通知可能来在对账里（宿主视图正被租用），摘条目挪到这一轮更新之后。
@@ -663,7 +664,7 @@ schema 的取舍：
 - 示例 `plugin_demo` 的插件区换成一块 portal：中间是宿主内容，底下那条停靠区放插件日志，插件面板并进四周。
 - 测试：`tests/portal.rs` 在无头窗口里钉住面板按 zone 落位、控件事件回到宿主和插件、宿主重绘后面板跟着重绘、只有当前页的条目在导航表里、停用的插件离开排布、排布存取之后还在。快照多了一张 `portal.png`。
 
-没做的部分：面板不能在页签上关掉（对账每帧都做，关掉会立刻放回来），浮出的窗口里控件的表现没有验证过；示例不做排布持久化；`render_docked` 没有下线，等 pluginkit-gpui 发布、anyemu 去掉路径补丁之后再定；portal 自己的页签行、按钮不进手柄导航表（停靠区部件另有一套导航，见「portal：停靠区的手柄导航与宿主内容借整个视图」）；换主题时 portal 的调色板要宿主自己重设。
+没做的部分：面板不能在页签上关掉（对账每帧都做，关掉会立刻放回来），浮出的窗口里控件的表现没有验证过；示例不做排布持久化；`render_docked` 没有下线，anyemu 仍用它；portal 自己的页签行、按钮不进手柄导航表（停靠区部件另有一套导航，见「portal：停靠区的手柄导航与宿主内容借整个视图」）；换主题时 portal 的调色板要宿主自己重设。
 
 ### 扩展点的页签组
 
@@ -680,14 +681,21 @@ schema 的取舍：
 
 ### portal：停靠区的手柄导航与宿主内容借整个视图
 
-为 anyemu 迁移到 portal 补的（anyemu 的库页靠手柄导航，三区停靠的时候能收起区域、切页签）：
+试迁 anyemu 时补的（它的库页靠手柄导航，三区停靠的时候能收起区域、切页签）：
 
 - **停靠区自己的导航**：`PluginPanels::sync_dock_nav(portal, bridge, cx)`，每帧在 `sync` 之后调。每条有面板的停靠区有一项收起 / 重开（控件名 `collapse-zone-<区>`、`expand-<区>`，收着的时候这一项是重开它唯一的入口），页签组里不是当前页的各有一项（`tab-<区>-<面板 id>`）；归属是 `"dock"`，动作是 `NavActivate::Dock`，和三区停靠时同一套约定（anyemu 的光标重定位不用改）。宿主确认时调 `PluginPanels::apply(portal, action, window, cx)`；`DockAction::Tab` 带的改成面板的排布键。新增 `PluginPanels::at(panel_id)`。
-- **导航表的次序**：宿主内容（`HostPanel`，界面名以 `host` 起头）排最前，其余按左、中、右、下，同一区域里停靠区自己的部件（界面名以 `dock` 起头）排在面板前面。anyemu 的 ROM 卡片原来靠「帧内摘走再并回表头」排在最前，现在它是游戏库那一页自己的条目，自然在前。
+- **导航表的次序**：宿主内容（`HostPanel`，界面名以 `host` 起头）排最前，其余按左、中、右、下，同一区域里停靠区自己的部件（界面名以 `dock` 起头）排在面板前面。宿主自己画的内容放进这一页时，它的条目自然排在最前，不用「帧内摘走再并回表头」的绕法。
 - **整页盖上来**：`UiBridge::hide_surfaces` / `show_surfaces`。收着的时候各界面的条目留着不进表，放回来时帧里原有的条目先清掉（收着的时候是整页在用这张表）。
 - **宿主内容借整个视图**：`HostPanel::borrow` / `HostPanel::register_borrow` 把宿主视图整个交给闭包（`&mut H`），要用宿主自己的状态画时用；只借到桥的 `HostPanel::new` 不变。借整个视图时桥的可聚焦控件登记进宿主本帧的表，要自己发布，或者用 `render_surface` 配 `host_surface(name)` 收进这一页自己的表。示例 `plugin_demo` 的两页宿主内容改用这种写法，去掉了共享引用的绕法。
-- **每帧重复调用不重算**：`set_surface_nav` 收到没变的条目、`show_surfaces` / `hide_surfaces` 状态没变时直接返回（anyemu 每帧都调）。`NavItem`、`NavActivate`、`DockAction` 因此多了 `PartialEq`；`PluginPanels` 可以克隆（多个句柄指同一份对账），`pluginkit_gpui::portal` 再导出 `Palette`、`PanelId`、`FloatingWindow`，宿主不必为了这几个类型直接依赖 anycms-gpui。
-- anyemu 的迁移记在它自己的 `docs/plugin-system/design/architecture.md`（2026-12-07 一节）。
+- **每帧重复调用不重算**：`set_surface_nav` 收到没变的条目、`show_surfaces` / `hide_surfaces` 状态没变时直接返回（宿主每帧都会调）。`NavItem`、`NavActivate`、`DockAction` 因此多了 `PartialEq`；`PluginPanels` 可以克隆（多个句柄指同一份对账），`pluginkit_gpui::portal` 再导出 `Palette`、`PanelId`、`FloatingWindow`，宿主不必为了这几个类型直接依赖 anycms-gpui。
 
-没做的部分：浮出、放大、锁上没有手柄入口；手柄只能在同一个页签组里切页，不能把面板拖到别的组或区域；收起的停靠区里只有「重开」一项；anyemu 实机没有跑过（只做了编译、clippy、fmt）。
+没做的部分：浮出、放大、锁上没有手柄入口；手柄只能在同一个页签组里切页，不能把面板拖到别的组或区域；收起的停靠区里只有「重开」一项。anyemu 试迁过一版（2026-12-07，游戏库当中间一页），没有采用：游戏库不放 portal，anyemu 继续用 `render_docked`，所以这一套还没有宿主实机用过。
 
+### portal：下划线页签，不带放大和浮动
+
+- `portal::open(id, &theme, window, cx)` 建放插件界面的 portal：调色板照 `portal_palette` 换算，页签行用下划线样式（`TabVariant::Underline`），页签行上不带放大按钮和浮出按钮（`zoom_buttons`、`floating` 都是关的）。示例、测试、快照和 README 的写法都换成它。
+- 这三项只在 `portal::open` 里定：anycms-gpui 自己的 `Portal::new` 是它的默认值（凸起的页签行，带放大、浮出）。要改别的选项，拿 `portal.options()` 当底改，别拿 `PortalOptions::default()`，那三项会跟着变回去。
+- 浮出按钮关的是页签行上的入口，宿主代码调 `Portal::float_panel` 仍然能把面板浮出去。
+- 测试：`tests/portal.rs` 钉住 `portal::open` 之后的页签行度量和 `TabVariant::Underline` 的一致、和 `Raised` 的不同，放大和浮出都是关的。快照 `portal.png` 重出过。
+
+没做的部分：`tab_style`、`zoom_buttons`、`floating` 没有做成参数，宿主要别的样子自己在 `open` 之后改选项；锁上排布的入口还留着；这三项只看了快照，没有在有窗口的示例里点过。

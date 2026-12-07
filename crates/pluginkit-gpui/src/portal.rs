@@ -1,6 +1,6 @@
 //! 插件界面放进 portal（anycms-gpui 的可自由划分的区域）：插件用
-//! `register_panel` 登记的面板各成一页，页签换组、分割、拖动、浮出窗口、
-//! 排布存取都是 portal 的。
+//! `register_panel` 登记的面板各成一页，页签换组、分割、拖动、排布存取
+//! 都是 portal 的。
 //!
 //! ```no_run
 //! use gpui_kit::{AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Window, div};
@@ -34,8 +34,7 @@
 //! impl Render for Workbench {
 //!     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 //!         let portal = self.portal.get_or_insert_with(|| {
-//!             let palette = portal::palette(&self.bridge.theme());
-//!             let portal = portal::Portal::new("workbench", palette, window, cx);
+//!             let portal = portal::open("workbench", &self.bridge.theme(), window, cx);
 //!             portal.set_center(portal::PortalLayout::single(self.center.clone()), window, cx);
 //!             self.panels.register(&portal, cx);
 //!             portal
@@ -52,6 +51,8 @@
 //! - 面板在自己的更新里借宿主视图渲染（[`HostView`]）：插件函数、控件实体、
 //!   事件回投都和宿主自己渲染时一样，宿主的 `on_ui_event` 照常收到事件；
 //!   宿主视图重绘时面板跟着重绘。
+//! - 用 [`open`] 建的 portal：页签行是下划线样式，页签行上没有放大按钮和
+//!   浮出按钮。要换，拿 `portal.options()` 当底改。
 //! - 面板跟着登记走，不能在页签上关掉；想让它消失，停用插件。
 //! - 排布存盘后，插件不在了的页签下次载入时由对账拿掉，不会留下空页。
 
@@ -59,8 +60,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use anycms_gpui::PortalPanel;
 use anycms_gpui::portal::{PanelInfo, PanelState, PortalTarget};
+use anycms_gpui::{PortalPanel, TabVariant};
 use gpui_kit::base::dock::{Panel, PanelEvent};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -133,6 +134,29 @@ pub fn palette(theme: &Theme) -> Palette {
         gap_lg: px(theme.gap_lg),
         page_pad: px(theme.padding),
     }
+}
+
+/// 按插件主题建一块放插件界面的 portal：调色板由 [`palette`] 换算，页签行
+/// 用下划线样式（`TabVariant::Underline`），页签行上不带放大按钮和浮出
+/// 按钮。要改别的选项，拿 `portal.options()` 当底改，别拿
+/// `PortalOptions::default()`——那是 anycms-gpui 的默认值，这几项都会变回去。
+pub fn open(
+    id: impl Into<SharedString>,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) -> Portal {
+    let portal = Portal::new(id, palette(theme), window, cx);
+    portal.set_options(
+        PortalOptions {
+            zoom_buttons: false,
+            floating: false,
+            tab_style: Rc::new(TabVariant::Underline),
+            ..portal.options()
+        },
+        cx,
+    );
+    portal
 }
 
 /// 页签标题：插件名；一个插件登记了多块面板时带上面板 id。

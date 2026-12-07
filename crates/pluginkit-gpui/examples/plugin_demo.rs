@@ -2,7 +2,7 @@
 //!
 //! 布局：左侧固定管理面板 + 右侧一块 portal：中间是宿主自己的内容（一块
 //! 扩展点 + 一个扩展点的页签组），插件面板按 zone 停靠在左、右、下，页签
-//! 可以拖着换组、分割、浮出窗口；
+//! 可以拖着换组、分割；
 //! 插件可注入原生菜单条目（宿主可给条目配快捷键）、tray 菜单、
 //! modal（宿主 overlay 渲染描述树）；耗时任务经 task_run 后台执行，
 //! poll_tasks 回投 on_task_done。notify 监听脚本变化热重载；坏插件演示熔断。
@@ -671,7 +671,7 @@ fn host_center(
                         .text_size(px(11.0))
                         .text_color(rgb(THEME.text_muted))
                         .child(
-                            "插件面板按 register_panel 的 zone 停靠在左、右、下：拖着页签可以换组、分割，页签行尾的按钮把它浮出成独立窗口",
+                            "插件面板按 register_panel 的 zone 停靠在左、右、下：拖着页签可以换组、分割",
                         ),
                 ),
         )
@@ -745,8 +745,7 @@ impl Render for AppView {
         let portal = self
             .portal
             .get_or_insert_with(|| {
-                let palette = pluginkit_gpui::portal_palette(&self.bridge.theme());
-                let portal = Portal::new("demo", palette, window, cx);
+                let portal = pluginkit_gpui::portal::open("demo", &self.bridge.theme(), window, cx);
                 let center =
                     cx.new(|cx| HostPanel::borrow("demo-center", "主内容", &this, host_center, cx));
                 portal.set_center(PortalLayout::single(center), window, cx);

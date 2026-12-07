@@ -332,8 +332,8 @@ impl Render for PortalHostView {
         let portal = self
             .portal
             .get_or_insert_with(|| {
-                let palette = pluginkit_gpui::portal_palette(&self.bridge.theme());
-                let portal = pluginkit_gpui::portal::Portal::new("snapshot", palette, window, cx);
+                let portal =
+                    pluginkit_gpui::portal::open("snapshot", &self.bridge.theme(), window, cx);
                 let center = cx.new(|cx| {
                     pluginkit_gpui::HostPanel::new(
                         "snapshot-center",

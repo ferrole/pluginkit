@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use anycms_gpui::{TabStyle, TabVariant};
 use gpui_kit::{
     AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement, Render, Styled,
     TestAppContext, VisualContext, VisualTestContext, Window, div,
@@ -60,12 +61,7 @@ impl Render for Host {
             .panels
             .get_or_insert_with(|| PluginPanels::new(PANEL_NAME, &this));
         let portal = self.portal.get_or_insert_with(|| {
-            let portal = Portal::new(
-                "test",
-                pluginkit_gpui::portal_palette(&self.bridge.theme()),
-                window,
-                cx,
-            );
+            let portal = pluginkit_gpui::portal::open("test", &self.bridge.theme(), window, cx);
             let page = cx.new(|cx| HostPanel::new("center", "主内容", &this, center, cx));
             portal.set_center(PortalLayout::single(page), window, cx);
             HostPanel::register("center", "主内容", &this, center, &portal, cx);
@@ -434,6 +430,33 @@ fn layout_round_trips_and_drops_panels_whose_plugin_is_gone() {
     );
 }
 
+/// `portal::open` 定下的外观：页签行是下划线样式，页签行上没有放大按钮
+/// 和浮出按钮。
+#[test]
+fn open_uses_underline_tabs_without_zoom_or_floating() {
+    let mut cx = TestAppContext::single();
+    let (_visual, root, _log) = open(&mut cx);
+    let options = cx.update(|cx| {
+        let options = root.read(cx).portal.as_ref().expect("portal").options();
+        let palette = pluginkit_gpui::portal_palette(&Theme::default());
+        (
+            options.tab_style.bar(palette),
+            options.zoom_buttons,
+            options.floating,
+        )
+    });
+    assert_eq!(
+        options.0,
+        TabVariant::Underline.bar(pluginkit_gpui::portal_palette(&Theme::default()))
+    );
+    assert_ne!(
+        options.0,
+        TabVariant::Raised.bar(pluginkit_gpui::portal_palette(&Theme::default()))
+    );
+    assert!(!options.1, "页签行上不该有放大按钮");
+    assert!(!options.2, "页签行上不该有浮出按钮");
+}
+
 /// 停靠区自己的部件在手柄导航表里：收起一条停靠区，它的页签和面板都
 /// 让位给「重开」；页签组里的其他页各有一项，确认就切过去。整页盖上来
 /// 时界面的条目能整个收起来。
@@ -554,8 +577,8 @@ fn host_page_can_borrow_the_whole_host_view() {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let this = cx.entity();
             let portal = self.portal.get_or_insert_with(|| {
-                let palette = pluginkit_gpui::portal_palette(&self.bridge.theme());
-                let portal = Portal::new("owner", palette, window, cx);
+                let portal =
+                    pluginkit_gpui::portal::open("owner", &self.bridge.theme(), window, cx);
                 let draw = |this: &mut Owner, window: &mut Window, cx: &mut Context<Owner>| {
                     this.taps.set(this.taps.get() + 1);
                     let cards = this.bridge.render_extension_point("home_card", window, cx);
