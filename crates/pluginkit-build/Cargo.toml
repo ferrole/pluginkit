@@ -13,7 +13,7 @@ keywords = ["plugin", "plugins", "rhai", "build", "cli"]
 # 插件作者侧和安装侧的工具。逻辑都在 lib 里，返回结构化结果，宿主可以直接调；
 # 同名 bin 只是参数解析和打印。pack / sign / install_zip 的底层在 pluginkit。
 [dependencies]
-pluginkit = { path = "../pluginkit", version = "0.3.1" }
+pluginkit = { path = "../pluginkit", version = "0.3.2" }
 # keygen 生成签发密钥（验签与用 seed 签发在 pluginkit::sign，不需要随机源）
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }

@@ -6029,7 +6029,7 @@ dependencies = [
 
 [[package]]
 name = "pluginkit"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -6051,7 +6051,7 @@ dependencies = [
 
 [[package]]
 name = "pluginkit-build"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ed25519-dalek",
  "pluginkit",
@@ -6064,7 +6064,7 @@ dependencies = [
 
 [[package]]
 name = "pluginkit-gpui"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anycms-gpui",
  "anyhow",

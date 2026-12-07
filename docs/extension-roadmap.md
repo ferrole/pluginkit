@@ -263,7 +263,13 @@
 
 - 在插件的 `input`、`text_area` 里打字、拖 `slider` 不再让宿主崩溃。之前只要渲染插件界面的视图就是 `UiEventTarget` 本身（`render_panel` 等的 `V` 是宿主的主视图），做这三个动作就报 `cannot update <视图> while it is already being updated`；插件日志视图的搜索框同理。
 - `render::Sink` 多了公开方法 `event`；`input`、`slider`、`text_area` 外面多了一层撑满宽度的 div，带 `debug_selector`：`ui-input-<面板 id>-<控件 id>`、`ui-slider-…`、`ui-textarea-…`。
-- 用了 portal 的宿主：`nav_items` 的末尾会并上单独重绘的界面（插件面板、`HostPanel`）登记的条目，重算时只换表尾，所以宿主可以在发布之后往表头并条目，不要整表替换 `nav_items`。没用 portal 的宿主没有变化。
+0.3.2（只动了 `pluginkit-gpui`，核心 crate 没有变化）：
+
+- `pluginkit-gpui` 多了依赖 `anycms-gpui` 0.1：宿主跟着多这一个传递依赖，不把插件面板放进 portal 就不用直接依赖它。
+- 用了 portal 的宿主：`nav_items` 的末尾会并上单独重绘的界面（插件面板、`HostPanel`、页签组的页）登记的条目，重算时只换表尾，所以宿主可以在发布之后往表头并条目，不要整表替换 `nav_items`。宿主内容（界面名以 `host` 起头）排最前，其余按左、中、右、下，同一区域里停靠区自己的部件排在面板前面。
+- `NavItem`、`NavActivate`、`DockAction` 多了 `PartialEq`；`render::HostView` 是公开的 trait（把插件界面、页签组放进宿主自己界面的宿主要实现它）。
+- 扩展点种类登记的 `opts` 里多了 `label`（页签组的页签标题），种类的 `opts` schema 要放行它。
+- 用三区停靠（`render_docked`）的宿主没有行为变化。
 
 ### 命名空间：第一批
 
@@ -610,7 +616,7 @@ schema 的取舍：
 - 子命令与库函数的对应：`new` → `new_plugin`（返回 id 和生成的清单文件名），`check` → `check`（返回 `CheckReport`，每项是带通过 / 警告 / 失败三级的 `CheckItem`；插件的问题都记在报告里，不作为错误返回），`grain` → `compile_grain`，`pack` → `pack_dir`，`keygen` → `keygen`，`install` → `install`（返回落盘后的清单，和覆盖安装时的 `PermissionDiff`），`list` → `list_installed`（每个插件的清单和签名状态），`run` → `run`（输出行和失败原因分开给出）。`sign` 直接用 `pluginkit::sign::sign_dir`。
 - 命令行的输出和退出码不变，只有一处：`run` 失败时，错误后面跟着的是全部已有输出和日志（以前只有日志）。安装命令从 `cargo install pluginkit` 变成 `cargo install pluginkit-build`。
 - 三个 crate 同号。`just bump` 同时改 `pluginkit-build` 和 `pluginkit-gpui` 对 `pluginkit` 的版本要求；`just publish` 的顺序是 pluginkit → pluginkit-build → pluginkit-gpui，后两步共用带索引重试的 `publish-dependent`。依赖 pluginkit 的 crate 没法在 `publish-check` 里 dry-run：新版 pluginkit 要等 `publish-core` 之后才查得到。
-- `pluginkit-build` 用到的 pluginkit API（宿主 id 与版本、`extension_kinds`、`compare_versions` 等）是第二批新加的，还没发布。本地工作区走路径依赖不受影响；但下一次发布前要先 `just bump`，`pluginkit-build` 对 `pluginkit` 的版本要求跟着升到有这些 API 的版本。
+- `pluginkit-build` 用到的 pluginkit API（宿主 id 与版本、`extension_kinds`、`compare_versions` 等）是第二批新加的，0.3.0 起已经发布。两个 crate 同号发布，`pluginkit-build` 对 `pluginkit` 的版本要求每次 `just bump` 一起升。
 - `rand_core` 和 ed25519-dalek 的 `rand_core` feature 从 `pluginkit` 的依赖移到它的 dev-dependencies：只有 keygen 和测试要随机生成密钥。
 
 没做的部分：错误类型仍是 `String`（文字就是命令行打印的那句），没有按子命令分错误种类；`check` 的各项结论只有文字，不带位置（文件、行号）或问题种类，宿主要按种类筛选只能自己匹配文字；`pluginkit-build` 这个 crate 还没有 README。
