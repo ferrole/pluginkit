@@ -28,7 +28,7 @@ release level:
     #!/usr/bin/env bash
     set -euo pipefail
     cd "{{ root }}"
-    cargo release --workspace --no-publish --no-push "$1"
+    cargo release --workspace --no-publish --no-push -x "$1"
 
 # 三个 crate 一起升版本号并刷新 Cargo.lock（只改文件，不提交）；just bump 0.1.3
 bump new_version:
