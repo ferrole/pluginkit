@@ -63,8 +63,8 @@ pub struct KeyPair {
 
 /// 生成一对 ed25519 签发密钥。
 pub fn keygen() -> KeyPair {
-    use rand_core::OsRng;
-    let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let mut csprng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
+    let sk = ed25519_dalek::SigningKey::generate(&mut csprng);
     KeyPair {
         seed_hex: sign::to_hex(&sk.to_bytes()),
         public_key_hex: sign::to_hex(&sk.verifying_key().to_bytes()),

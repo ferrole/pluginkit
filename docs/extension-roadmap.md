@@ -270,6 +270,10 @@
 - `NavItem`、`NavActivate`、`DockAction` 多了 `PartialEq`；`render::HostView` 是公开的 trait（把插件界面、页签组放进宿主自己界面的宿主要实现它）。
 - 扩展点种类登记的 `opts` 里多了 `label`（页签组的页签标题），种类的 `opts` schema 要放行它。
 - 用三区停靠（`render_docked`）的宿主没有行为变化。
+0.3.3（只升依赖，公开接口和行为没有变化）：
+
+- `pluginkit-gpui` 升到 gpui-kit 0.13、anycms-gpui 0.1.2，`tray` feature 的 tray-icon 是 0.28：宿主跟着用这几个版本。gpui-kit 0.13 的 `App::open_window` 返回 `Task`（开窗是异步的），不再能 `.expect`。
+- `pluginkit` 的 `ed25519-dalek`（2 → 3）、`base64`（0.22 → 0.23）只在内部用，公开接口里没有它们的类型。
 
 ### 命名空间：第一批
 

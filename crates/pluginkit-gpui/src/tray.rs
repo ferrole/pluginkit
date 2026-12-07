@@ -69,11 +69,11 @@ impl TrayBridge {
         };
         // MenuEvent handler 进程级唯一：只在建图标时设一次（sync_tray 不动它）
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        tray_icon::menu::MenuEvent::set_event_handler(Some(
+        tray_icon::menu::MenuEvent::set_event_handler(Some(Arc::new(
             move |e: tray_icon::menu::MenuEvent| {
                 let _ = tx.send(e.id().as_ref().to_string());
             },
-        ));
+        )));
         bridge.rx = Some(Arc::new(Mutex::new(rx)));
         match tray_icon::TrayIconBuilder::new()
             .with_menu(Box::new(menu))

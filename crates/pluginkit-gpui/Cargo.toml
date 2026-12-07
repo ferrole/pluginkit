@@ -27,10 +27,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
-gpui-kit = "0.12"
+gpui-kit = "0.13"
 # tray 桥依赖（feature = "tray" 门控；默认不编，见 [features] 注释）
-tray-icon = { version = "0.26", optional = true }
-anycms-gpui = "0.1.1"
+tray-icon = { version = "0.28", optional = true }
+anycms-gpui = "0.1.2"
 
 [dev-dependencies]
 # example：脚本文件热重载监听
@@ -39,10 +39,10 @@ notify = "9"
 # 联动 gpui_platform 会拖进 gpui-fast 0.1.14（镜像源尚无），这里直接给
 # 门面背后的 gpui-pre 开 test-support，TestAppContext/VisualTestContext
 # 经 gpui_kit 的 glob 重导出（gpui_kit::*）使用。
-gpui-pre = { version = "0.3.15", features = ["test-support"] }
+gpui-pre = { version = "0.3.16", features = ["test-support"] }
 # 快照测试（tests/snapshots.rs）的离屏渲染：无头渲染器 current_headless_renderer
 # 在 gpui_platform 的 test-support 里，经 gpui_kit::platform 取用；image 只用来存 PNG。
-gpui-pre-platform = { version = "0.3.15", features = ["test-support"] }
+gpui-pre-platform = { version = "0.3.16", features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 # 快照测试要在主线程上创建真实平台，所以不用测试框架；没带 --ignored 时它自己跳过

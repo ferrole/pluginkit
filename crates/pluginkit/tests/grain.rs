@@ -256,8 +256,8 @@ fn grain_missing_fn_table_rejected() {
 // ---------------------------------------------------------------------------
 
 fn key_pair() -> (ed25519_dalek::SigningKey, String) {
-    use rand_core::OsRng;
-    let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let mut csprng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
+    let sk = ed25519_dalek::SigningKey::generate(&mut csprng);
     (sk.clone(), sign::to_hex(&sk.verifying_key().to_bytes()))
 }
 

@@ -21,14 +21,14 @@ default = ["http"]
 http = ["dep:rhai-httpx"]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 # stdlib re_* 四件套（RE2 线性时间，免疫 ReDoS）
 regex = "1"
 # metadata: gen_fn_signatures（api_surface / 文档生成）；grain: 字节码 VM（闭源分发模式）；
 # sync: Dynamic/Scope 可跨线程，且注册的原生函数必须 Send + Sync（编译期把关）
 rhai = { version = "1", features = ["metadata", "grain", "sync"] }
 # grain 分发模式的 ed25519 验签与签发（随机生成密钥的 keygen 在 pluginkit-build）
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -36,7 +36,7 @@ tracing = "0.1"
 toml = "1"
 # 清单的 KDL 写法（plugin.kdl）；只用文档模型，span 用来给错误定位行号
 kdl = { version = "6", default-features = false, features = ["span"] }
-zip = { version = "9.6.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 # HTTP 任务执行器（HttpTaskRunner）用的策略 HTTP 客户端（feature = "http" 门控）
 rhai-httpx = { version = "0.1", optional = true }
 # 存储可选持久化后端（RedbStore；默认仍是 MemoryStore，见 storage.rs）
@@ -47,8 +47,9 @@ sha2 = "0.11"
 [dev-dependencies]
 tempfile = "3"
 # 测试里随机生成签发密钥（SigningKey::generate）
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+# 系统随机源（rand_core 0.10 自己不再带 getrandom feature）
+getrandom = { version = "0.4", features = ["sys_rng"] }
 
 [[example]]
 name = "http_demo"

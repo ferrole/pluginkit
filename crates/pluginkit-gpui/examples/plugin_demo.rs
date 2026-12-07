@@ -22,7 +22,7 @@ use gpui_kit::component::theme::{Theme as ComponentTheme, ThemeMode};
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyBinding, Menu, MenuItem, MouseButton, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, actions, div, px, rgb, rgba,
+    StatefulInteractiveElement, Styled, TaskExt as _, Window, actions, div, px, rgb, rgba,
 };
 use pluginkit::{BreakerConfig, PluginHost, PluginState, SandboxPolicy, TaskRunner};
 use pluginkit_gpui::portal::{
@@ -939,7 +939,7 @@ fn main() {
                 let view = cx.new(|cx| AppView::new(window, cx));
                 cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
             })
-            .expect("打开窗口失败");
+            .detach_and_log_err(cx);
 
             cx.activate(true);
         });

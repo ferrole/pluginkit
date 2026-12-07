@@ -15,8 +15,9 @@ keywords = ["plugin", "plugins", "rhai", "build", "cli"]
 [dependencies]
 pluginkit = { path = "../pluginkit", version = "0.3.2" }
 # keygen 生成签发密钥（验签与用 seed 签发在 pluginkit::sign，不需要随机源）
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+# 系统随机源（rand_core 0.10 自己不再带 getrandom feature）
+getrandom = { version = "0.4", features = ["sys_rng"] }
 # grain 编译器（源码 → 字节码）；feature 与 pluginkit 声明的取并集，这里是它用到的子集
 rhai = { version = "1", features = ["grain"] }
 # 函数表 sidecar 的序列化
@@ -24,4 +25,4 @@ serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
-zip = { version = "9.6.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

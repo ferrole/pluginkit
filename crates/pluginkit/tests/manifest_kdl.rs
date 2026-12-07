@@ -68,8 +68,8 @@ fn zip_dir(dir: &Path, out: &Path) -> PathBuf {
 }
 
 fn key_pair() -> ([u8; 32], String) {
-    use rand_core::OsRng;
-    let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let mut csprng = getrandom::rand_core::UnwrapErr(getrandom::SysRng);
+    let sk = ed25519_dalek::SigningKey::generate(&mut csprng);
     (sk.to_bytes(), sign::to_hex(&sk.verifying_key().to_bytes()))
 }
 
