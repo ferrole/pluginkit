@@ -1,0 +1,5 @@
+# cargo-release 的配置（just release）：三个 crate 同号，合成一个提交、一个 tag。
+# 只做到提交和打 tag：上传走 just publish（依赖 pluginkit 的两个 crate 要等索引源同步），推送由用户决定。
+tag-prefix = ""
+pre-release-commit-message = "发布 {{version}}：pluginkit / pluginkit-build / pluginkit-gpui 版本号统一到 {{version}}"
+tag-message = "发布 {{version}}"

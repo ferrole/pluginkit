@@ -1,5 +1,6 @@
 # pluginkit 常用命令入口 —— `just` 列出全部 recipe
-# 三个 crate 同号发布：just bump x.y.z 升版本号（只改文件，不提交），提交后 just publish
+# 三个 crate 同号发布：just release patch 升版本号、提交并打 tag（不上传、不推送），然后 just publish
+# 或者 just bump x.y.z 升版本号（只改文件，不提交），自己提交后 just publish
 # cargo publish 一律带 --registry crates-io：本机 cargo 配置把 crates-io 换成了镜像源，不带的话 cargo 拒绝发布
 
 set shell := ["bash", "-cu"]
@@ -12,6 +13,22 @@ default:
     @just --list
 
 # ── 发布 ────────────────────────────────────────────────
+
+# ── 示例 ────────────────────────────────────────────────
+
+# 运行 pluginkit-gpui 的示例宿主 plugin_demo（会弹窗口）；just demo --features tray 带托盘
+demo *args:
+    cd "{{ root }}" && cargo run -p pluginkit-gpui --example plugin_demo "$@"
+
+# ── 发布 ────────────────────────────────────────────────
+
+# cargo-release 升三个 crate 的版本号、合成一个提交、打一个 tag（不上传、不推送）：先出计划，答 y 才执行；just release patch / 0.3.3，之后 just publish
+# 配置在 release.toml
+release level:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{ root }}"
+    cargo release --workspace --no-publish --no-push "$1"
 
 # 三个 crate 一起升版本号并刷新 Cargo.lock（只改文件，不提交）；just bump 0.1.3
 bump new_version:
