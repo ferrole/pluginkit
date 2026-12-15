@@ -123,7 +123,7 @@ cargo run -p pluginkit-gpui --example plugin_demo --features tray
 
 ## 最低 Rust 版本
 
-三个 crate 的 `rust-version` 都是 1.98。这个下限来自 `pluginkit-gpui` 的 GPUI 依赖，`pluginkit` 核心与它对齐。
+三个 crate 的 `rust-version` 都是 1.100。这个下限来自 `pluginkit-gpui` 的 GPUI 依赖，`pluginkit` 核心与它对齐。
 
 ## 许可
 

@@ -192,7 +192,7 @@
 ## 八、工程问题
 
 - `rhai-scraper` 已从 `pluginkit` 移出（由宿主经 `add_package` / `add_package_gated` 主动注册），`rhai-httpx` 已改为可选 `http` feature（默认开启）；`redb`、`zip` 仍是必选依赖。
-- MSRV 1.98 是被 GPUI 抬上去的，只要核心的宿主被迫跟随。
+- MSRV 1.100 是被 GPUI 抬上去的，只要核心的宿主被迫跟随。
 - 核心 crate 里还有 anyemu 的残留：`library` 和 `chrome` 权限、游戏相关的默认事件名、CLI 脚手架模板的标题。
 
 ## 建议的顺序
@@ -274,6 +274,11 @@
 
 - `pluginkit-gpui` 升到 gpui-kit 0.13、anycms-gpui 0.1.2，`tray` feature 的 tray-icon 是 0.28：宿主跟着用这几个版本。gpui-kit 0.13 的 `App::open_window` 返回 `Task`（开窗是异步的），不再能 `.expect`。
 - `pluginkit` 的 `ed25519-dalek`（2 → 3）、`base64`（0.22 → 0.23）只在内部用，公开接口里没有它们的类型。
+0.3.4（只升依赖，本仓库没有改源码）：
+
+- `pluginkit-gpui` 升到 gpui-kit 1.0（anycms-gpui 随之到 0.1.5，`tray` feature 的 tray-icon 还是 0.28）：宿主跟着用 gpui-kit 1.0。
+- 集成测试、快照测试要的 `TestAppContext`、`VisualTestContext`、`HeadlessAppContext`、`platform::current_headless_renderer` 改由 gpui-kit 的 `test-support` feature 放出来：在 dev-dependencies 里写 `gpui-kit = { version = "1.0", features = ["test-support"] }`。之前绕开门面、直接给 `gpui-pre` 开 `test-support` 的写法在 1.0 下不生效。
+- gpui-kit 1.0 的依赖用了 1.98 里还不稳定（实测编不过）的标准库 API，三个 crate 的 `rust-version` 统一改成 1.100，只用核心的宿主也跟着升。
 
 ### 命名空间：第一批
 
