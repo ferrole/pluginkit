@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/pluginkit", "crates/pluginkit-build", "crates/pluginkit-gpui"]
 
 [workspace.package]
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 # 三个 crate 统一 1.100：pluginkit-gpui 依赖的 GPUI 那一组不声明最低版本，
 # 1.98 实测编不过（gpui-kit 1.0 的依赖用了更新的标准库 API）；升级 gpui-kit 后要重测。
